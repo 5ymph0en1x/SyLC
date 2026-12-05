@@ -22,6 +22,7 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 import time
 
+from sylc import picture_format
 from sylc.runtime_paths import RUNTIME_DIR
 
 logger = logging.getLogger(__name__)
@@ -548,6 +549,19 @@ class PremiumIconButton(QPushButton):
             painter.setPen(color)
             painter.drawText(rect.translated(s * 0.06, 0),
                              Qt.AlignmentFlag.AlignCenter, 'AI')
+
+        elif self.icon_type == 'aspect':
+            # A scope screen with the 16:9 frame marked inside it: the two
+            # shapes the picture-format menu moves the image between.
+            pen = QPen(color, 1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawRoundedRect(
+                QRectF(cx - s * 0.68, cy - s * 0.34, s * 1.36, s * 0.68), 2.5, 2.5)
+            for side in (-1, 1):
+                x = cx + side * s * 0.30
+                painter.drawLine(QPointF(x, cy - s * 0.14), QPointF(x, cy + s * 0.14))
 
         elif self.icon_type == 'disc':
             # Optical disc: outer ring + center hub (open a Blu-ray)
@@ -1282,10 +1296,25 @@ class PremiumVolumeSlider(QWidget):
         self._is_muted = False
         self._hover = False
         self._dragging = False
+        # True while the audio leaves as an untouched bitstream: the level is
+        # then the receiver's, so the slider is shown dimmed and inert.
+        self._bitstream = False
 
         self.setFixedSize(110, 28)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_bitstream_active(self, active):
+        active = bool(active)
+        if active == self._bitstream:
+            return
+        self._bitstream = active
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.ArrowCursor if active
+                       else Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Bitstream passthrough: the volume is set on your "
+                        "AV receiver" if active else "")
+        self.update()
 
     def set_volume(self, value):
         self._volume = max(0, min(100, value))
@@ -1318,6 +1347,8 @@ class PremiumVolumeSlider(QWidget):
         super().mouseReleaseEvent(event)
 
     def _update_volume_from_pos(self, x):
+        if self._bitstream:
+            return
         slider_start = 28
         slider_width = self.width() - slider_start - 4
         if slider_width > 0:
@@ -1335,6 +1366,8 @@ class PremiumVolumeSlider(QWidget):
             if not painter.isActive():
                 return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self._bitstream:
+                painter.setOpacity(0.35)
 
             # === VOLUME ICON ===
             icon_color = PremiumColors.TEXT_SECONDARY if not self._is_muted else PremiumColors.TEXT_MUTED
@@ -1561,7 +1594,7 @@ class PremiumControlsOverlay(QWidget):
     seeked = Signal(float)
     volume_changed = Signal(int)
     file_opened = Signal()
-    disc_opened = Signal()  # open a Blu-ray 3D disc/folder (auto-detect the feature)
+    disc_opened = Signal()  # open a 2D/3D Blu-ray disc/folder (auto-detect the feature)
     archive_requested = Signal()  # archive the current optical disc to an .iso image
     export_mvhevc_requested = Signal(str)  # export current 3D media to MV-HEVC .mov; arg = 'quality'|'fast'
     cast_requested = Signal(str)  # start/stop casting the live 3D session to the Quest; arg = 'wifi'|'usb'
@@ -1571,6 +1604,7 @@ class PremiumControlsOverlay(QWidget):
     synth3d_preset_selected = Signal(str)  # comfort|cinema
     synth3d_depth_preset_selected = Signal(str)  # Quality|Balanced|Performance
     synth3d_download_models_requested = Signal()
+    synth3d_human_matte_requested = Signal()  # install / inspect the on-demand human matte
     synth3d_calibration_requested = Signal()
     # Sliders are single-purpose (Task 8 review): *_preview fires on every
     # valueChanged (live push to the renderer, never persisted to disk);
@@ -1589,6 +1623,16 @@ class PremiumControlsOverlay(QWidget):
     mode_3d_toggled = Signal(bool)
     audio_track_changed = Signal(int)
     subtitle_track_changed = Signal(int)
+    # The last row of the audio-track list is an action, not a track: it asks
+    # the host to switch bitstream passthrough to the given state.
+    audio_passthrough_toggled = Signal(bool)
+    AUDIO_PASSTHROUGH_ITEM = '__passthrough__'
+    # Picture format (anamorphic lens). Formats and lenses are sent as the
+    # number they stand for; the scales as (horizontal, vertical) factors.
+    picture_format_selected = Signal(float)
+    picture_lens_selected = Signal(float)
+    picture_scale_preview = Signal(float, float)
+    picture_scale_changed = Signal(float, float)
 
     # Items offered by the stereo-mode combo (display labels only — the
     # internal mode keys are unaffected, see stereo_mode_combo below).
@@ -1598,6 +1642,12 @@ class PremiumControlsOverlay(QWidget):
     STEREO_COMBO_ITEMS = ("MultiView", "Side-by-Side", "Top-Bottom",
                           "Dual Projector", "Glasses (F-SBS)")
     METER_STANDARD_LAYOUT_WIDTH = 1180
+    # The bar is full at its historical layout width (1288 px). The picture-
+    # format button and its spacing need 48 more: it is laid out only on a bar
+    # that has them to spare -- or once the viewer actually uses the feature,
+    # in which case the VU meter lends it the room. A bar that is narrower and
+    # has no picture format set is, widget for widget, the bar it always was.
+    PICTURE_BUTTON_LAYOUT_WIDTH = 1336
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1670,7 +1720,7 @@ class PremiumControlsOverlay(QWidget):
         self.open_file_button = PremiumIconButton('folder', 'medium')
         self.open_file_button.setToolTip("Open file")
         self.open_disc_button = PremiumIconButton('disc', 'medium')
-        self.open_disc_button.setToolTip("Open Blu-ray 3D (drive or BDMV folder)")
+        self.open_disc_button.setToolTip("Open Blu-ray (2D or 3D, drive or BDMV folder)")
         self.archive_button = PremiumIconButton('archive', 'medium')
         self.archive_button.setToolTip("Backup / Export")
         # EX-4: the former ISO button now opens a unified « Sauvegarde / Export »
@@ -1683,6 +1733,10 @@ class PremiumControlsOverlay(QWidget):
         # Audio track
         self.audio_track_combo = QComboBox()
         self.audio_track_combo.addItem("Audio")
+        self._audio_passthrough_on = False
+        self._audio_passthrough_armed_at = 0.0
+        self._audio_index_before_action = 0
+        self._append_audio_passthrough_item()
         self.audio_track_combo.setMinimumWidth(160)
         self.audio_track_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._style_combo(self.audio_track_combo)
@@ -1778,6 +1832,14 @@ class PremiumControlsOverlay(QWidget):
             + f"\n#stereoModeCombo {{ min-width: {combo_min_width}px; }}"
         )
 
+        # Picture format (anamorphic lens): a menu button like 2D->3D. It lights
+        # up only while the picture is being reshaped.
+        self.picture_format_button = PremiumIconButton('aspect', 'medium')
+        self.picture_format_button.setToolTip("Picture format (anamorphic lens)")
+        self.picture_format_button.hide()      # until the bar has room for it
+        self._picture_format_active = False
+        self._build_picture_format_menu()
+
         # Separator
         sep3 = PremiumSeparator()
 
@@ -1801,6 +1863,7 @@ class PremiumControlsOverlay(QWidget):
         right_group.addWidget(self.synth3d_button)
         right_group.addWidget(self.mode_3d_button)
         right_group.addWidget(self.stereo_mode_combo)
+        right_group.addWidget(self.picture_format_button)
         right_group.addWidget(sep2)
         right_group.addWidget(self.volume_slider)
         right_group.addWidget(self.fullscreen_button)
@@ -1815,14 +1878,28 @@ class PremiumControlsOverlay(QWidget):
 
     def resizeEvent(self, event):
         """Keep audio telemetry guaranteed at normal widths, responsive below."""
+        self._apply_responsive_layout(event.size().width())
+        super().resizeEvent(event)
+
+    def _apply_responsive_layout(self, width):
+        roomy = width >= self.PICTURE_BUTTON_LAYOUT_WIDTH
+        button = getattr(self, 'picture_format_button', None)
+        show_button = False
+        if button is not None:
+            show_button = roomy or getattr(self, '_picture_format_active', False)
+            if button.isHidden() == show_button:
+                button.setVisible(show_button)
         meter = getattr(self, 'vu_meter', None)
         if meter is not None:
-            minimum = (meter.MIN_W
-                       if event.size().width() >= self.METER_STANDARD_LAYOUT_WIDTH
-                       else 0)
+            guaranteed = width >= self.METER_STANDARD_LAYOUT_WIDTH
+            minimum = meter.MIN_W if guaranteed else 0
+            if show_button and not roomy:
+                # The button is kept on a bar too narrow for it: the meter is
+                # the flexible part of the bar and gives up the difference.
+                minimum = max(0, minimum
+                              - (self.PICTURE_BUTTON_LAYOUT_WIDTH - width))
             if meter.minimumWidth() != minimum:
                 meter.setMinimumWidth(minimum)
-        super().resizeEvent(event)
 
     def _compute_stereo_combo_width(self):
         """Font-metrics width covering the longest STEREO_COMBO_ITEMS entry,
@@ -2112,6 +2189,14 @@ class PremiumControlsOverlay(QWidget):
                 edge.lineTo(previous.right(), sheet.bottom())
                 painter.drawPath(edge)
                 previous = sheet
+        elif kind == 'matte':
+            # A head and shoulders -- the one thing this option is about: the
+            # people on screen, cut out from what is behind them.
+            painter.drawEllipse(QRectF(6.7, 2.4, 6.6, 6.6))
+            shoulders = QPainterPath()
+            shoulders.moveTo(3.0, 17.6)
+            shoulders.cubicTo(3.0, 10.4, 17.0, 10.4, 17.0, 17.6)
+            painter.drawPath(shoulders)
         elif kind == 'grid':
             # A subdivided square. Literally true: a depth preset selects the
             # inference grid (756 vs 518), which is the speed lever.
@@ -2141,6 +2226,20 @@ class PremiumControlsOverlay(QWidget):
             painter.drawLine(QPointF(2.6, 6.4), QPointF(2.6, 13.6))
             painter.drawLine(QPointF(17.4, 6.4), QPointF(17.4, 13.6))
             painter.drawLine(QPointF(2.6, 10.0), QPointF(17.4, 10.0))
+        elif kind == 'frame':
+            # A film frame wider than the 16:9 one marked inside it.
+            painter.drawRoundedRect(QRectF(1.8, 5.4, 16.4, 9.2), 1.8, 1.8)
+            painter.drawLine(QPointF(6.0, 8.4), QPointF(6.0, 11.6))
+            painter.drawLine(QPointF(14.0, 8.4), QPointF(14.0, 11.6))
+        elif kind == 'lens':
+            # A lens seen edge-on, and the wider beam leaving it.
+            lens = QPainterPath()
+            lens.moveTo(6.0, 3.0)
+            lens.cubicTo(9.4, 6.5, 9.4, 13.5, 6.0, 17.0)
+            lens.cubicTo(2.6, 13.5, 2.6, 6.5, 6.0, 3.0)
+            painter.drawPath(lens)
+            painter.drawLine(QPointF(10.6, 8.6), QPointF(17.6, 4.6))
+            painter.drawLine(QPointF(10.6, 11.4), QPointF(17.6, 15.4))
         elif kind == 'pulse':
             # A waveform -- live measurement, running while you watch.
             wave = QPainterPath()
@@ -2372,12 +2471,16 @@ class PremiumControlsOverlay(QWidget):
         registers a user actually moves through:
 
           provision  "Depth models" is the gateway: nothing below it works until
-                     a pack is on disk. It therefore comes first, alone above
-                     the rule, ahead of the very control it unlocks. Convention
+                     a pack is on disk. It therefore comes first, above the
+                     rule, ahead of the very control it unlocks. Convention
                      puts the primary action at the top; here that action is
                      greyed out until this row has been used, and a dead control
                      sitting above its own remedy explains nothing. The row also
                      reports its own state (set_synth3d_models_summary).
+                     "Human matte" sits directly under it: the second thing
+                     fetched on demand, optional where the first is required,
+                     and it reports its own state the same way
+                     (set_synth3d_matte_summary).
           act/tune   SYNTHESIS -- the enable toggle, the two preset submenus
                      (which model computes the depth, and how it reaches your
                      eyes) and the two precise sliders.
@@ -2424,6 +2527,17 @@ class PremiumControlsOverlay(QWidget):
         download_models_action.triggered.connect(
             lambda _checked=False: self.synth3d_download_models_requested.emit())
         menu.addAction(download_models_action)
+
+        # The human matte is provisioned the same way -- not in the portable,
+        # fetched when asked for -- so it is asked for in the same place. One
+        # click: the host installs it when it is missing and shows its state
+        # when it is not.
+        human_matte_action = QAction("Human matte…", menu)
+        human_matte_action.setIcon(
+            self._export_menu_icon('matte', PremiumColors.WARNING))
+        human_matte_action.triggered.connect(
+            lambda _checked=False: self.synth3d_human_matte_requested.emit())
+        menu.addAction(human_matte_action)
 
         # --- synthesis -------------------------------------------------------
         menu.addSeparator()
@@ -2582,6 +2696,7 @@ class PremiumControlsOverlay(QWidget):
         self.synth3d_depth_preset_group = depth_preset_group
         self.synth3d_depth_preset_actions = depth_preset_actions
         self.synth3d_download_models_action = download_models_action
+        self.synth3d_human_matte_action = human_matte_action
         self.synth3d_calibration_action = calibration_action
         self.synth3d_status_action = status_action
         self.synth3d_status_label = status_label
@@ -2635,6 +2750,27 @@ class PremiumControlsOverlay(QWidget):
             'models',
             PremiumColors.SUCCESS if ready else PremiumColors.WARNING))
 
+    def set_synth3d_matte_summary(self, text, state='missing'):
+        """Make the human-matte row report its own state: "Human matte —
+        installed".
+
+        Three states, three tints, each a claim the host has checked:
+        'ready' (SUCCESS) once a runtime is on disk; 'missing' (WARNING) while
+        one click would install it; 'unavailable' (muted) when this machine
+        cannot run it at all -- an amber light there would ask, every time the
+        menu opens, for something the user can do nothing about.
+        """
+        action = getattr(self, 'synth3d_human_matte_action', None)
+        if action is None:
+            return
+        summary = str(text).strip()
+        action.setText("Human matte — %s" % summary if summary
+                       else "Human matte…")
+        action.setIcon(self._export_menu_icon('matte', {
+            'ready': PremiumColors.SUCCESS,
+            'unavailable': PremiumColors.TEXT_MUTED,
+        }.get(state, PremiumColors.WARNING)))
+
     def set_synth3d_selection_summary(self, depth_preset=None,
                                       geometry_preset=None):
         """Name the current choice on each submenu ROW, so a user reads their
@@ -2681,6 +2817,199 @@ class PremiumControlsOverlay(QWidget):
         act.setDefaultWidget(holder)
         menu.addAction(act)
         return s
+
+    # ---------------------------------------------------------------------
+    # Picture format (anamorphic lens)
+    # ---------------------------------------------------------------------
+    _PICTURE_MENU_WIDTH = 320
+    _PICTURE_FORMAT_TITLE = "Film format"
+    _PICTURE_LENS_TITLE = "Lens"
+    # Sliders count tenths of a percent: 1000 = 100.0 % = untouched.
+    _PICTURE_SLIDER_UNIT = 1000.0
+
+    def _build_picture_format_menu(self):
+        """Build the picture-format QMenu attached to picture_format_button.
+
+        Two questions a viewer can answer -- which film, which lens -- and two
+        sliders for the rest. The overlay knows no geometry: it emits what was
+        picked and shows what the host tells it (set_picture_format_state).
+
+        Built atomically, like the 2D->3D menu: every attribute the state
+        setter touches is assigned in one block, after construction.
+        """
+        width = self._PICTURE_MENU_WIDTH
+        menu = QMenu(self.picture_format_button)
+        self._prepare_export_menu(menu, width)
+        menu.setFixedWidth(width)
+        self._add_export_menu_header(
+            menu, "PICTURE FORMAT", "Anamorphic lens and scope screens", width)
+
+        def radio_menu(title, icon, eyebrow, subtitle, entries, signal):
+            sub = QMenu(title, menu)
+            self._prepare_export_menu(sub, 260)
+            sub.setIcon(self._export_menu_icon(icon))
+            self._add_export_menu_header(sub, eyebrow, subtitle, 260)
+            group = QActionGroup(sub)
+            group.setExclusive(True)
+            actions = []
+            for label, value in entries:
+                action = QAction(label, sub)
+                action.setCheckable(True)
+                action.setData(float(value))
+                group.addAction(action)
+                sub.addAction(action)
+                action.triggered.connect(
+                    lambda checked=False, number=float(value):
+                        signal.emit(number) if checked else None)
+                actions.append(action)
+            menu.addMenu(sub)
+            return sub, group, actions
+
+        format_menu, format_group, format_actions = radio_menu(
+            self._PICTURE_FORMAT_TITLE, 'frame', "FILM FORMAT",
+            "Stretch the picture until its black bars are gone",
+            picture_format.FORMATS, self.picture_format_selected)
+        lens_menu, lens_group, lens_actions = radio_menu(
+            self._PICTURE_LENS_TITLE, 'lens', "LENS",
+            "The anamorphic lens in front of the projector",
+            picture_format.LENSES, self.picture_lens_selected)
+
+        menu.addSeparator()
+        self._add_export_menu_section(menu, "FINE TUNING", width)
+        vertical_slider, vertical_value = self._add_picture_slider(menu, "Vertical")
+        horizontal_slider, horizontal_value = self._add_picture_slider(menu, "Horizontal")
+
+        self.picture_format_menu = menu
+        self.picture_format_submenu = format_menu
+        self.picture_format_group = format_group
+        self.picture_format_actions = format_actions
+        self.picture_lens_submenu = lens_menu
+        self.picture_lens_group = lens_group
+        self.picture_lens_actions = lens_actions
+        self.picture_vertical_slider = vertical_slider
+        self.picture_vertical_value = vertical_value
+        self.picture_horizontal_slider = horizontal_slider
+        self.picture_horizontal_value = horizontal_value
+
+        for slider in (vertical_slider, horizontal_slider):
+            slider.valueChanged.connect(self._on_picture_slider_moved)
+            slider.sliderReleased.connect(self._emit_picture_scale_changed)
+        self.picture_format_button.setMenu(menu)
+        self.set_picture_format_state((1.0, 1.0), 1.0, 0)
+
+    def _add_picture_slider(self, menu, label):
+        """A slider row whose title carries its live value ("Vertical  135.0 %")."""
+        holder = QWidget()
+        column = QVBoxLayout(holder)
+        column.setContentsMargins(14, 4, 14, 6)
+        column.setSpacing(2)
+        title = QHBoxLayout()
+        title.setContentsMargins(0, 0, 0, 0)
+        name = QLabel(label)
+        name.setObjectName("sylcMenuSubtitle")
+        value = QLabel("100.0 %")
+        value.setObjectName("sylcMenuSubtitle")
+        value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        title.addWidget(name)
+        title.addStretch(1)
+        title.addWidget(value)
+        column.addLayout(title)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        unit = self._PICTURE_SLIDER_UNIT
+        slider.setRange(int(round(picture_format.MIN_SCALE * unit)),
+                        int(round(picture_format.MAX_SCALE * unit)))
+        slider.setSingleStep(1)      # arrow keys: 0.1 %
+        slider.setPageStep(10)       # a click in the groove, PgUp/PgDn: 1 %
+        slider.setValue(int(unit))
+        column.addWidget(slider)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(holder)
+        menu.addAction(action)
+        return slider, value
+
+    def _picture_slider_scale(self):
+        unit = self._PICTURE_SLIDER_UNIT
+        return (self.picture_horizontal_slider.value() / unit,
+                self.picture_vertical_slider.value() / unit)
+
+    def _refresh_picture_slider_labels(self):
+        unit = self._PICTURE_SLIDER_UNIT
+        for slider, label in (
+                (self.picture_vertical_slider, self.picture_vertical_value),
+                (self.picture_horizontal_slider, self.picture_horizontal_value)):
+            label.setText("%.1f %%" % (slider.value() * 100.0 / unit))
+
+    def _on_picture_slider_moved(self, _value):
+        self._refresh_picture_slider_labels()
+        horizontal, vertical = self._picture_slider_scale()
+        dragging = (self.picture_vertical_slider.isSliderDown()
+                    or self.picture_horizontal_slider.isSliderDown())
+        if dragging:
+            self.picture_scale_preview.emit(horizontal, vertical)
+        else:
+            # Keyboard, wheel, a click in the groove: no release will follow.
+            self.picture_scale_changed.emit(horizontal, vertical)
+
+    def _emit_picture_scale_changed(self):
+        horizontal, vertical = self._picture_slider_scale()
+        self.picture_scale_changed.emit(horizontal, vertical)
+
+    def set_picture_format_state(self, scale, lens, format_index, sliders=True):
+        """Show the host's picture format: the scale the renderer applies, the
+        lens, and which FORMATS entry the pair is (None = trimmed by hand).
+
+        `sliders=False` leaves the two sliders alone -- the host says so while
+        one of them is being dragged, so that the handle is never pulled from
+        under the pointer.
+        """
+        actions = getattr(self, 'picture_format_actions', None)
+        if actions is None:
+            return
+        horizontal, vertical = scale
+        format_label = "Custom"
+        for index, action in enumerate(actions):
+            chosen = (format_index == index)
+            if action.isChecked() != chosen:
+                # An exclusive group refuses to uncheck its only checked
+                # action; lift the rule for the "none of them" case.
+                self.picture_format_group.setExclusive(False)
+                action.setChecked(chosen)
+                self.picture_format_group.setExclusive(True)
+            if chosen:
+                format_label = action.text()
+        self.picture_format_submenu.setTitle(
+            "%s — %s" % (self._PICTURE_FORMAT_TITLE, format_label))
+
+        lens_label = "%.2fx" % float(lens)
+        nearest = min(self.picture_lens_actions,
+                      key=lambda action: abs(float(action.data()) - float(lens)))
+        for action in self.picture_lens_actions:
+            chosen = (action is nearest
+                      and abs(float(action.data()) - float(lens)) < 0.005)
+            if action.isChecked() != chosen:
+                self.picture_lens_group.setExclusive(False)
+                action.setChecked(chosen)
+                self.picture_lens_group.setExclusive(True)
+            if chosen:
+                lens_label = action.text()
+        self.picture_lens_submenu.setTitle(
+            "%s — %s" % (self._PICTURE_LENS_TITLE, lens_label))
+
+        if sliders:
+            unit = self._PICTURE_SLIDER_UNIT
+            for slider, value in ((self.picture_vertical_slider, vertical),
+                                  (self.picture_horizontal_slider, horizontal)):
+                blocked = slider.blockSignals(True)
+                slider.setValue(int(round(float(value) * unit)))
+                slider.blockSignals(blocked)
+            self._refresh_picture_slider_labels()
+
+        reshaped = not picture_format.is_neutral((horizontal, vertical))
+        self.picture_format_button.set_active_look(reshaped)
+        active = reshaped or abs(float(lens) - 1.0) > 0.005
+        if active != self._picture_format_active:
+            self._picture_format_active = active
+            self._apply_responsive_layout(self.width())
 
     @classmethod
     def _export_menu_icon_with_status(cls, kind, color, state):
@@ -2747,6 +3076,7 @@ class PremiumControlsOverlay(QWidget):
         self.mode_3d_button.toggled.connect(self.mode_3d_toggled)
         self.stereo_mode_combo.currentTextChanged.connect(self._on_stereo_mode_changed)
         self.audio_track_combo.currentIndexChanged.connect(self._on_audio_track_changed)
+        self.audio_track_combo.view().pressed.connect(self._on_audio_view_pressed)
         self.subtitle_track_combo.currentIndexChanged.connect(self._on_subtitle_track_changed)
 
     def stop_all_animations(self):
@@ -2866,9 +3196,52 @@ class PremiumControlsOverlay(QWidget):
                 else:
                     label = title
                 self.audio_track_combo.addItem(label, track_id)
+            self._append_audio_passthrough_item()
             self.audio_track_combo.setEnabled(True)
             self.audio_track_combo.setCurrentIndex(1)
         self.audio_track_combo.blockSignals(False)
+
+    # --- Audio passthrough: one action row at the end of the audio list ---
+
+    def _audio_passthrough_label(self):
+        return "Passthrough: On" if self._audio_passthrough_on else "Passthrough: Off"
+
+    def _append_audio_passthrough_item(self):
+        combo = self.audio_track_combo
+        combo.insertSeparator(combo.count())
+        combo.addItem(self._audio_passthrough_label(), self.AUDIO_PASSTHROUGH_ITEM)
+        combo.setItemData(
+            combo.count() - 1,
+            "Send Dolby / DTS audio untouched to your AV receiver (bitstream).\n"
+            "Formats the output refuses are decoded as usual.",
+            Qt.ItemDataRole.ToolTipRole)
+
+    def set_audio_passthrough_state(self, enabled, bitstream_live=False):
+        """Host -> UI: the option's state, and whether a bitstream is leaving now."""
+        self._audio_passthrough_on = bool(enabled)
+        combo = self.audio_track_combo
+        row = combo.findData(self.AUDIO_PASSTHROUGH_ITEM)
+        if row >= 0:
+            combo.setItemText(row, self._audio_passthrough_label())
+        self.volume_slider.set_bitstream_active(bitstream_live)
+
+    def _on_audio_view_pressed(self, model_index):
+        """A row of the open audio list was clicked. Only a click may trigger
+        the passthrough action; the wheel or the arrow keys merely pass over it."""
+        if model_index.data(Qt.ItemDataRole.UserRole) == self.AUDIO_PASSTHROUGH_ITEM:
+            self._audio_passthrough_armed_at = time.monotonic()
+            # Still the track selected before the click: where to return to.
+            self._audio_index_before_action = self.audio_track_combo.currentIndex()
+        else:
+            self._audio_passthrough_armed_at = 0.0
+
+    def _audio_track_row_above(self, index):
+        combo = self.audio_track_combo
+        for row in range(min(index, combo.count()) - 1, 0, -1):
+            data = combo.itemData(row)
+            if data is not None and data != self.AUDIO_PASSTHROUGH_ITEM:
+                return row
+        return 0
 
     def update_subtitle_tracks(self, tracks):
         """Updates the subtitle list."""
@@ -2982,6 +3355,21 @@ class PremiumControlsOverlay(QWidget):
         self.stereo_mode_changed.emit(mode_map.get(text, "auto"))
 
     def _on_audio_track_changed(self, index):
+        combo = self.audio_track_combo
+        if index > 0 and combo.itemData(index) == self.AUDIO_PASSTHROUGH_ITEM:
+            # The action row is never a selection: put the track back, then
+            # (for a deliberate click only) ask the host to toggle.
+            clicked = (time.monotonic() - self._audio_passthrough_armed_at) < 2.0
+            self._audio_passthrough_armed_at = 0.0
+            back = self._audio_index_before_action if clicked else -1
+            if not (0 <= back < combo.count()) or back == index:
+                back = self._audio_track_row_above(index)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(back)
+            combo.blockSignals(False)
+            if clicked:
+                self.audio_passthrough_toggled.emit(not self._audio_passthrough_on)
+            return
         if index > 0:
             track_id = self.audio_track_combo.itemData(index)
             if track_id is not None:

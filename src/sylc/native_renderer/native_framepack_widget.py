@@ -18,10 +18,13 @@ push (Copy #1 elimination) is the subsequent step (S5b).
 """
 import logging
 import os
+import threading
 import time
 import numpy as np
 from PySide6.QtWidgets import QWidget
 from PySide6.QtCore import Qt
+
+from sylc import picture_format
 
 logger = logging.getLogger("SyLC.NativeWidget")
 
@@ -158,6 +161,132 @@ def query_sdr_white_level():
         return 1.0
 
 
+class _PresentWorker:
+    """Calls ``renderer.present()`` for one widget, on a thread of its own.
+
+    The swap chain allows one frame in flight, so Present returns when the
+    picture before it has reached the screen: up to a whole refresh. That wait
+    orders the pictures, one per refresh, and must stay; it need not be spent
+    by the interface thread, which has the main-window preview and the next
+    frame to serve. This thread spends it instead.
+
+    Nothing else changes hands. The renderer is still driven by one thread at
+    a time and in the same order as before: the widget hands one present over
+    (`submit`) and waits for it to be over (`settle`) before it touches the
+    renderer again. A present that fails or raises is kept (`collect`) for the
+    widget to deal with on its own thread.
+    """
+
+    def __init__(self, name="FramePresent"):
+        self._cv = threading.Condition()
+        self._name = name
+        self._thread = None
+        self._job = None          # (renderer, interval) the thread has not taken
+        self._running = False     # the thread is inside present()
+        self._outcome = None      # (renderer, exception or None) of a failed present
+        self._stopping = False
+        self.presented = 0
+        self.failed = 0
+        self.last_ms = 0.0
+
+    def busy(self):
+        with self._cv:
+            return self._job is not None or self._running
+
+    def submit(self, renderer, interval):
+        """Hand one present over. False (nothing done) while one is in hand."""
+        with self._cv:
+            if self._job is not None or self._running:
+                return False
+            if self._stopping:
+                # stop() gave up waiting for a thread still inside present().
+                if self._thread is not None and self._thread.is_alive():
+                    return False
+                self._thread = None
+                self._stopping = False
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name=self._name, daemon=True)
+                self._thread.start()
+            self._job = (renderer, int(interval))
+            self._cv.notify_all()
+            return True
+
+    def settle(self, timeout):
+        """Wait, `timeout` seconds at most, until no present is in hand."""
+        with self._cv:
+            if self._job is None and not self._running:
+                return True
+            deadline = time.perf_counter() + max(0.0, float(timeout))
+            while self._job is not None or self._running:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    return False
+                self._cv.wait(remaining)
+            return True
+
+    def withdraw(self):
+        """Take back a present the thread has not started. True if there was one."""
+        with self._cv:
+            had = self._job is not None
+            self._job = None
+            if had:
+                self._cv.notify_all()
+            return had
+
+    def collect(self):
+        """The failed present since the last call, or None: (renderer, exception)."""
+        with self._cv:
+            outcome, self._outcome = self._outcome, None
+            return outcome
+
+    def stop(self, timeout=1.0):
+        """End the thread. A later submit starts a new one."""
+        with self._cv:
+            thread = self._thread
+            if thread is None:
+                return
+            self._stopping = True
+            self._job = None
+            self._cv.notify_all()
+        thread.join(timeout)
+        with self._cv:
+            if not thread.is_alive():
+                self._thread = None
+                self._stopping = False
+
+    def _present(self, renderer, interval):
+        return renderer.present(interval)
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                while self._job is None and not self._stopping:
+                    self._cv.wait()
+                if self._stopping:
+                    return
+                renderer, interval = self._job
+                self._job = None
+                self._running = True
+            ok, error = False, None
+            started = time.perf_counter()
+            try:
+                ok = self._present(renderer, interval)
+            except Exception as exc:        # handed to the widget's thread
+                error = exc
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            with self._cv:
+                self._running = False
+                self.last_ms = elapsed_ms
+                if error is None and ok:
+                    self.presented += 1
+                else:
+                    self.failed += 1
+                    self._outcome = (renderer, error)
+                self._cv.notify_all()
+            renderer = None
+
+
 class NativeFramepackWidget(QWidget):
     def __init__(self, parent=None, sdr_white=None):
         super().__init__(parent)
@@ -176,6 +305,22 @@ class NativeFramepackWidget(QWidget):
         self.present_vsync = True
         self._present_interval_supported = True
         self._present_interval_warned = False
+        # The player can ask, frame by frame and beside present_vsync, for
+        # this output's Present to run on a thread of its own (_PresentWorker;
+        # the 3D output during the 2D->3D conversion). Off: nothing below is
+        # ever created and Present is called here, as it always was.
+        self.present_async = False
+        self._present_worker = None
+        # A renderer's first Present is always made here: whatever is wrong
+        # with a new device or an older native module shows at once.
+        self._present_sync_proven = False
+        self._present_skips = 0
+        self._present_skip_window = 0
+        self._present_skip_window_at = 0.0
+        # Calls for the renderer that came while its Present was in hand on
+        # the present thread (look-ahead advisory, motion hints), in arrival
+        # order: made as soon as that Present is over (_apply_deferred_calls).
+        self._deferred_calls = []
         # Self-sufficient HDR: query the display's SDR white level when not given,
         # so we no longer depend on the Qt widget having done it.
         self._sdr_white = float(sdr_white) if sdr_white is not None else query_sdr_white_level()
@@ -219,6 +364,13 @@ class NativeFramepackWidget(QWidget):
         self.source_aspect = 0.0
         self._have_source_aspect = True        # False after an old .pyd rejects set_source_aspect
         self._source_aspect_unsupported_logged = False
+        # Picture format (anamorphic lens): (horizontal, vertical) scale of the displayed
+        # picture, see sylc.picture_format. (1.0, 1.0) = off: nothing is forwarded and the
+        # renderer runs its unscaled path. A user setting, not a per-source one: it
+        # survives clear_textures(). Change it through set_picture_scale().
+        self.picture_scale = (1.0, 1.0)
+        self._picture_scale_pushed = (1.0, 1.0)   # what the live renderer holds
+        self._have_picture_scale = True        # False after an old .pyd rejects the call
         # HDR10/PQ selectors forwarded to the renderer each frame (next to plane_scale/
         # source_aspect). The player sets them per-source in _try_start_hevc; 0/0 = legacy
         # (byte-identical for MVC/H.264/8-bit). Reset to 0/0 in _stop_hevc_decoder.
@@ -269,7 +421,13 @@ class NativeFramepackWidget(QWidget):
         self._synth3d_takes_temporal_fill = True  # idem, round 5a
         self._synth3d_takes_stereo_lab = True
         self._synth3d_takes_comfort = True
+        self._synth3d_takes_comfort_apply = True
         self._synth3d_pushed = None
+        # Start-up (2D->3D reactivity, lot 4): the player asks for the
+        # conversion's shaders to exist before the conversion is switched on
+        # (request_synth3d_prewarm); done once per renderer instance.
+        self.synth3d_prewarm = False
+        self._synth3d_prewarm_done = False
         # Optional MatAnyone 2 alpha. The player shares one immutable result
         # across all presentation surfaces; each D3D11 renderer uploads it only
         # when the worker's sequence changes.
@@ -277,6 +435,9 @@ class NativeFramepackWidget(QWidget):
         self._synth3d_human_matte_key = None
         self._synth3d_human_matte_uploaded = object()
         self._have_synth3d_human_matte = True
+        # The matte's texture layout prepared ahead by the player (see
+        # MatteFrame.packed); False once the native module refused it.
+        self._have_packed_matte = True
         # A Dual Projector surface uses the renderer's one-eye/2D display
         # path. Synth3D still produces both trios, so the right-hand surface
         # must select which result is aliased into the three sampled slots.
@@ -328,8 +489,111 @@ class NativeFramepackWidget(QWidget):
             dpr = 1.0
         return max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
 
+    # A frame gives the picture before it this long to leave Present before
+    # this output skips it (the frame path); everything else waits this long
+    # at most before going on regardless (the renderer serialises its calls).
+    _PRESENT_SETTLE_S = 0.020
+    _PRESENT_DRAIN_S = 1.0
+    # Calls kept while a Present is in hand. The look-ahead pump ticks ten
+    # times a second and a Present lasts one refresh: a handful at most.
+    _DEFERRED_CALLS_MAX = 32
+    # "No present thread" is also what a widget is before __init__ has run
+    # (hosts built without it drive single methods of this class).
+    present_async = False
+    synth3d_prewarm = False
+    _synth3d_prewarm_done = False
+    _present_worker = None
+    _present_sync_proven = False
+    _present_skips = 0
+    _present_skip_window = 0
+    _present_skip_window_at = 0.0
+    _deferred_calls = ()
+
+    def _settle_present(self, timeout=None):
+        """Wait for the present handed to the present thread, if any.
+
+        Every path that touches the renderer after a present was handed over
+        starts here, so the renderer sees the same calls in the same order as
+        when Present ran on this thread. Returns False when the present is
+        still under way after `timeout` seconds. A present that failed is
+        dealt with here, on this thread, exactly as a failed synchronous one.
+        """
+        worker = self._present_worker
+        if worker is None:
+            return True
+        settled = worker.settle(
+            self._PRESENT_SETTLE_S if timeout is None else timeout)
+        outcome = worker.collect()
+        if outcome is not None:
+            renderer, error = outcome
+            if renderer is self._r:
+                self._invalidate_renderer("Present", error)
+        if settled:
+            self._apply_deferred_calls()
+        return settled
+
+    def settle_renderer(self):
+        """For a caller about to use this widget's renderer directly.
+
+        Returns once no Present is in hand on the present thread (always the
+        case unless the player asked for present_async). The renderer may have
+        been released meanwhile: read it again afterwards.
+        """
+        return self._settle_present(self._PRESENT_DRAIN_S)
+
+    def _drain_present(self):
+        """Before the renderer is released: nothing queued, nothing running."""
+        worker = self._present_worker
+        if worker is None:
+            return
+        worker.withdraw()
+        worker.settle(self._PRESENT_DRAIN_S)
+        worker.collect()
+
+    def _defer_call(self, kind, payload):
+        """Keep a renderer call that came while its Present was in hand.
+
+        The renderer serialises its calls: made now, this one would wait
+        inside the native module for the Present to return -- up to a whole
+        refresh, on the interface thread and without letting any other Python
+        thread run (measured: the decoder then delivers its frames late).
+        Before Present had a thread of its own these calls could only arrive
+        between two frames, after Present had returned; they still reach the
+        renderer there, in the same order (_apply_deferred_calls).
+        """
+        pending = list(self._deferred_calls)
+        if len(pending) >= self._DEFERRED_CALLS_MAX:
+            del pending[0]
+        pending.append((kind, payload, time.perf_counter()))
+        self._deferred_calls = pending
+
+    def _apply_deferred_calls(self):
+        """Make, in arrival order, the calls kept while a Present was in hand."""
+        pending = self._deferred_calls
+        if not pending:
+            return
+        self._deferred_calls = []
+        r = self._r
+        if not r or r is False:
+            return
+        now = time.perf_counter()
+        for kind, payload, kept_at in pending:
+            if kind == 'advisory':
+                self._send_lookahead_advisory(
+                    r, *payload, waited_ms=(now - kept_at) * 1000.0)
+            elif kind == 'motion':
+                self._send_motion_hints(r, payload)
+
+    def _submit_present(self, interval):
+        """Hand this frame's Present to the present thread. False: not handed."""
+        worker = self._present_worker
+        if worker is None:
+            worker = self._present_worker = _PresentWorker()
+        return worker.submit(self._r, interval)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._settle_present(self._PRESENT_DRAIN_S)
         if self._r and self._r is not False:
             s = event.size()
             pw, ph = self._phys(s.width(), s.height())
@@ -348,8 +612,11 @@ class NativeFramepackWidget(QWidget):
         leaves a permanently black/stale surface, so rebuild the whole device and
         swapchain on a subsequent frame.
         """
+        self._drain_present()
+        self._deferred_calls = []
         r = renderer if renderer is not None else self._r
         self._r = None
+        self._present_sync_proven = False
         self.has_video = False
         self._lookahead_held = None
         self._lookahead_native_armed = False
@@ -363,8 +630,11 @@ class NativeFramepackWidget(QWidget):
         # from the old (now-discarded) renderer object. _have_synth3d (the old-.pyd
         # verdict) stays as-is: it describes this .pyd build, not this instance.
         self._synth3d_pushed = None
+        self._synth3d_prewarm_done = False
         self._synth3d_human_matte_uploaded = object()
         self._synth3d_output_eye_pushed = None
+        # Same for the picture format: a new instance starts unscaled.
+        self._picture_scale_pushed = (1.0, 1.0)
         error = str(exception) if exception is not None else ""
         if not error and r and r is not False:
             try:
@@ -415,6 +685,7 @@ class NativeFramepackWidget(QWidget):
                 return self._invalidate_renderer("initialize", renderer=r)
             logger.info(f"[NATIVE-WIDGET] {r.backend_info()} | hdr={self._hdr} gamma={self._gamma} sdr_white={self._sdr_white}")
             self._r = r
+            self._present_sync_proven = False
             # A rebuilt D3D instance starts with transparent/default HUD state.
             # Re-push both the texture and its rect on the next frame.
             if self._hud is not None:
@@ -423,9 +694,49 @@ class NativeFramepackWidget(QWidget):
             self._renderer_failures = 0
             self._next_renderer_retry = 0.0
             self._fail_logged = False
+            self._synth3d_prewarm_done = False
+            if self.synth3d_prewarm:
+                self._prewarm_synth3d()
             return True
         except Exception as e:
             return self._invalidate_renderer("initialize exception", e)
+
+    def request_synth3d_prewarm(self):
+        """Have the conversion's shaders exist before it is switched on.
+
+        The display driver compiles a shader on a thread of its own from the
+        moment the object exists, and holds the first draw that uses it until
+        that is done (2.6 to 3.1 s measured on the first converted frame when
+        one was created in that very frame).  Created here, as soon as the
+        player knows the conversion can be asked for on this media, they are
+        ready whenever it is -- however fast the depth engine comes up.
+
+        Nothing observable changes: the renderer keeps what it prepared apart
+        until set_synth3d(True) adopts it.  Costs about 9 ms, once per renderer.
+        """
+        self.synth3d_prewarm = True
+        if (self._synth3d_prewarm_done or not self._r or self._r is False):
+            return                    # _ensure() does it when the renderer exists
+        # Never into a renderer whose Present is in hand: the frame path does
+        # it then, at the point where it talks to the renderer anyway.
+        if self._settle_present(0.0) and self._r and self._r is not False:
+            self._prewarm_synth3d()
+
+    def _prewarm_synth3d(self):
+        self._synth3d_prewarm_done = True      # once per instance, whatever the outcome
+        if not self._have_synth3d:
+            return
+        prewarm = getattr(self._r, 'synth3d_prewarm', None)
+        if not callable(prewarm):
+            return                    # native module from before lot 4
+        try:
+            started = time.perf_counter()
+            ready = bool(prewarm())
+            logger.debug("[NATIVE-WIDGET] 2D->3D shaders prepared ahead: %s (%.1f ms)",
+                         "ready" if ready else "not available",
+                         (time.perf_counter() - started) * 1000.0)
+        except Exception as exc:
+            logger.debug("[NATIVE-WIDGET] 2D->3D shader preparation skipped: %s", exc)
 
     def reset_synth3d_lookahead(self, reason="reset"):
         """Drop both the CPU-held frame and any native single-use evidence."""
@@ -436,6 +747,8 @@ class NativeFramepackWidget(QWidget):
         # PTS/pointer tuple reuse flow across a seek or source-generation reset.
         _LOOKAHEAD_FLOW_CACHE['key'] = None
         _LOOKAHEAD_FLOW_CACHE['result'] = None
+        if self._r and self._r is not False:
+            self._settle_present(self._PRESENT_DRAIN_S)
         if self._r and self._r is not False:
             try:
                 clear = getattr(self._r, 'synth3d_clear_lookahead', None)
@@ -527,10 +840,40 @@ class NativeFramepackWidget(QWidget):
         return (False, hyl, hul, hvl, held_pts,
                 held_matte, held_key, upload)
 
+    def _note_present_skip(self):
+        """One quiet line for the odd skipped frame (measured: 8 to 12 over
+        the conversion's first fifteen seconds, none afterwards), a warning
+        when one frame in ten is going that way."""
+        self._present_skips += 1
+        now = time.monotonic()
+        if now - self._present_skip_window_at >= 10.0:
+            self._present_skip_window_at = now
+            self._present_skip_window = 0
+        self._present_skip_window += 1
+        recent = self._present_skip_window
+        if recent == 1:
+            logger.info(
+                "[NATIVE-WIDGET] previous Present still under way: frame "
+                "skipped on this output (%d since the start)",
+                self._present_skips)
+        elif recent % 24 == 0:
+            logger.warning(
+                "[NATIVE-WIDGET] previous Present still under way: %d frames "
+                "skipped on this output within 10 s (%d since the start)",
+                recent, self._present_skips)
+
     # --- contract: frame delivery --------------------------------------------
     def set_frame_yuv_views(self, y_l_or_tuple, u_l_or_right=None, v_l=None,
                             y_r=None, u_r=None, v_r=None):
         if self._rendering_paused:
+            return False
+        if not self._settle_present():
+            # The picture before this one is still inside Present, well past
+            # the refresh it was waiting for (a display mode change, a stalled
+            # GPU). A blocking Present would have held this thread for as
+            # long; this output skips the frame instead and the other outputs
+            # get theirs.
+            self._note_present_skip()
             return False
         if isinstance(y_l_or_tuple, tuple):
             yl, ul, vl = y_l_or_tuple
@@ -588,6 +931,11 @@ class NativeFramepackWidget(QWidget):
                 half = 0.5 * float(disp)
                 rect = (rect[0] + (half if self.eye_view == 'left' else -half),
                         rect[1], rect[2], rect[3])
+            # Picture format: a cue authored in a part of the picture the scale has
+            # pushed off the screen (the black bar of a scope disc) is slid back in.
+            if self._sub and self.picture_scale != (1.0, 1.0):
+                rect = picture_format.keep_rect_visible(
+                    rect, self.picture_visible_window())
             if self._uniforms_take_disparity:
                 try:
                     self._r.set_uniforms(self._stereo_mode, 1 if self._sub else 0,
@@ -612,6 +960,8 @@ class NativeFramepackWidget(QWidget):
                         logger.warning("[NATIVE-WIDGET] set_source_aspect unavailable "
                                        "(old .pyd); deriving aspect from planes")
                         self._source_aspect_unsupported_logged = True
+            # Picture format: forwarded on change only (no call at all while it is off).
+            self._push_picture_scale()
             # HDR10/PQ: forward the two color selectors each frame (same old-.pyd probe
             # idiom). An old .pyd without set_color_params raises AttributeError/TypeError
             # -> disable it (logged once); rendering then stays on the legacy 0/0 path.
@@ -628,6 +978,8 @@ class NativeFramepackWidget(QWidget):
             # (the call locks the renderer mutex and (re)configures the warp pipeline;
             # a per-frame call would churn it needlessly). Same old-.pyd probe idiom as
             # set_source_aspect/set_color_params above.
+            if self.synth3d_prewarm and not self._synth3d_prewarm_done:
+                self._prewarm_synth3d()
             if (self._have_synth3d and
                     not callable(getattr(self._r, 'set_synth3d', None))):
                 self._have_synth3d = False
@@ -670,6 +1022,14 @@ class NativeFramepackWidget(QWidget):
                             comfort_enabled=True,
                             comfort_soft_pct=state[16],
                             comfort_hard_pct=state[17])
+                        # The player IS the explicit apply request (ruling
+                        # 2026-08-09): without comfort_apply the envelope is
+                        # carried but bypassed and the raw v521c pair stays
+                        # reference-comparable. A pre-ruling .pyd rejects the
+                        # keyword and applies on comfort_enabled alone -- the
+                        # probe below then drops it, preserving old behavior.
+                        if self._synth3d_takes_comfort_apply:
+                            kwargs['comfort_apply'] = True
                     # The grid is part of the shared depth service's key, so a
                     # preset switch must reach the renderer with it. A .pyd from
                     # before round 4 has no side= parameter: retry without it
@@ -695,7 +1055,8 @@ class NativeFramepackWidget(QWidget):
                         message = str(exc)
                         if isinstance(exc, TypeError) and 'unexpected keyword' in message:
                             for candidate in (
-                                    'comfort_enabled', 'stereo_lab',
+                                    'comfort_apply', 'comfort_enabled',
+                                    'stereo_lab',
                                     'temporal_fill', 'auto_convergence',
                                     'grid_width', 'side'):
                                 if candidate in message:
@@ -703,13 +1064,20 @@ class NativeFramepackWidget(QWidget):
                                     break
                         if rejected is None and isinstance(exc, TypeError):
                             for candidate in (
-                                    'comfort_enabled', 'stereo_lab',
+                                    'comfort_apply', 'comfort_enabled',
+                                    'stereo_lab',
                                     'temporal_fill', 'auto_convergence',
                                     'grid_width', 'side'):
                                 if candidate in kwargs:
                                     rejected = candidate
                                     break
-                        if rejected == 'comfort_enabled':
+                        if rejected == 'comfort_apply':
+                            self._synth3d_takes_comfort_apply = False
+                            logger.warning(
+                                "[NATIVE-WIDGET] set_synth3d has no "
+                                "comfort_apply= (pre-ruling .pyd); the comfort "
+                                "envelope applies on comfort_enabled alone")
+                        elif rejected == 'comfort_enabled':
                             self._synth3d_takes_comfort = False
                             logger.warning(
                                 "[NATIVE-WIDGET] set_synth3d has no calibrated "
@@ -854,12 +1222,31 @@ class NativeFramepackWidget(QWidget):
                                     if getattr(frame, 'allow_contour', True)
                                     else 'guard')
                             reliability = getattr(frame, 'reliability', None)
-                            try:
-                                ok = setter(frame.alpha, mode, reliability)
-                            except TypeError:
-                                # Compatibility with a native module predating
-                                # the local-reliability channel.
-                                ok = setter(frame.alpha, mode)
+                            # The layout of this very alpha and reliability,
+                            # when the player computed it off this thread:
+                            # only the copy is left to do. Without it, or if
+                            # the renderer will not take it, the alpha goes
+                            # the way it always went.
+                            packed = (getattr(frame, 'packed', None)
+                                      if self._have_packed_matte else None)
+                            sent = False
+                            if packed is not None:
+                                try:
+                                    ok = self._r.synth3d_set_packed_matte(
+                                        packed, mode)
+                                    sent = True
+                                except (AttributeError, TypeError):
+                                    # A native module predating it.
+                                    self._have_packed_matte = False
+                                except RuntimeError:
+                                    sent = False
+                            if not sent:
+                                try:
+                                    ok = setter(frame.alpha, mode, reliability)
+                                except TypeError:
+                                    # Compatibility with a native module
+                                    # predating the local-reliability channel.
+                                    ok = setter(frame.alpha, mode)
                     except (AttributeError, TypeError):
                         self._have_synth3d_human_matte = False
                         logger.warning("[NATIVE-WIDGET] human-matte API unavailable "
@@ -912,7 +1299,16 @@ class NativeFramepackWidget(QWidget):
                 _t_up1 = time.perf_counter()
                 self._diag_upload.append((_t_up1 - _t_up0) * 1000.0)
             interval = 1 if self.present_vsync else 0
-            if self._present_interval_supported:
+            handed_over = bool(
+                self.present_async and self._present_interval_supported
+                and self._present_sync_proven
+                and self._submit_present(interval))
+            if handed_over:
+                # Present now runs on the present thread; its outcome is
+                # collected before this renderer is touched again
+                # (_settle_present).
+                presented = True
+            elif self._present_interval_supported:
                 try:
                     presented = self._r.present(interval)
                 except TypeError:
@@ -929,6 +1325,8 @@ class NativeFramepackWidget(QWidget):
                 presented = self._r.present()
             if not presented:
                 return self._invalidate_renderer("Present")
+            if not handed_over:
+                self._present_sync_proven = self._present_interval_supported
             self._lookahead_native_armed = False
             self.has_video = True
             if (self._lookahead_requested and
@@ -970,10 +1368,26 @@ class NativeFramepackWidget(QWidget):
         None means 'no upcoming event'. cut_pts_ms is the ABSOLUTE media PTS
         of the same reported cut (shot identity for the native cross-shot
         gate). False when the renderer or its synth3d session is not up
-        (harmless: the pump retries next tick)."""
+        (harmless: the pump retries next tick). While this output's Present
+        is in hand on the present thread the advisory is kept and reaches the
+        renderer as soon as that Present is over (True: accepted)."""
         r = self._r
         if r is None or not hasattr(r, 'synth3d_set_lookahead'):
             return False
+        # (getattr: this method is also driven on minimal hosts that only
+        # carry a renderer.)
+        worker = getattr(self, '_present_worker', None)
+        if worker is not None and worker.busy():
+            self._defer_call('advisory', (cut_in_ms, storm_in_ms, cut_pts_ms))
+            return True
+        if getattr(self, '_deferred_calls', None):
+            self._apply_deferred_calls()
+        return NativeFramepackWidget._send_lookahead_advisory(
+            r, cut_in_ms, storm_in_ms, cut_pts_ms)
+
+    @staticmethod
+    def _send_lookahead_advisory(r, cut_in_ms, storm_in_ms, cut_pts_ms=None,
+                                 waited_ms=0.0):
         # None -> -1e9 (the C++ NONE sentinel). NEVER -1.0: small negative
         # delays are real hold-window data ("the cut landed a frame ago").
         # The ABSOLUTE pts is different: a media PTS is always >= 0, so -1.0
@@ -982,6 +1396,15 @@ class NativeFramepackWidget(QWidget):
         try:
             cut = _NONE if cut_in_ms is None else float(cut_in_ms)
             storm = _NONE if storm_in_ms is None else float(storm_in_ms)
+            if waited_ms > 0.0:
+                # The renderer dates an advisory when it receives it and ages
+                # its delays from there. One that waited for a Present has
+                # them brought forward by that wait, so that it reads exactly
+                # as if it had been received when it was issued.
+                if cut > 0.5 * _NONE:
+                    cut -= waited_ms
+                if storm > 0.5 * _NONE:
+                    storm -= waited_ms
             pts = -1.0 if cut_pts_ms is None else float(cut_pts_ms)
             try:
                 return bool(r.synth3d_set_lookahead(cut, storm, pts))
@@ -995,10 +1418,22 @@ class NativeFramepackWidget(QWidget):
     def set_motion_hints(self, hints):
         """Indices de mouvement du décodeur (04/08) -> service de profondeur.
         `hints` est le dict émis par motionHintsReady. False si le renderer ou
-        sa session synth3d n'est pas montée (best-effort, jamais bloquant)."""
+        sa session synth3d n'est pas montée (best-effort, jamais bloquant).
+        While this output's Present is in hand on the present thread the hints
+        are kept and reach the renderer, in order, before the next frame."""
         r = self._r
         if r is None or not hasattr(r, 'synth3d_set_motion_hints'):
             return False
+        worker = getattr(self, '_present_worker', None)
+        if worker is not None and worker.busy():
+            self._defer_call('motion', hints)
+            return True
+        if getattr(self, '_deferred_calls', None):
+            self._apply_deferred_calls()
+        return NativeFramepackWidget._send_motion_hints(r, hints)
+
+    @staticmethod
+    def _send_motion_hints(r, hints):
         try:
             return bool(r.synth3d_set_motion_hints(
                 float(hints['pts_ms']), float(hints['frame_ms']),
@@ -1082,6 +1517,9 @@ class NativeFramepackWidget(QWidget):
         """
         if not self._r or self._r is False or self._rendering_paused:
             return False
+        self._settle_present(self._PRESENT_DRAIN_S)
+        if not self._r or self._r is False:
+            return False
         if not self._push_hud_to_renderer():
             return self._invalidate_renderer("HUD refresh")
         if not self.has_video:
@@ -1092,6 +1530,69 @@ class NativeFramepackWidget(QWidget):
             return True
         except Exception as exc:
             return self._invalidate_renderer("HUD refresh exception", exc)
+
+    # --- picture format (anamorphic lens) --------------------------------------
+    def _push_picture_scale(self):
+        """Hand the picture format to the live renderer when it changed.
+
+        Never called with the format off on a fresh renderer, so an older .pyd
+        without set_picture_scale is only ever probed when the user asks for a
+        scale -- and then keeps playing unscaled (logged once).
+        """
+        scale = self.picture_scale
+        if (scale == self._picture_scale_pushed or not self._have_picture_scale
+                or not self._r or self._r is False):
+            return
+        try:
+            self._r.set_picture_scale(float(scale[0]), float(scale[1]))
+            self._picture_scale_pushed = scale
+        except (AttributeError, TypeError):
+            self._have_picture_scale = False
+            logger.warning("[NATIVE-WIDGET] set_picture_scale unavailable (old .pyd); "
+                           "picture format ignored")
+
+    def set_picture_scale(self, horizontal, vertical):
+        """Set the picture format and show it at once, also on a paused picture."""
+        scale = picture_format.normalize((horizontal, vertical))
+        if scale == self.picture_scale:
+            return
+        self.picture_scale = scale
+        if not self._r or self._r is False or self._rendering_paused:
+            return                      # forwarded with the next delivered frame
+        self._settle_present(self._PRESENT_DRAIN_S)
+        if not self._r or self._r is False:
+            return
+        self._push_picture_scale()
+        if self.has_video:
+            try:
+                # Non-blocking: during playback the next frame's Present owns the timing.
+                if not self._r.present(0):
+                    self._invalidate_renderer("picture format Present")
+            except Exception as exc:
+                self._invalidate_renderer("picture format exception", exc)
+
+    def _eye_display_aspect(self):
+        """The aspect the renderer fits for one eye (same derivation as its own)."""
+        aspect = 0.0
+        try:
+            aspect = float(self.source_aspect)
+        except Exception:
+            pass
+        if aspect <= 0.0 and self._last_eye_size and self._last_eye_size[1]:
+            aspect = self._last_eye_size[0] / self._last_eye_size[1]
+        return aspect if aspect > 0.0 else 16.0 / 9.0
+
+    def picture_visible_window(self):
+        """(u0, v0, u1, v1): the part of one eye's picture that is on screen.
+
+        The whole picture, (0, 0, 1, 1), unless a picture scale crops it.
+        """
+        if self.picture_scale == (1.0, 1.0):
+            return (0.0, 0.0, 1.0, 1.0)
+        hfill, vfill = picture_format.slot_fills(
+            self._stereo_mode, max(1, self.width()), max(1, self.height()),
+            self._eye_display_aspect(), self.picture_scale)
+        return picture_format.visible_window(hfill, vfill)
 
     def stereo_hud_video_uv(self, x, y):
         """Map one Qt-local output point to normalized one-eye video UV.
@@ -1104,6 +1605,13 @@ class NativeFramepackWidget(QWidget):
         px, py = float(x), float(y)
         if px < 0.0 or py < 0.0 or px >= ow or py >= oh:
             return None
+        if self.picture_scale != (1.0, 1.0):
+            # With a picture format the renderer places each eye in its slot itself;
+            # sylc.picture_format mirrors that path (verified against rendered frames).
+            hit = picture_format.eye_uv_at(
+                self._stereo_mode, ow, oh, self._eye_display_aspect(),
+                self.picture_scale, px, py)
+            return None if hit is None else (hit[1], hit[2])
 
         eye_aspect = 0.0
         try:
@@ -1157,6 +1665,7 @@ class NativeFramepackWidget(QWidget):
     def pause_rendering(self):
         self.reset_synth3d_lookahead("render pause")
         self._rendering_paused = True
+        self._settle_present(self._PRESENT_DRAIN_S)
         if self._r and self._r is not False:
             try:
                 self._r.pause()
@@ -1165,6 +1674,7 @@ class NativeFramepackWidget(QWidget):
 
     def resume_rendering(self):
         self._rendering_paused = False
+        self._settle_present(self._PRESENT_DRAIN_S)
         if self._r and self._r is not False:
             try:
                 self._r.resume()
@@ -1198,6 +1708,7 @@ class NativeFramepackWidget(QWidget):
         # C2: reset the display-aspect override so the next source derives aspect from
         # planes again until the player re-sets it.
         self.source_aspect = 0.0
+        self._settle_present(self._PRESENT_DRAIN_S)
         if self._r and self._r is not False:
             try:
                 self._r.clear_frame()
@@ -1254,8 +1765,13 @@ class NativeFramepackWidget(QWidget):
         # and no-ops; on app exit the decoder is stopped before this runs, so no stray frame
         # re-triggers _ensure().
         self.reset_synth3d_lookahead("renderer shutdown")
+        self._drain_present()
+        self._deferred_calls = []
+        if self._present_worker is not None:
+            self._present_worker.stop()
         r = self._r
         self._r = None
+        self._present_sync_proven = False
         self._renderer_failures = 0
         self._next_renderer_retry = 0.0
         if r and r is not False:

@@ -1,7 +1,8 @@
 """Asynchronous MatAnyone 2 bridge for the native 2D -> 3D renderer.
 
 The player stays on Python 3.14 while the PyTorch runtime lives in an isolated
-``uv`` environment.  Frames cross the process boundary through a tiny binary
+interpreter of its own (installed on demand by ``matte_fetcher``; a developer's
+``uv`` environment is still recognised).  Frames cross the process boundary through a tiny binary
 stdio protocol.  Submission is latest-only: decoder/presentation pacing is
 never allowed to wait for matting.
 """
@@ -23,6 +24,8 @@ from typing import Optional
 
 import cv2
 import numpy as np
+
+from sylc import matte_fetcher
 
 
 log = logging.getLogger("SyLC.MatAnyone2")
@@ -52,6 +55,21 @@ def _sample_peak(plane: np.ndarray) -> int:
     return 65472 if observed > 4095 else 1023
 
 
+def _is_private_plane(plane: np.ndarray) -> bool:
+    """Is this C-contiguous memory that NumPy itself allocated?
+
+    True for an array made by ``np.array(..., copy=True)`` and for views of
+    one; False for anything wrapping foreign memory (a decoder's frame pool
+    seen through ctypes, a bytes object), which may be recycled under us.
+    """
+    if not isinstance(plane, np.ndarray) or not plane.flags.c_contiguous:
+        return False
+    root = plane
+    while isinstance(root.base, np.ndarray):
+        root = root.base
+    return root.base is None and bool(root.flags.owndata)
+
+
 def _plane_to_u8(plane: np.ndarray, sample_peak: Optional[int] = None) -> np.ndarray:
     src = np.asarray(plane)
     if src.ndim != 2:
@@ -75,7 +93,14 @@ class MatAnyone2Runtime:
 
     @classmethod
     def discover(cls, source_root: str | os.PathLike[str]) -> Optional["MatAnyone2Runtime"]:
-        """Find a complete offline runtime; never downloads during playback."""
+        """Find a complete offline runtime; never downloads during playback.
+
+        Three sources, in this order: the ``SYLC_MATANYONE2_*`` overrides, the
+        runtime the player installed on demand (``matte_fetcher``: a
+        ``matanyone2`` directory beside the executable, in the source tree or
+        in the per-user directory, complete only once its marker is written),
+        then a developer's ``models_dev_nc`` environment.
+        """
         source = Path(source_root).resolve()
         exe_root = Path(os.path.abspath(os.path.dirname(os.sys.argv[0])))
         module_root = Path(__file__).resolve().parent
@@ -88,13 +113,20 @@ class MatAnyone2Runtime:
         worker_candidates = ([Path(worker_env)] if worker_env else []) + [
             root / "synth3d_matanyone2_worker.py" for root in roots
         ]
+        installed = [layout for layout in (
+            matte_fetcher.installed_layout(directory)
+            for directory in matte_fetcher.candidate_dirs(
+                *roots, matte_fetcher.per_user_root()))
+            if layout is not None]
         python_env = os.environ.get("SYLC_MATANYONE2_PYTHON", "").strip()
         python_candidates = ([Path(python_env)] if python_env else []) + [
+            Path(layout.python) for layout in installed] + [
             root / "models_dev_nc" / "matanyone2_runtime" / ".venv" / "Scripts" / "python.exe"
             for root in roots
         ]
         model_env = os.environ.get("SYLC_MATANYONE2_MODELS", "").strip()
         model_roots = ([Path(model_env)] if model_env else []) + [
+            Path(layout.model_root) for layout in installed] + [
             root / "models_dev_nc" / "matanyone2" for root in roots
         ]
 
@@ -143,6 +175,11 @@ class MatteFrame:
     # Transported mattes retain the forward/backward and photometric evidence
     # that used to be collapsed into tracking_confidence alone.
     reliability: Optional[np.ndarray] = None
+    # The renderer's texture layout for this alpha and reliability, (H, W, 4)
+    # uint8, when the player computed it ahead of presentation (off the
+    # interface thread, once for all renderers). None: each renderer derives
+    # it itself at upload, as it always did. Never an input of the pipeline.
+    packed: Optional[np.ndarray] = None
 
     def matches(self, pts_ms: float, max_pts_delta_ms: float) -> bool:
         if not math.isfinite(pts_ms) or not math.isfinite(self.pts_ms):
@@ -285,6 +322,17 @@ class MatteAdvector:
         self._epoch_empty = [0] * len(self._epoch_bins)
         self._epoch_total = [0] * len(self._epoch_bins)
         self._epoch_since_ms = -1.0
+        # One-frame chain hop.  Mesuré (2026-08-10, Oblivion 1080p, worker à
+        # ~13 fps): les rejets weak_evidence sont des frames à fort mouvement
+        # où le DIS échoue sur le gap long (âge médian 125 ms = 3 frames à la
+        # cadence réelle), alors que le MÊME contrôle FB+photométrique passe
+        # sur un pas d'une frame d'affichage dans 94% de ces cas (120/128).
+        # La source de chaîne est la dernière matte transportée ACCEPTÉE ;
+        # l'horizon dur reste indexé sur le pts RÉSEAU d'origine.
+        self._chain = None
+        self._chain_origin_ms = -1.0
+        self._chained_frames = 0
+        self._last_dense_cause = ""
 
     @staticmethod
     def _u8_luma(y_plane: np.ndarray, sample_peak: Optional[int] = None) -> np.ndarray:
@@ -375,6 +423,8 @@ class MatteAdvector:
         self._arrival_identity = None
         self._last_grace_ms = self.MIN_AGE_GRACE_MS
         self._last_allow_contour = True
+        self._chain = None
+        self._chain_origin_ms = -1.0
 
     def status(self) -> dict:
         return {
@@ -391,6 +441,7 @@ class MatteAdvector:
             "allow_contour": self._last_allow_contour,
             "contour_frames": self._contour_frames,
             "guard_frames": self._guard_frames,
+            "chained_frames": self._chained_frames,
             "reject_causes": dict(self._reject_causes),
             "epoch_empty": list(self._epoch_empty),
             "epoch_total": list(self._epoch_total),
@@ -652,11 +703,13 @@ class MatteAdvector:
                 np.ascontiguousarray(reliability),
                 reject_pct, sparse_pct)
 
-    def _advect_with_luma(self, matte: MatteFrame, video_time_ms: float):
+    def _advect_with_luma(self, matte: MatteFrame, video_time_ms: float, *,
+                          allow_promotion: bool = True):
         base_item = self._frame_near(float(matte.pts_ms))
         current_item = self._frame_near(float(video_time_ms))
         if base_item is None or current_item is None:
             self._reject_causes["no_luma_pair"] += 1
+            self._last_dense_cause = "no_luma_pair"
             return False, matte
         base_pts, base = base_item
         current_pts, current = current_item
@@ -665,11 +718,17 @@ class MatteAdvector:
         age_ms = current_pts - base_pts
         if age_ms < -1.0 or age_ms > self._max_transport_ms:
             self._reject_causes["over_horizon"] += 1
+            self._last_dense_cause = "over_horizon"
             return True, None
         if age_ms <= 1.0:
+            self._last_dense_cause = ""
             return True, matte
 
+        # The source pts belongs in the key: a chain hop retries the same
+        # displayed pts from a DIFFERENT source matte position, and must not
+        # be answered by the entry the failed long-range attempt just wrote.
         key = ("luma", matte.sequence, matte.generation,
+               int(round(float(matte.pts_ms) * 1000.0)),
                int(round(current_pts * 1000.0)))
         if key == self._cache_key:
             return True, self._cache
@@ -767,11 +826,13 @@ class MatteAdvector:
         if confidence < self._min_confidence:
             if coverage <= 0.0:
                 self._reject_causes["empty_boundary"] += 1
+                self._last_dense_cause = "empty_boundary"
                 self._note_epoch_outcome(True)
                 if len(self._empty_fg_fraction) < 400:
                     self._empty_fg_fraction.append(float(foreground.mean()))
             else:
                 self._reject_causes["weak_evidence"] += 1
+                self._last_dense_cause = "weak_evidence"
                 self._note_epoch_outcome(False)
             out = None
         else:
@@ -812,9 +873,11 @@ class MatteAdvector:
             # score alone made the second condition an arithmetic consequence
             # of the first, which is what put it on a float boundary.
             allow_contour = bool(
+                allow_promotion and
                 confidence >= self.CONTOUR_MIN_CONFIDENCE and
                 age_ms < self._contour_age_limit_ms(grace_ms))
             self._last_allow_contour = allow_contour
+            self._last_dense_cause = ""
             if allow_contour:
                 self._contour_frames += 1
             else:
@@ -830,6 +893,40 @@ class MatteAdvector:
         self._cache_key = key
         self._cache = out
         return True, out
+
+    def _advect_chain(self, matte: MatteFrame,
+                      video_time_ms: float) -> Optional[MatteFrame]:
+        """Advance the last ACCEPTED transport by one displayed-frame hop.
+
+        Only a long-gap REGISTRATION failure (weak_evidence) is rescued: an
+        empty network matte says the subject left the frame and carrying an
+        older silhouette over it would invent a human.  Every hop runs the
+        full FB+photometric fail-closed check at a one-frame displacement --
+        the regime where the same evidence passes on 94% of the frames the
+        long gap loses (measured 2026-08-10, Oblivion 1080p, 13 fps worker).
+        The hard horizon stays anchored on the ORIGIN network pts, and a
+        chained matte is never promoted to the full alpha reconstruction.
+        """
+        source = self._chain
+        if source is None or source.generation != matte.generation:
+            return None
+        # "" happens only on a poisoned-cache repaint of a weak_evidence
+        # frame; every other dense rejection names its cause.
+        if self._last_dense_cause not in ("weak_evidence", ""):
+            return None
+        origin_age = float(video_time_ms) - self._chain_origin_ms
+        if not 0.0 <= origin_age <= self._max_transport_ms:
+            self._chain = None
+            return None
+        handled, hop = self._advect_with_luma(
+            source, video_time_ms, allow_promotion=False)
+        if not handled or hop is None:
+            return None
+        if hop is not source:
+            hop = replace(hop, transport_kind="luma-contour-chain")
+            self._chain = hop
+            self._chained_frames += 1
+        return hop
 
     def advect(self, matte: Optional[MatteFrame],
                video_time_ms: float) -> Optional[MatteFrame]:
@@ -859,6 +956,13 @@ class MatteAdvector:
                 started = time.perf_counter()
                 handled, dense = self._advect_with_luma(matte, video_time_ms)
                 if handled:
+                    if dense is None:
+                        dense = self._advect_chain(matte, video_time_ms)
+                    else:
+                        # Any direct lock (fresh or transported) re-anchors
+                        # the chain at its own network observation.
+                        self._chain = dense
+                        self._chain_origin_ms = float(matte.pts_ms)
                     self._last_lock_ms = (
                         time.perf_counter() - started) * 1000.0
                     if dense is None:
@@ -1037,6 +1141,8 @@ class MatAnyone2Service:
         self._wake = threading.Condition(self._lock)
         self._write_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._pump_thread: Optional[threading.Thread] = None
         self._pending = None
         self._controls = []
         self._worker_busy = False
@@ -1066,7 +1172,17 @@ class MatAnyone2Service:
     @property
     def running(self) -> bool:
         with self._lock:
-            return self._proc is not None and self._proc.poll() is None
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            # 09/08: poll() alone reported a wedged service as healthy. A
+            # framing error (a C-level printf from CUDA/cuDNN landing on fd 1
+            # is enough) kills both protocol threads while the worker process
+            # lives on, and every control queued afterwards is read by
+            # nobody. Dead threads must answer "not running" so the host
+            # rebuilds the service instead of feeding the corpse.
+            reader, pump = self._reader_thread, self._pump_thread
+            return (reader is not None and pump is not None
+                    and reader.is_alive() and pump.is_alive())
 
     def start(self) -> bool:
         with self._lock:
@@ -1075,6 +1191,15 @@ class MatAnyone2Service:
             self._stopping = False
             self._state = "loading"
             self._error = ""
+            # 09/08: start() can now follow an asynchronous stop() whose
+            # teardown ladder is still in flight, or a wedged run that died
+            # holding the gate. The transport state belongs to the previous
+            # process; the generation bump makes the fresh worker adopt the
+            # host's current generation (its own counter restarts at 1) and
+            # invalidates any result still in flight from the old one.
+            self._worker_busy = False
+            self._controls = []
+            self._reset_locked("worker start")
         command = [
             str(self.runtime.python), "-u", str(self.runtime.worker),
             "--checkpoint", str(self.runtime.checkpoint),
@@ -1107,17 +1232,45 @@ class MatAnyone2Service:
                 self._state, self._error = "error", str(exc)
             log.exception("[MATANYONE2] worker start failed")
             return False
+        # 09/08: every thread is bound to ITS process by argument, never to
+        # self._proc read at some later instant -- a restart while the old
+        # teardown is still in flight must not let an old thread cross into
+        # the new run (same discipline as the generation tags on results).
+        pump = threading.Thread(target=self._pump, args=(proc,),
+                                name="MatAnyone2-submit", daemon=True)
+        reader = threading.Thread(target=self._read_stdout, args=(proc,),
+                                  name="MatAnyone2-result", daemon=True)
         with self._lock:
             self._proc = proc
             self._started_at = time.monotonic()
-        threading.Thread(target=self._pump, name="MatAnyone2-submit", daemon=True).start()
-        threading.Thread(target=self._read_stdout, name="MatAnyone2-result", daemon=True).start()
-        threading.Thread(target=self._read_stderr, name="MatAnyone2-log", daemon=True).start()
-        threading.Thread(target=self._watch_process, name="MatAnyone2-watch", daemon=True).start()
+            self._pump_thread = pump
+            self._reader_thread = reader
+        pump.start()
+        reader.start()
+        threading.Thread(target=self._read_stderr, args=(proc,),
+                         name="MatAnyone2-log", daemon=True).start()
+        threading.Thread(target=self._watch_process, args=(proc,),
+                         name="MatAnyone2-watch", daemon=True).start()
         return True
 
+    # submit_yuv(..., borrow=True) is understood (see there).
+    accepts_borrowed_planes = True
+
     def submit_yuv(self, planes, pts_ms: float,
-                   sample_peak: Optional[int] = None) -> bool:
+                   sample_peak: Optional[int] = None, *,
+                   borrow: bool = False) -> bool:
+        """Offer a frame to the matting worker (latest-only, never blocks).
+
+        The planes are copied: the caller's buffers may be recycled as soon as
+        this returns. ``borrow=True`` is the caller's statement that they are
+        NOT -- that these arrays are private to the frame and never written
+        again (the HEVC source copies every plane out of the decoder). Planes
+        that NumPy itself allocated are then kept by reference until the pump
+        serialises them, which is the only time they are read. Measured
+        2026-12-04 at UHD 10-bit: the copy was 18 MB and 6 to 9 ms for every
+        displayed frame, on the thread that prepares the matte, and about four
+        frames in five were replaced before the worker took them.
+        """
         if not self.running or not planes or len(planes) != 3:
             return False
         pts = float(pts_ms)
@@ -1145,9 +1298,14 @@ class MatAnyone2Service:
                         # returns, so no redundant copy is required.
                         copied = tuple(np.ascontiguousarray(p)
                                        for p in (y, u, v))
+                    elif borrow and all(_is_private_plane(p)
+                                        for p in (y, u, v)):
+                        copied = (y, u, v)
                     else:
                         copied = tuple(np.ascontiguousarray(p).copy()
                                        for p in (y, u, v))
+                elif borrow and all(_is_private_plane(p) for p in source):
+                    copied = source
                 else:
                     copied = tuple(np.ascontiguousarray(p).copy()
                                    for p in source)
@@ -1260,26 +1418,63 @@ class MatAnyone2Service:
         with self._wake:
             self._stopping = True
             proc = self._proc
+            # Detach immediately: `running` must answer False and a
+            # subsequent start() must find a clean slot while the ladder
+            # below is still escalating.
+            self._proc = None
             self._pending = None
             self._latest = None
+            self._state = "off"
             self._wake.notify_all()
         if proc is None:
             return
+        # 09/08: this used to run the terminate/wait/kill ladder on the
+        # caller's thread -- the GUI thread on every file load, 2D->3D off
+        # and native-path loss. Tearing down a live CUDA process routinely
+        # exceeds the 50 ms first wait on Windows, so the realistic cost was
+        # the full ~0.55 s ladder, synchronously. The ladder now runs on a
+        # daemon thread; `timeout` keeps its meaning as the patience granted
+        # before escalation, with a floor high enough for the worker's clean
+        # shutdown path to actually win now that nobody is waiting on it.
+        threading.Thread(target=self._shutdown_process,
+                         args=(proc, max(0.5, float(timeout))),
+                         name="MatAnyone2-stop", daemon=True).start()
+
+    def _shutdown_process(self, proc, grace: float) -> None:
+        # 09/08: the worker has implemented {"kind": "shutdown"} (clean CUDA
+        # context release) since its first version, but the old ladder went
+        # straight to terminate(), leaving that path dead code. Send it
+        # first -- unless the pump holds the write lock: a worker that
+        # stopped reading stdin mid-payload leaves the pump blocked in
+        # write() with the pipe full, and a second blocking write here would
+        # wedge this ladder before it ever reached terminate().
+        graceful = False
+        if self._write_lock.acquire(blocking=False):
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b'{"kind":"shutdown"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    graceful = True
+            except Exception:
+                pass
+            finally:
+                self._write_lock.release()
+        if graceful:
+            try:
+                proc.wait(timeout=grace)
+                return
+            except Exception:
+                pass
         try:
             proc.terminate()
-            proc.wait(timeout=max(0.05, timeout))
-        except subprocess.TimeoutExpired:
+            proc.wait(timeout=0.5)
+        except Exception:
             try:
                 proc.kill()
                 proc.wait(timeout=0.5)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        with self._lock:
-            self._proc = None
-            self._state = "off"
+                pass
 
     def status(self) -> dict:
         with self._lock:
@@ -1310,16 +1505,16 @@ class MatAnyone2Service:
                 "generation": self._generation,
             }
 
-    def _pump(self) -> None:
+    def _pump(self, proc) -> None:
         while True:
             with self._wake:
                 while ((self._worker_busy or
                         (not self._controls and self._pending is None)) and
                        not self._stopping):
                     self._wake.wait(timeout=0.5)
-                    if self._proc is None or self._proc.poll() is not None:
+                    if self._proc is not proc or proc.poll() is not None:
                         return
-                if self._stopping:
+                if self._stopping or self._proc is not proc:
                     return
                 if self._state not in ("ready", "running", "degraded"):
                     # In particular, do not queue a reset behind model loading:
@@ -1341,7 +1536,7 @@ class MatAnyone2Service:
             try:
                 started = time.perf_counter()
                 if control is not None:
-                    self._send_header(control)
+                    self._send_header(control, proc=proc)
                     continue
                 if self.transport in ("yuv420", "yuv420-capped"):
                     y, u, v = (np.ascontiguousarray(np.asarray(p))
@@ -1388,20 +1583,25 @@ class MatAnyone2Service:
                 elif self.transport == "rgb8":
                     payload = rgb.tobytes(order="C")
                 frame_header["size"] = len(payload)
-                self._send_header(frame_header, payload)
+                self._send_header(frame_header, payload, proc=proc)
                 with self._lock:
                     self._last_prep_ms = (time.perf_counter() - started) * 1000.0
                     self._last_input_shape = input_shape
             except Exception as exc:
                 with self._wake:
+                    if self._proc is not proc:
+                        # A later run owns the shared state; a failed write
+                        # to a process being torn down must not stomp it.
+                        return
                     self._worker_busy = False
                     self._error = f"submit: {exc}"
                     self._wake.notify()
                 log.warning("[MATANYONE2] frame submission failed: %s", exc)
 
     def _send_header(self, header: dict, payload: bytes = b"", *,
-                     tolerate_failure: bool = False) -> None:
-        proc = self._proc
+                     proc=None, tolerate_failure: bool = False) -> None:
+        if proc is None:
+            proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             if tolerate_failure:
                 return
@@ -1429,12 +1629,11 @@ class MatAnyone2Service:
             remaining -= len(block)
         return b"".join(chunks)
 
-    def _read_stdout(self) -> None:
-        proc = self._proc
+    def _read_stdout(self, proc) -> None:
         if proc is None or proc.stdout is None:
             return
         try:
-            while not self._stopping:
+            while not self._stopping and self._proc is proc:
                 line = proc.stdout.readline()
                 if not line:
                     return
@@ -1493,13 +1692,24 @@ class MatAnyone2Service:
                     self._state = "running"
                     self._error = ""
         except Exception as exc:
-            if not self._stopping:
+            if not self._stopping and self._proc is proc:
                 with self._lock:
                     self._state, self._error = "error", f"protocol: {exc}"
                 log.exception("[MATANYONE2] result protocol failed")
+        finally:
+            # 09/08: a framing error between a "matte" header and its payload
+            # used to exit this thread with _worker_busy still True. The pump
+            # then waited forever, reset() controls piled up unread, and only
+            # an app restart recovered. Whatever ends this thread, the gate
+            # it owns must not outlive it -- but only for OUR run: after an
+            # asynchronous stop()/restart the state belongs to a newer
+            # process.
+            with self._wake:
+                if self._proc is proc:
+                    self._worker_busy = False
+                    self._wake.notify_all()
 
-    def _read_stderr(self) -> None:
-        proc = self._proc
+    def _read_stderr(self, proc) -> None:
         if proc is None or proc.stderr is None:
             return
         while not self._stopping:
@@ -1508,11 +1718,13 @@ class MatAnyone2Service:
                 return
             log.info("[worker] %s", line.decode("utf-8", "replace").rstrip())
 
-    def _watch_process(self) -> None:
-        proc = self._proc
+    def _watch_process(self, proc) -> None:
         if proc is None:
             return
         code = proc.wait()
+        if self._proc is not proc:
+            # Detached by stop(); a later run may own the state by now.
+            return
         if not self._stopping and code != 0:
             with self._lock:
                 self._state = "error"

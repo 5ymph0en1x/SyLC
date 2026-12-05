@@ -1,0 +1,579 @@
+{
+ "schema": 1,
+ "label": "Human matte — MatAnyone 2",
+ "revision": "46e0d5f3de0df6ef",
+ "licence": {
+  "name": "S-Lab License 1.0 (non-commercial use only)",
+  "url": "https://github.com/pq-yang/MatAnyone2/blob/0079197acd6d16a741f71558809c06c586c579e0/LICENSE.txt"
+ },
+ "python": {
+  "version": "3.14.2",
+  "tag": "cp314",
+  "platform": "win_amd64"
+ },
+ "gpu": {
+  "min_compute_capability": 70
+ },
+ "bytes": 3313271025,
+ "installed_bytes": 5200000000,
+ "artifacts": [
+  {
+   "kind": "python",
+   "name": "python-3.14.2-embed-amd64.zip",
+   "url": "https://www.python.org/ftp/python/3.14.2/python-3.14.2-embed-amd64.zip",
+   "bytes": 12011844,
+   "sha256": "f05e28d161c6b15af64a7cb7f08b4a22b3a6b03eee71baee24ea557b3bdd5798",
+   "dest": "python/"
+  },
+  {
+   "kind": "wheel",
+   "name": "torch-2.10.0+cu128-cp314-cp314-win_amd64.whl",
+   "url": "https://download-r2.pytorch.org/whl/cu128/torch-2.10.0%2Bcu128-cp314-cp314-win_amd64.whl",
+   "bytes": 2886130720,
+   "sha256": "c57017ca29e62271e362fdeee7d20070e254755a5148b30b553d8a10fc83c7ef"
+  },
+  {
+   "kind": "wheel",
+   "name": "torchvision-0.25.0+cu128-cp314-cp314-win_amd64.whl",
+   "url": "https://download-r2.pytorch.org/whl/cu128/torchvision-0.25.0%2Bcu128-cp314-cp314-win_amd64.whl",
+   "bytes": 9654289,
+   "sha256": "a52ff3b072e89280f41499813e11c418d168ffc502b86cb17767bab29f432b3a"
+  },
+  {
+   "kind": "wheel",
+   "name": "certifi-2026.7.22-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/0b/a7/71ac2cff56fec219ed242bb11b8efb69fcc4bec75db06fb7bfe35de520e6/certifi-2026.7.22-py3-none-any.whl",
+   "bytes": 136983,
+   "sha256": "62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775"
+  },
+  {
+   "kind": "wheel",
+   "name": "charset_normalizer-3.4.9-cp314-cp314-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/49/fd/a1d26144398c67486422a72bf5812cda22cb4ccfcd95a290fb41ceb4b8e2/charset_normalizer-3.4.9-cp314-cp314-win_amd64.whl",
+   "bytes": 162796,
+   "sha256": "16b65ea0f2465b6fb52aa22de5eca612aa964ddfec00a912e26f4656cbef890b"
+  },
+  {
+   "kind": "wheel",
+   "name": "colorama-0.4.6-py2.py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl",
+   "bytes": 25335,
+   "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"
+  },
+  {
+   "kind": "wheel",
+   "name": "filelock-3.29.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/81/47/dd9a212ef6e343a6857485ffe25bba537304f1913bdbed446a23f7f592e1/filelock-3.29.0-py3-none-any.whl",
+   "bytes": 39812,
+   "sha256": "96f5f6344709aa1572bbf631c640e4ebeeb519e08da902c39a001882f30ac258"
+  },
+  {
+   "kind": "wheel",
+   "name": "fsspec-2026.4.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/d5/0c/043d5e551459da400957a1395e0febbf771446ff34291afcbe3d8be2a279/fsspec-2026.4.0-py3-none-any.whl",
+   "bytes": 203402,
+   "sha256": "11ef7bb35dab8a394fde6e608221d5cf3e8499401c249bebaeaad760a1a8dec2"
+  },
+  {
+   "kind": "wheel",
+   "name": "huggingface_hub-0.36.2-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/a8/af/48ac8483240de756d2438c380746e7130d1c6f75802ef22f3c6d49982787/huggingface_hub-0.36.2-py3-none-any.whl",
+   "bytes": 566395,
+   "sha256": "48f0c8eac16145dfce371e9d2d7772854a4f591bcb56c9cf548accf531d54270"
+  },
+  {
+   "kind": "wheel",
+   "name": "hydra_core-1.3.4-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/ed/cd/a568610bafe991fdd3f628fb606316b3b2be52ded019284e895d9beb3a1e/hydra_core-1.3.4-py3-none-any.whl",
+   "bytes": 155478,
+   "sha256": "e58683692904a09f1fdfffa1a9b86bfd94e215b59f1ee17e7cd7d92738090d33"
+  },
+  {
+   "kind": "wheel",
+   "name": "idna-3.18-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/1e/5e/d4e9f1a599fb8e573b7b87160658329fbf28d19eac2718f51fc3def3aa5a/idna-3.18-py3-none-any.whl",
+   "bytes": 65455,
+   "sha256": "7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2"
+  },
+  {
+   "kind": "wheel",
+   "name": "imageio-2.25.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/48/c7/1226f9ee3935c79fb46cb345a55ca422f2cf93962352c9ca0c32dddac765/imageio-2.25.0-py3-none-any.whl",
+   "bytes": 3368409,
+   "sha256": "9ef2fdef1235eef849b1aea399f08508493624a2a2c8cc3bba957dabb7d0b79f"
+  },
+  {
+   "kind": "wheel",
+   "name": "jinja2-3.1.6-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl",
+   "bytes": 134899,
+   "sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
+  },
+  {
+   "kind": "wheel",
+   "name": "markupsafe-3.0.3-cp314-cp314-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/28/52/182836104b33b444e400b14f797212f720cbc9ed6ba34c800639d154e821/markupsafe-3.0.3-cp314-cp314-win_amd64.whl",
+   "bytes": 15341,
+   "sha256": "bdc919ead48f234740ad807933cdf545180bfbe9342c2bb451556db2ed958581"
+  },
+  {
+   "kind": "wheel",
+   "name": "mpmath-1.3.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl",
+   "bytes": 536198,
+   "sha256": "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c"
+  },
+  {
+   "kind": "wheel",
+   "name": "networkx-3.6.1-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/9e/c9/b2622292ea83fbb4ec318f5b9ab867d0a28ab43c5717bb85b0a5f6b3b0a4/networkx-3.6.1-py3-none-any.whl",
+   "bytes": 2068504,
+   "sha256": "d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762"
+  },
+  {
+   "kind": "wheel",
+   "name": "numpy-2.4.4-cp314-cp314-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/fa/22/4cc31a62a6c7b74a8730e31a4274c5dc80e005751e277a2ce38e675e4923/numpy-2.4.4-cp314-cp314-win_amd64.whl",
+   "bytes": 12449181,
+   "sha256": "715d1c092715954784bc79e1174fc2a90093dc4dc84ea15eb14dad8abdcdeb74"
+  },
+  {
+   "kind": "wheel",
+   "name": "omegaconf-2.3.1-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/a4/0e/152509871bf30df6fc38569f52a2db9b55dd41aae957adae50a053ac7778/omegaconf-2.3.1-py3-none-any.whl",
+   "bytes": 79502,
+   "sha256": "3d701d14e9a8828f1edd28bb70b725908b34277cdd72cf7d6a83f94dadc6b6a0"
+  },
+  {
+   "kind": "wheel",
+   "name": "opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/b8/88/763b967f7efd7226b82c9fae16d560cba049b1f0c036647e65c610fd636e/opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl",
+   "bytes": 43825962,
+   "sha256": "829717b6a95554f273e49e357cee3b3a2a26b6f4842fbc1bed2b45bdd8f87e0e"
+  },
+  {
+   "kind": "wheel",
+   "name": "packaging-26.2-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/df/b2/87e62e8c3e2f4b32e5fe99e0b86d576da1312593b39f47d8ceef365e95ed/packaging-26.2-py3-none-any.whl",
+   "bytes": 100195,
+   "sha256": "5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e"
+  },
+  {
+   "kind": "wheel",
+   "name": "pillow-12.2.0-cp314-cp314-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/cd/8b/601e6566b957ca50e28725cb6c355c59c2c8609751efbecd980db44e0349/pillow-12.2.0-cp314-cp314-win_amd64.whl",
+   "bytes": 7217400,
+   "sha256": "4e6c62e9d237e9b65fac06857d511e90d8461a32adcc1b9065ea0c0fa3a28150"
+  },
+  {
+   "kind": "wheel",
+   "name": "pyyaml-6.0.3-cp314-cp314-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/23/20/bb6982b26a40bb43951265ba29d4c246ef0ff59c9fdcdf0ed04e0687de4d/pyyaml-6.0.3-cp314-cp314-win_amd64.whl",
+   "bytes": 156429,
+   "sha256": "4a2e8cebe2ff6ab7d1050ecd59c25d4c8bd7e6f400f5f82b96557ac0abafd0ac"
+  },
+  {
+   "kind": "wheel",
+   "name": "requests-2.34.2-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
+   "bytes": 73075,
+   "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"
+  },
+  {
+   "kind": "wheel",
+   "name": "setuptools-78.1.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/54/21/f43f0a1fa8b06b32812e0975981f4677d28e0f3271601dc88ac5a5b83220/setuptools-78.1.0-py3-none-any.whl",
+   "bytes": 1256108,
+   "sha256": "3e386e96793c8702ae83d17b853fb93d3e09ef82ec62722e61da5cd22376dcd8"
+  },
+  {
+   "kind": "wheel",
+   "name": "sympy-1.14.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl",
+   "bytes": 6299353,
+   "sha256": "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5"
+  },
+  {
+   "kind": "wheel",
+   "name": "tqdm-4.70.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/f9/1c/01bfd571a64e7f270e6bab5e33777debe0edc56759233ce84f27dec92d14/tqdm-4.70.0-py3-none-any.whl",
+   "bytes": 80184,
+   "sha256": "7f585706bfddbdebf89daac705b2dfcc16890130727d3197ca62c732b4310953"
+  },
+  {
+   "kind": "wheel",
+   "name": "typing_extensions-4.15.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/18/67/36e9267722cc04a6b9f15c7f3441c2363321a3ea07da7ae0c0707beb2a9c/typing_extensions-4.15.0-py3-none-any.whl",
+   "bytes": 44614,
+   "sha256": "f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548"
+  },
+  {
+   "kind": "wheel",
+   "name": "urllib3-2.7.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/7f/3e/5db95bcf282c52709639744ca2a8b149baccf648e39c8cc87553df9eae0c/urllib3-2.7.0-py3-none-any.whl",
+   "bytes": 131087,
+   "sha256": "9fb4c81ebbb1ce9531cce37674bbc6f1360472bc18ca9a553ede278ef7276897"
+  },
+  {
+   "kind": "sdist",
+   "name": "antlr4-python3-runtime-4.9.3.tar.gz",
+   "url": "https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/antlr4-python3-runtime-4.9.3.tar.gz",
+   "bytes": 117034,
+   "sha256": "f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b",
+   "members": "antlr4-python3-runtime-4.9.3/src/antlr4/",
+   "dest": "python/Lib/site-packages/antlr4/"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--LICENSE.txt",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/LICENSE.txt",
+   "bytes": 1928,
+   "sha256": "dec3847228f2b16bb699a93c46be8c6c4131b90bb4181a14735f1e0006269903",
+   "dest": "LICENSE-MATANYONE2.txt"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/__init__.py",
+   "bytes": 113,
+   "sha256": "d365a80eb1029450edb6800ef1912a37810848ecf3734546995c7960d30eafaa",
+   "dest": "python/Lib/site-packages/matanyone2/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--cli.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/cli.py",
+   "bytes": 6268,
+   "sha256": "df7dc2e10894642bc1cc3e4d5118a703c014e9557b99198e4ad5c4639467f00b",
+   "dest": "python/Lib/site-packages/matanyone2/cli.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--config--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/config/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/config/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--config--eval_matanyone_config.yaml",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/config/eval_matanyone_config.yaml",
+   "bytes": 1368,
+   "sha256": "031ef1d85c96dac48833c30facd3c49de4d47c4235c4f46b7ffc96934b2487eb",
+   "dest": "python/Lib/site-packages/matanyone2/config/eval_matanyone_config.yaml"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--config--hydra--job_logging--custom-no-rank.yaml",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/config/hydra/job_logging/custom-no-rank.yaml",
+   "bytes": 523,
+   "sha256": "947ae44823c554440ebd637701078bb72c451f79270535330250805aeeb38986",
+   "dest": "python/Lib/site-packages/matanyone2/config/hydra/job_logging/custom-no-rank.yaml"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--config--hydra--job_logging--custom.yaml",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/config/hydra/job_logging/custom.yaml",
+   "bytes": 566,
+   "sha256": "7532da5e833125da82f4bb2736d7c823f7d1f3961bcf4c3f031eed8222794e9b",
+   "dest": "python/Lib/site-packages/matanyone2/config/hydra/job_logging/custom.yaml"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--config--model--base.yaml",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/config/model/base.yaml",
+   "bytes": 1202,
+   "sha256": "e585eb2b4b5f708ac56e47d938e31a14f3438e98f0a1e2a5a4d2e1fb07b79f4e",
+   "dest": "python/Lib/site-packages/matanyone2/config/model/base.yaml"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/inference/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--image_feature_store.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/image_feature_store.py",
+   "bytes": 2400,
+   "sha256": "d396bb104f222f79b3ae7256431c069bcfbc2f906368248d5004fb26c93c1904",
+   "dest": "python/Lib/site-packages/matanyone2/inference/image_feature_store.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--inference_core.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/inference_core.py",
+   "bytes": 24055,
+   "sha256": "c916993372b31e9c98789faf15b9d4d71614f351338b6ac3cebcc5748f21988d",
+   "dest": "python/Lib/site-packages/matanyone2/inference/inference_core.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--kv_memory_store.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/kv_memory_store.py",
+   "bytes": 14512,
+   "sha256": "26342f6e28a83c693fa469e970ed61434ad26ad0e48749519a949d323f4fb73d",
+   "dest": "python/Lib/site-packages/matanyone2/inference/kv_memory_store.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--memory_manager.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/memory_manager.py",
+   "bytes": 20646,
+   "sha256": "ee9d518a48c366c1577ddaea77d09147ae8054e4eb7952354a97b2e1e061551c",
+   "dest": "python/Lib/site-packages/matanyone2/inference/memory_manager.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--object_info.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/object_info.py",
+   "bytes": 556,
+   "sha256": "e906c4a3eecea215dbf6fee29188d4cb2c1511f2a23a484fdcf0c483177078da",
+   "dest": "python/Lib/site-packages/matanyone2/inference/object_info.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--object_manager.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/object_manager.py",
+   "bytes": 5551,
+   "sha256": "5e61b1c972aae6776c049ca6f34b411c48a75d86bd1f670af8d2f2dcf51df077",
+   "dest": "python/Lib/site-packages/matanyone2/inference/object_manager.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--utils--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/utils/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/inference/utils/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--inference--utils--args_utils.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/inference/utils/args_utils.py",
+   "bytes": 802,
+   "sha256": "a1bbc54894808d242474413c171bddaf9dc27eb06bb7c47f38c7475049f2bf00",
+   "dest": "python/Lib/site-packages/matanyone2/inference/utils/args_utils.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/model/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--aux_modules.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/aux_modules.py",
+   "bytes": 3189,
+   "sha256": "92892d4afc51fa12fd560191d0fa5a583cb30c98a2793f7dc6b2b44ca30e1f37",
+   "dest": "python/Lib/site-packages/matanyone2/model/aux_modules.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--big_modules.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/big_modules.py",
+   "bytes": 14591,
+   "sha256": "fbd94eda9c8c428391215cad7ae449183259c955e37fbeb635a4f686d25ca86f",
+   "dest": "python/Lib/site-packages/matanyone2/model/big_modules.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--channel_attn.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/channel_attn.py",
+   "bytes": 1220,
+   "sha256": "162ac141d9c1fceb4f8b8046c20200b50976b8198d7d89c921668f243de683e2",
+   "dest": "python/Lib/site-packages/matanyone2/model/channel_attn.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--group_modules.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/group_modules.py",
+   "bytes": 4130,
+   "sha256": "5aa8f69e27e57381190173e453d359d1d0e65cfbd5d63c8e353f839284884018",
+   "dest": "python/Lib/site-packages/matanyone2/model/group_modules.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--matanyone2.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/matanyone2.py",
+   "bytes": 15892,
+   "sha256": "e4cde4000004a79db5f56dd9c3d97ca3784247ecaa4646fe3f0a481977019ee6",
+   "dest": "python/Lib/site-packages/matanyone2/model/matanyone2.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--modules.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/modules.py",
+   "bytes": 5757,
+   "sha256": "d348a0b785e53fc0f7b9525346a33c92a0c1e4f7d715b939bc0cf67518d83afb",
+   "dest": "python/Lib/site-packages/matanyone2/model/modules.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--transformer--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/transformer/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/model/transformer/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--transformer--object_summarizer.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/transformer/object_summarizer.py",
+   "bytes": 3421,
+   "sha256": "2c4bc5b87ddda2f2f409f7a810d3e10e3ff60cb49bb7404738c309415821991d",
+   "dest": "python/Lib/site-packages/matanyone2/model/transformer/object_summarizer.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--transformer--object_transformer.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/transformer/object_transformer.py",
+   "bytes": 9773,
+   "sha256": "5a0bc9e9e0c4eb0080c007ce7ffd6ea9ac99d817caca753998a5bcfb299fb1b7",
+   "dest": "python/Lib/site-packages/matanyone2/model/transformer/object_transformer.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--transformer--positional_encoding.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/transformer/positional_encoding.py",
+   "bytes": 4082,
+   "sha256": "111a0bb99c4445a6093465f5ba989820509f4d59e92bef4b873bd5297dc2321e",
+   "dest": "python/Lib/site-packages/matanyone2/model/transformer/positional_encoding.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--transformer--transformer_layers.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/transformer/transformer_layers.py",
+   "bytes": 5512,
+   "sha256": "dbee4b1a12251f366d238c89efb8dfff74e3de8c95755dcedf5583a70705d422",
+   "dest": "python/Lib/site-packages/matanyone2/model/transformer/transformer_layers.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--utils--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/utils/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/model/utils/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--utils--memory_utils.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/utils/memory_utils.py",
+   "bytes": 3658,
+   "sha256": "202b77f0cf10b65857c52ac481803b77049cb7ce35456c027c257cad9722749d",
+   "dest": "python/Lib/site-packages/matanyone2/model/utils/memory_utils.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--utils--parameter_groups.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/utils/parameter_groups.py",
+   "bytes": 2070,
+   "sha256": "82e69dcb0000e415c1ffa88c713324da7e2942840654e90bdaec742e80fda9fe",
+   "dest": "python/Lib/site-packages/matanyone2/model/utils/parameter_groups.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--model--utils--resnet.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/model/utils/resnet.py",
+   "bytes": 5882,
+   "sha256": "064974c63d2a1aeadf79644853b30f7fbc7e0984b8fb15e072fbed1c321860df",
+   "dest": "python/Lib/site-packages/matanyone2/model/utils/resnet.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--__init__.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/__init__.py",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "dest": "python/Lib/site-packages/matanyone2/utils/__init__.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--device.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/device.py",
+   "bytes": 1071,
+   "sha256": "733fbaf765746dbd105054790691ac53f4262d9d19995fffc31596b20cd9910b",
+   "dest": "python/Lib/site-packages/matanyone2/utils/device.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--download_util.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/download_util.py",
+   "bytes": 3747,
+   "sha256": "cc3a5ed28d06acf452460d04201c847f42158063ecb7b470747db268981dd524",
+   "dest": "python/Lib/site-packages/matanyone2/utils/download_util.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--get_default_model.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/get_default_model.py",
+   "bytes": 936,
+   "sha256": "027445cf4f9f2fd22abe4b180800c4eeb9d9005230fcae1a9b6342a6cd47efe9",
+   "dest": "python/Lib/site-packages/matanyone2/utils/get_default_model.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--inference_utils.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/inference_utils.py",
+   "bytes": 2093,
+   "sha256": "ca05688766d93e92ebde8a96ab41c36ad31a5f7567fa834c66aeeb6e8bcd0de8",
+   "dest": "python/Lib/site-packages/matanyone2/utils/inference_utils.py"
+  },
+  {
+   "kind": "source",
+   "name": "matanyone2-src--matanyone2--utils--tensor_utils.py",
+   "url": "https://raw.githubusercontent.com/pq-yang/MatAnyone2/0079197acd6d16a741f71558809c06c586c579e0/matanyone2/utils/tensor_utils.py",
+   "bytes": 2008,
+   "sha256": "cf6df5a7ab00e8b2f5226b88b180e3b9938805861db7d90890e33501ee1958ed",
+   "dest": "python/Lib/site-packages/matanyone2/utils/tensor_utils.py"
+  },
+  {
+   "kind": "weight",
+   "name": "matanyone2.pth",
+   "url": "https://github.com/pq-yang/MatAnyone2/releases/download/v1.0.0/matanyone2.pth",
+   "bytes": 141429115,
+   "sha256": "5e9821e4087231427376b437c85bb6e072b41e582314f06fd524f75bc4af5914",
+   "dest": "weights/matanyone2.pth"
+  },
+  {
+   "kind": "weight",
+   "name": "lraspp_mobilenet_v3_large-d234d4ea.pth",
+   "url": "https://download.pytorch.org/models/lraspp_mobilenet_v3_large-d234d4ea.pth",
+   "bytes": 13097061,
+   "sha256": "d234d4eae9d55d5f76de18b77cf0dc62c66fe5c5482758209d00f950c92bb280",
+   "dest": "weights/lraspp_mobilenet_v3_large-d234d4ea.pth"
+  },
+  {
+   "kind": "weight",
+   "name": "resnet18-5c106cde.pth",
+   "url": "https://download.pytorch.org/models/resnet18-5c106cde.pth",
+   "bytes": 46827520,
+   "sha256": "5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8",
+   "dest": "weights/torch-cache/hub/checkpoints/resnet18-5c106cde.pth"
+  },
+  {
+   "kind": "weight",
+   "name": "resnet50-19c8e357.pth",
+   "url": "https://download.pytorch.org/models/resnet50-19c8e357.pth",
+   "bytes": 102502400,
+   "sha256": "19c8e3572231adff6824a2da93fd67b5986919a2e65f8b6007eab4edee220097",
+   "dest": "weights/torch-cache/hub/checkpoints/resnet50-19c8e357.pth"
+  },
+  {
+   "kind": "weight",
+   "name": "mobilenet_v3_large-8738ca79.pth",
+   "url": "https://download.pytorch.org/models/mobilenet_v3_large-8738ca79.pth",
+   "bytes": 22139423,
+   "sha256": "8738ca797c879b547d18bbd15da5736ff2557b2036a9af72225393ca61759a04",
+   "dest": "weights/torch-cache/hub/checkpoints/mobilenet_v3_large-8738ca79.pth"
+  }
+ ]
+}

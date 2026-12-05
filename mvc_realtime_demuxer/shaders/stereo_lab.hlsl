@@ -268,6 +268,30 @@ float4 PS_PairField(VSOut i) : SV_Target {
     return node;
 }
 
+// Does ANY nearby other-eye pixel claim this source point?  A continuous
+// claim field (a surface, including sloped disparity and the grid-upsample
+// registration ramp) sweeps through every source coordinate it covers at
+// ~1 px per destination pixel, so a genuine-but-misregistered correspondence
+// always leaves a claimant within a fraction of a pixel of s somewhere near
+// the predicted conjugate.  Occlusion is the one thing that cannot: the other
+// eye's claims JUMP across the whole occluded source interval (measured:
+// 960.4 -> 977.6 between adjacent pixels), stranding s inside a claim gap.
+float conjugate_claim_error_px(Texture2D<uint> other_provenance,
+                               float other_x, float row_v,
+                               float source_x, float first_error_px) {
+    float best = first_error_px;
+    [unroll]
+    for (int tap = 0; tap < 16; ++tap) {
+        float offset = (tap < 8 ? -1.0 : 1.0) * (float)((tap & 7) + 1);
+        float x = other_x + offset * inv_w;
+        if (x <= 0.0 || x >= 1.0) continue;
+        float claim = decode_provenance(point_load_u32(
+            other_provenance, float2(x, row_v))).base_x;
+        best = min(best, abs(claim - source_x) / max(inv_w, 1e-8));
+    }
+    return best;
+}
+
 // For a symmetric stereo pair, a source point s observed at x in one eye must
 // appear at x' = 2s-x in the other.  Following the other provenance back must
 // recover both s and x.  This is stronger than comparing two depth values at
@@ -324,6 +348,25 @@ float reciprocal_guard(float2 destination_uv,
     // Ignore subpixel quantization and start correcting only once fusion can
     // genuinely disagree.  The soft upper knee avoids a binary contour.
     float geometry_guard = smoothstep(0.85, 3.40, geometry_error);
+    // Half-occlusion veto.  When the conjugate probe lands on a DIFFERENT
+    // layer, the current source point is monocular — the strip just beyond a
+    // disocclusion reveal, genuinely visible in this eye and hidden by the
+    // occluder in the other.  No cyclopean node exists there; "correcting"
+    // toward the midpoint of two layers manufactures foreground over
+    // legitimately revealed background (measured: raw 94/99/88/65 -> 200 fg
+    // codes).  The fill bits cannot mark this strip — it is not warp fill —
+    // so occlusion is recognized the way visibility is defined: NO other-eye
+    // pixel near the predicted conjugate claims this source point.  A
+    // misregistered-but-visible point always has a claimant within a
+    // fraction of a pixel (continuous claim sweep, see above); a point inside
+    // a claim gap has none closer than its distance to the gap edge.  The
+    // knee sits just above the sweep's worst sampling residual (~0.6 px at
+    // 1 px taps) and is fully engaged before the 2 px error a midpoint
+    // correction could visibly displace.
+    float claim_error_px = conjugate_claim_error_px(
+        other_provenance, other_x, destination_uv.y,
+        current.base_x, source_error_px);
+    geometry_guard *= 1.0 - smoothstep(0.85, 1.70, claim_error_px);
     float other_separation_px = abs(other_x - other.base_x) /
                                 max(inv_w, 1e-8);
     // A real cyclopean node is supported by both projections.  Using the

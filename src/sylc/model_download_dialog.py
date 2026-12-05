@@ -1,5 +1,5 @@
 # model_download_dialog.py
-"""Qt front end for model_fetcher, trt_fetcher and trt_engines.
+"""Qt front end for model_fetcher, trt_fetcher, trt_engines and matte_fetcher.
 
 Separate from SyLC_3D_Player.py on purpose: that file is already ~10k lines, and
 this dialog has one job. It knows nothing about the player -- it takes a
@@ -8,10 +8,11 @@ manifest path and the directories to work in, and reports what it did.
 import os
 import threading
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QProgressBar, QPushButton, QVBoxLayout)
 
+from sylc import matte_fetcher
 from sylc import model_fetcher
 from sylc import trt_engines
 from sylc import trt_fetcher
@@ -226,9 +227,118 @@ class _TrtWorker(QObject):
                        f"({failed}). The player keeps using DirectML.")
 
 
+def _matte_summary(manifest, directory, gpu_name):
+    """What the user is agreeing to before 3.1 GiB start moving: the sizes, the
+    place, and the licence -- MatAnyone 2 is its authors' work under their
+    terms, fetched from their servers, and accepting those terms is the user's
+    act, not something the player may do on their behalf."""
+    return "\n".join((
+        "Install the human matte (MatAnyone 2)?",
+        "",
+        "It follows the people on screen frame by frame, so the 2D→3D "
+        "conversion keeps their outline clean against the background.",
+        "",
+        f"•  Download: {_human(manifest.size)}, from python.org, pytorch.org, "
+        f"pypi.org and github.com — every file is checked against its "
+        f"published SHA-256.",
+        f"•  On disk: {_human(manifest.installed_size)}, in {directory}",
+        f"•  Runs on: {gpu_name}",
+        "",
+        f"MatAnyone 2 is distributed by its authors under the "
+        f"{manifest.licence_name}. Installing it means you accept that "
+        f"licence:",
+        manifest.licence_url,
+        "",
+        "You can cancel at any time and resume later; what is already "
+        "downloaded is kept."))
+
+
+def _matte_piece(name):
+    """A file name the status line can show: "torch-2.10.0+cu128-cp314-…whl"
+    reads as noise, "torch" is what is being unpacked."""
+    if name.startswith("matanyone2-src--") or name.endswith(".pth"):
+        return "MatAnyone 2"
+    if name.startswith("python-"):
+        return "Python"
+    return name.split("-", 1)[0].replace("_", " ")
+
+
+class _MatteWorker(QObject):
+    """Confirm, download, assemble, check -- one worker, one cancel.
+
+    The confirmation is asked from here, as for TensorRT, so the whole
+    operation is one thing the dialog started and one thing it can cancel.
+    Nothing here decides whether the runtime is usable: `matte_fetcher.install`
+    writes the marker only after the assembled interpreter has imported the
+    matte and reached the GPU.
+    """
+    progress = Signal(str, "qint64", "qint64")   # message, done, total
+    confirm = Signal(str)                        # summary; answered by answer()
+    done = Signal(bool, str)
+
+    def __init__(self, manifest, target, gpu_name):
+        super().__init__()
+        self._manifest = manifest
+        self._target = target
+        self._gpu_name = gpu_name
+        self.cancel = threading.Event()
+        self._answered = threading.Event()
+        self._accepted = False
+
+    def answer(self, accepted):
+        """Called on the GUI thread once the confirmation has been shown."""
+        self._accepted = bool(accepted)
+        self._answered.set()
+
+    def _wait_for_answer(self):
+        while not self._answered.wait(0.1):
+            if self.cancel.is_set():
+                return False
+        return self._accepted and not self.cancel.is_set()
+
+    def _on_progress(self, stage, name, done, total):
+        if stage == matte_fetcher.DOWNLOAD:
+            self.progress.emit(
+                f"Downloading the human matte — {_human(done)} of "
+                f"{_human(total)}", int(done), int(total))
+        elif stage == matte_fetcher.UNPACK:
+            self.progress.emit(f"Installing {_matte_piece(name)}…",
+                               int(done), int(total))
+        else:
+            # total 0: the bar shows activity, there is nothing to count.
+            self.progress.emit("Checking the installed matte on the GPU — "
+                               "the first start takes a minute…", 0, 0)
+
+    def run(self):
+        try:
+            self.confirm.emit(_matte_summary(
+                self._manifest, self._target, self._gpu_name))
+            if not self._wait_for_answer():
+                self.done.emit(False, "Cancelled.")
+                return
+            matte_fetcher.install(self._manifest, self._target,
+                                  progress=self._on_progress,
+                                  cancel=self.cancel)
+        except model_fetcher.ModelFetchCancelled:
+            self.done.emit(False, "Cancelled — click Resume to continue; "
+                                  "everything already downloaded is kept.")
+        except model_fetcher.NotEnoughSpace as exc:
+            self.done.emit(False, f"Not enough disk space: {exc}")
+        except model_fetcher.ModelFetchError as exc:
+            self.done.emit(False, f"The human matte was not installed: {exc}")
+        except Exception as exc:                       # network, disk, HTTP
+            self.done.emit(False, f"The human matte was not installed: {exc}")
+        else:
+            self.done.emit(True, "Human matte installed — it is used from the "
+                                 "next 2D→3D frame on.")
+
+
 class ModelDownloadDialog(QDialog):
     def __init__(self, manifest_path, models_dir, parent=None, ort_dir=None,
-                 models_dirs=None, playback_active=False):
+                 models_dirs=None, playback_active=False,
+                 matte_manifest_path=None, matte_dirs=None,
+                 matte_install_dir=None, matte_runtime_found=False,
+                 start_matte_install=False):
         super().__init__(parent)
         self.setWindowTitle("2D→3D depth models")
         self.setMinimumWidth(560)
@@ -258,6 +368,26 @@ class ModelDownloadDialog(QDialog):
         self._unpublished = self._manifest.revision == "PENDING_UPLOAD"
         self._thread = None
         self._worker = None
+        # The human matte, the fourth thing this dialog provisions. Its
+        # manifest travels with the player like the depth one; a build without
+        # it simply has no row. The host says where an install is looked for,
+        # where a new one goes, and whether the player already finds a runtime
+        # it can run (a developer's own environment counts) -- this dialog
+        # still knows nothing about the player.
+        self._matte_manifest = None
+        if matte_manifest_path:
+            try:
+                self._matte_manifest = matte_fetcher.load_manifest(
+                    matte_manifest_path)
+            except (OSError, ValueError, KeyError):
+                self._matte_manifest = None
+        self._matte_target = matte_install_dir
+        self._matte_dirs = tuple(matte_dirs or (
+            (matte_install_dir,) if matte_install_dir else ()))
+        self._matte_runtime_found = bool(matte_runtime_found)
+        self._matte_gpu = (trt_runtime.detect_gpu()
+                           if self._matte_manifest is not None else None)
+        self.matte_installed = False     # set when THIS dialog installed it
 
         self._layout = QVBoxLayout(self)
         self._layout.addWidget(QLabel(
@@ -283,6 +413,17 @@ class ModelDownloadDialog(QDialog):
         trt_row.addWidget(self._trt_label, 1)
         trt_row.addWidget(self._trt_button)
         self._layout.addLayout(trt_row)
+
+        # And a fourth for the human matte: same shape, same place to look.
+        self._matte_label = self._matte_button = None
+        if self._matte_manifest is not None and self._matte_target:
+            matte_row = QHBoxLayout()
+            self._matte_label = QLabel()
+            self._matte_button = QPushButton("Install")
+            self._matte_button.clicked.connect(self._start_matte)
+            matte_row.addWidget(self._matte_label, 1)
+            matte_row.addWidget(self._matte_button)
+            self._layout.addLayout(matte_row)
 
         self._bar = QProgressBar()
         self._bar.setRange(0, 100)
@@ -317,6 +458,11 @@ class ModelDownloadDialog(QDialog):
             self._status.setText(
                 "The model repository has not been published yet — this build "
                 "cannot download them.")
+        if start_matte_install and self._matte_can_install():
+            # The menu's "Human matte" row was clicked with nothing installed:
+            # the click already said what is wanted, so the dialog opens on the
+            # confirmation instead of asking for a second click.
+            QTimer.singleShot(0, self._start_matte)
 
     def refresh(self):
         # Two independent reasons a pack cannot be fetched right now. refresh()
@@ -337,6 +483,7 @@ class ModelDownloadDialog(QDialog):
                 button.setText("Download")
             button.setEnabled(not blocked)
         self._refresh_trt()
+        self._refresh_matte()
 
     def _refresh_trt(self):
         """Re-reads the TensorRT runtime's state from disk.
@@ -373,7 +520,63 @@ class ModelDownloadDialog(QDialog):
 
         staged = self._ort_dir and os.path.isdir(
             trt_fetcher.staging_dir(self._ort_dir))
+        staged = staged or (self._matte_label is not None and os.path.isdir(
+            matte_fetcher.staging_dir(self._matte_target)))
         self._discard_button.setVisible(bool(staged) and self._thread is None)
+
+    def _matte_status(self):
+        return matte_fetcher.status(self._matte_manifest, self._matte_dirs,
+                                    self._matte_target)
+
+    def _matte_gpu_ok(self):
+        gpu = self._matte_gpu
+        return (gpu is not None
+                and gpu.sm >= self._matte_manifest.min_compute_capability)
+
+    def _matte_can_install(self):
+        return (self._matte_label is not None and self._thread is None
+                and not self._matte_runtime_found and self._matte_gpu_ok()
+                and not self._matte_status().installed)
+
+    def _refresh_matte(self):
+        """Re-reads the human matte's state from disk -- in refresh() for the
+        same reason as the TensorRT row: an install changes it under us."""
+        if self._matte_label is None:
+            return
+        label, button = self._matte_label, self._matte_button
+        manifest = self._matte_manifest
+        status = self._matte_status()
+        gpu = self._matte_gpu
+        actionable = True
+        if status.installed:
+            text, verb = f"installed ({_human(manifest.installed_size)})", None
+        elif self._matte_runtime_found:
+            text, verb = "installed (developer runtime)", None
+        elif gpu is None:
+            text, verb = "needs an NVIDIA graphics card", None
+            actionable = False
+        elif not self._matte_gpu_ok():
+            text, verb = (f"{gpu.short_name} is older than its PyTorch build "
+                          f"supports"), None
+            actionable = False
+        elif status.state == matte_fetcher.PARTIAL:
+            text = (f"install interrupted, "
+                    f"{_human(status.missing_bytes)} left to download")
+            verb = "Resume"
+        else:
+            text = f"not installed, {_human(manifest.size)} to download"
+            verb = "Install"
+        label.setText(f"Human matte (MatAnyone 2) — {text}")
+        # Greyed only for the verdicts the user can do nothing about here.
+        label.setEnabled(actionable)
+        label.setToolTip(
+            "Keeps people cleanly separated from the background in 2D→3D "
+            "conversion. Non-commercial licence: "
+            f"{manifest.licence_name}.")
+        button.setVisible(verb is not None)
+        if verb is not None:
+            button.setText(verb)
+        button.setEnabled(verb is not None and self._thread is None)
 
     def _start(self, pack_key):
         if self._thread is not None or self._unpublished:
@@ -387,6 +590,15 @@ class ModelDownloadDialog(QDialog):
         worker = _TrtWorker(self._ort_dir, self._models_dirs)
         worker.confirm.connect(self._on_confirm)
         self._begin(worker, self._on_trt_progress)
+
+    def _start_matte(self):
+        if not self._matte_can_install():
+            return
+        gpu = self._matte_gpu
+        worker = _MatteWorker(self._matte_manifest, self._matte_target,
+                              gpu.name if gpu else "")
+        worker.confirm.connect(self._on_matte_confirm)
+        self._begin(worker, self._on_matte_progress)
 
     def _begin(self, worker, progress_slot):
         self._worker = worker
@@ -412,6 +624,25 @@ class ModelDownloadDialog(QDialog):
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         worker.answer(answer == QMessageBox.StandardButton.Ok)
 
+    def _on_matte_confirm(self, summary):
+        worker = self._worker
+        if worker is None:
+            return
+        answer = QMessageBox.question(
+            self, "Install the human matte", summary,
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        worker.answer(answer == QMessageBox.StandardButton.Ok)
+
+    def _on_matte_progress(self, message, done, total):
+        # total 0 is the fetcher's "nothing to count" (the GPU check): the bar
+        # then shows activity rather than a percentage it does not have.
+        if total > 0:
+            self._bar.setRange(0, 100)
+            self._bar.setValue(int(done * 100 / total))
+        else:
+            self._bar.setRange(0, 0)
+        self._status.setText(message)
+
     def _on_progress(self, name, done, total):
         # Pack-level only. Six files now transfer at once, so `name` changes
         # several times a second and a per-file label reads as a glitch rather
@@ -430,10 +661,13 @@ class ModelDownloadDialog(QDialog):
         self._status.setText(message)
 
     def _on_done(self, ok, message):
+        if ok and isinstance(self._worker, _MatteWorker):
+            self.matte_installed = True
         self._thread.quit()
         self._thread.wait()
         self._thread = None
         self._worker = None
+        self._bar.setRange(0, 100)
         self._bar.setVisible(False)
         self._cancel_button.setVisible(False)
         self._close_button.setEnabled(True)
@@ -449,13 +683,19 @@ class ModelDownloadDialog(QDialog):
             if hasattr(worker, "answer"):
                 worker.answer(False)
         self._status.setText(
+            "Cancelling…" if isinstance(worker, (_Worker, _MatteWorker)) else
             "Cancelling — an engine build already running finishes first, so "
             "its work is not thrown away…")
 
     def _discard_staging(self):
-        if self._thread is not None or not self._ort_dir:
+        if self._thread is not None:
             return
-        if trt_fetcher.discard_staging(self._ort_dir):
+        discarded = bool(self._ort_dir) and trt_fetcher.discard_staging(
+            self._ort_dir)
+        if self._matte_label is not None and matte_fetcher.discard_staging(
+                self._matte_target):
+            discarded = True
+        if discarded:
             self._status.setText("Partial download discarded.")
         self.refresh()
 

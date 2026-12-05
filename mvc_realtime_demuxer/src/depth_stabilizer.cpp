@@ -73,6 +73,7 @@ void DepthStabilizer::reset() {
     last_depth_residual_ = 0.0f;
     residual_baseline_ = 0.0f;
     residual_baseline_primed_ = false;
+    ms_since_last_cut_ = 1.0e9f;
     tone_primed_ = false;
     convergence_primed_ = false;
     auto_convergence_ = 0.5f;
@@ -336,6 +337,12 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
         for (float value : stability_) stability_sum += value;
         last_stability_ = static_cast<float>(stability_sum / n);
     } else {
+        // Video-time since the last cut, saturated (storm refractory, see
+        // cut_storm_hardening in the header). Advanced before the gates so
+        // "within the refractory" means strictly less than cut_refractory_ms
+        // of video between two cut frames.
+        ms_since_last_cut_ =
+            std::min(1.0e9f, ms_since_last_cut_ + source_dt_ms_);
         float a = 1.0f, b = 0.0f;
         if (confidence) {
             // Confidence-weighted affine alignment. DA3's uncertain sky,
@@ -435,6 +442,16 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
             // structure, so treat it as a cut.
             cut = true;
             last_depth_residual_ = -1.0f;
+            // Two flat->structured teleports inside one refractory window is
+            // model garbage, not two shots: rate-limit this branch like the
+            // normalized one (the -1 diagnostic above stays honest either
+            // way). No confidence qualifier here -- the degeneracy is
+            // structural, not residual-certified.
+            if (cut_storm_hardening &&
+                ms_since_last_cut_ < cut_refractory_ms) {
+                cut = false;
+                ++cut_suppressed_rate_;
+            }
         } else {
             // Normalize by whichever side actually has spread to compare
             // against (dimensionally consistent: model units / model units)
@@ -447,16 +464,51 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
             // whose ambient residual rides high, an absolute crossing only
             // counts as a cut if it is also an outlier against the recent
             // baseline.
-            if (cut && cut_baseline_gain > 0.0f && residual_baseline_primed_ &&
-                normalized <= static_cast<double>(cut_baseline_gain) *
-                              static_cast<double>(residual_baseline_))
+            if (cut && cut_baseline_gain > 0.0f && residual_baseline_primed_) {
+                // Storm ruling (i): a quiet stretch collapses the baseline to
+                // 0.022-0.065 (measured), where gain*baseline < cut_threshold
+                // makes this whole test vacuous. Floor the baseline INSIDE
+                // the comparison only -- the tracked baseline stays an honest
+                // ambient measurement.
+                const float gate_baseline = cut_storm_hardening
+                    ? std::max(residual_baseline_, cut_baseline_floor)
+                    : residual_baseline_;
+                if (normalized <= static_cast<double>(cut_baseline_gain) *
+                                  static_cast<double>(gate_baseline)) {
+                    if (cut_storm_hardening &&
+                        normalized > static_cast<double>(cut_baseline_gain) *
+                                     static_cast<double>(residual_baseline_))
+                        ++cut_suppressed_floor_;  // engaged only via the floor
+                    cut = false;
+                }
+            }
+            // Storm ruling (iii): a residual computed from a map the model
+            // itself disowns (measured storms certified at conf 0.00-0.07)
+            // cannot certify a geometry teleport. confidence==nullptr keeps
+            // last_confidence_ at 1, so synthetic callers are unaffected.
+            if (cut && cut_storm_hardening &&
+                last_confidence_ < cut_min_confidence) {
                 cut = false;
-            if (!cut) {
+                ++cut_suppressed_conf_;
+            }
+            // Storm ruling (iv): several depth cuts per second inside one
+            // shot is physically impossible content; bound the channel.
+            if (cut && cut_storm_hardening &&
+                ms_since_last_cut_ < cut_refractory_ms) {
+                cut = false;
+                ++cut_suppressed_rate_;
+            }
+            if (!cut || cut_storm_hardening) {
                 // Track the ambient level in VIDEO time (same discipline as
                 // the tone range: identical half-life whether one second
-                // arrives as 8 maps or 19). Cut frames are excluded -- the
-                // baseline describes the regime BETWEEN cuts, and the
-                // post-snap residual collapse re-enters it naturally.
+                // arrives as 8 maps or 19). Pre-hardening, cut frames were
+                // excluded -- and that exclusion was the measured storm
+                // ratchet: a self-sustaining storm starved the EMA and froze
+                // its own suppression term at 0.03-0.16 for 90 s. Hardened
+                // (ruling ii), cut frames feed their residual too; an
+                // isolated real cut only nudges the baseline by
+                // ~alpha_eff*(res-base) and the post-snap residual collapse
+                // pulls it back down within the same half-life.
                 constexpr float kResidualBaselineAlpha = 0.05f;
                 if (!residual_baseline_primed_) {
                     residual_baseline_ = static_cast<float>(normalized);
@@ -482,6 +534,10 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
         cut = cut || last_scene_cut_;
 
         if (cut) {
+            // Any-channel cut (scene included) re-arms the depth-channel
+            // refractory: a depth "cut" one map after a scene cut is the
+            // same edit seen twice, not a new shot.
+            ms_since_last_cut_ = 0.0f;
             std::copy(raw, raw + n, ema_.begin());
             last_effective_alpha_ = 1.0f;
             ++cut_count_;

@@ -43,6 +43,19 @@ public:
                  float comfort_soft_disp, float comfort_hard_disp,
                  bool requested, std::string& err);
 
+    // Start-up (2D->3D reactivity, lot 4).  The driver compiles a shader on a
+    // thread of its own from the moment the object exists, and holds the first
+    // draw that uses it until that is done.  These two create, ahead of the
+    // first frame that needs them, exactly what process() would create then:
+    // the shader objects, then the size-dependent textures.  Nothing else
+    // changes -- no state, no status, no output -- and a failure is left for
+    // process() to meet and report where it always did.
+    void prepare_pipeline(ID3D11Device* device);
+    void prepare_resources(ID3D11Device* device,
+                           uint32_t y_w, uint32_t y_h,
+                           uint32_t c_w, uint32_t c_h,
+                           DXGI_FORMAT plane_fmt);
+
     ID3D11ShaderResourceView* const* output_srvs() const { return out_srv_; }
     ID3D11Texture2D* output_texture(int slot) const;
     bool outputs_valid() const { return outputs_valid_; }

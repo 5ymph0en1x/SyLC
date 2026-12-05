@@ -333,6 +333,35 @@ public:
         gpu_ownership_enabled_.store(enabled, std::memory_order_release);
     }
 
+    // Graph hand-over (2D->3D reactivity, lot 4).  Changing graph used to mean
+    // detaching every renderer from the running service and attaching them to
+    // one that did not exist yet: the picture was 2D for as long as the new
+    // engine took to load (2.6 to 2.8 s measured).  A caller can now have the
+    // registry create that service ahead and keep it -- "held": never trimmed
+    // -- and switch the renderers only when it reports kWarmRunning.
+    //
+    // At most one service is held at a time (a new hold replaces the previous
+    // one), a hold ends by itself as soon as a renderer attaches, and a held
+    // service takes the place of the warm idle one: the registry's bound stays
+    // the active services plus one.
+    // `width`/`height` are normalised exactly as in acquire_attached().
+    enum WarmState : int {
+        kWarmAbsent = 0,    // no such service
+        kWarmLoading = 1,   // created, engine not ready yet
+        kWarmRunning = 2,   // ready: an attach gets depth maps at once
+        kWarmFailed = 3,    // the engine failed to load
+    };
+    static int hold_warm(const std::wstring& model_path,
+                         const std::wstring& ort_dir, int width, int height);
+    static void release_warm(const std::wstring& model_path,
+                             const std::wstring& ort_dir, int width, int height);
+    static int warm_state(const std::wstring& model_path,
+                          const std::wstring& ort_dir, int width, int height);
+    // The grid a renderer asks for from (side, grid_width, grid_height): the
+    // same resolution as Synth3D::start(), which stays the reference.
+    static void resolve_grid(int side, int grid_width, int grid_height,
+                             int& width, int& height);
+
     // Narrow diagnostics used by native regression tests and support logs.
     static void debug_registry_stats(
         size_t& services, size_t& active, size_t& idle);
@@ -417,6 +446,15 @@ public:
     // (frame spacing >= ~16 ms at 60 fps). Invalid (<0) clocks never gate:
     // the temporal protections remain the only cover on untimed paths.
     static constexpr double kPtsJitterMs = 4.0;
+    // Exact boundary-frame invariant shared by the renderer and its native
+    // regression binding.  A newly reached cut always removes the disparity
+    // budget, even when transport PTS metadata claims that the uploaded map
+    // is already post-cut.  That makes both stereo warp and diagnostic_yuv
+    // neutral on T0; cross_shot() governs the following frames.
+    static float cut_reset_disparity_budget(float requested_max_disp,
+                                            bool cut_crossed) {
+        return cut_crossed ? 0.0f : requested_max_disp;
+    }
     static bool cross_shot_gate(double map_video_ms,
                                 double presented_video_ms,
                                 double cut_pts_ms) {
@@ -727,6 +765,14 @@ private:
     std::atomic<uint64_t> cut_boundary_{0};
     std::atomic<uint64_t> cut_source_{0};
     std::atomic<uint64_t> cut_depth_{0};
+    // Depth-cut storm suppressions (2026-08-10, cut_sup=floor:conf:rate in
+    // the [2D3D] line): snapshots of the stabilizer's cumulative counters --
+    // floor = adaptive-gate baseline floor, conf = low-confidence refusal,
+    // rate = refractory refusal. See cut_storm_hardening in
+    // depth_stabilizer.h; SYLC_SYNTH3D_DEPTHCUT_STORM=0 rolls back.
+    std::atomic<uint64_t> cut_suppressed_floor_{0};
+    std::atomic<uint64_t> cut_suppressed_conf_{0};
+    std::atomic<uint64_t> cut_suppressed_rate_{0};
     // Life of a scout boundary, which is the PRIMARY cut path: the scout
     // analyses decoded-future frames at 64px and publishes the boundary
     // before presentation.  Until these existed, a boundary that was recorded

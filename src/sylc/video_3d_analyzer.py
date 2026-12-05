@@ -302,6 +302,7 @@ class Video3DAnalyzer:
             'fps': None,
             'codec_name': None,    # H.264 ('h264') eligible for edge264 path
             'container_ext': None, # File extension (.mkv, .mp4, .ssif, ...)
+            'field_order': None,   # progressive, tt/bb/tb/bt, or unknown
             'has_audio': None,     # None = probe unavailable, bool after ffprobe
         }
         # Capture extension early — analyzer uses it for codec routing decisions.
@@ -406,6 +407,8 @@ class Video3DAnalyzer:
                     # heuristic can be gated on the codec.
                     if codec_name and not result['codec_name']:
                         result['codec_name'] = codec_name
+                        result['field_order'] = (
+                            stream.get('field_order') or 'unknown').lower()
 
                     # C1: the framepack-dimension heuristic (1920x2205/2160, 3840x4320)
                     # forces stereo_mode='mvc', routing the file to the MVC (edge264)

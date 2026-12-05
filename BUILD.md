@@ -10,14 +10,36 @@ are present (closure check passed).
 
 ## Contents
 
-### Python sources (entry + concretely-imported modules)
-- `SyLC_3D_Player.py` — entry point
-- `mvc_decoder.py` — MVC pipeline orchestration + presenter; the primary MKV/MVC
+### Python sources (entry point + `src/sylc/` package)
+- `SyLC_3D_Player.py` — stable entry point at the repository root: configures
+  runtime paths, composes `PlayerWindow` from the `sylc` mixins and re-exports
+  the historical public names (`SYNTH3D_DEPTH_PRESETS`, …) so existing scripts
+  and docs keep working. All application implementation lives in `src/sylc/`;
+  no `sylc` module imports `SyLC_3D_Player` back. Directory ownership is
+  documented in `docs/PROJECT_LAYOUT.md`.
+- `src/sylc/` — the application package: the twelve `PlayerWindow` mixins
+  (`media_session_mixin.py`, `media_loading_mixin.py`,
+  `playback_timeline_mixin.py`, `native_decoder_mixin.py`,
+  `synth3d_coordination_mixin.py`, `subtitle_track_mixin.py`,
+  `window_presentation_mixin.py`, `cast_mixin.py`, `archive_export_mixin.py`,
+  `player_memory_mixin.py`, and since 5.5 `audio_passthrough_mixin.py` and
+  `picture_format_mixin.py`), the policy modules their decisions are isolated
+  in (`synth3d_policy.py`, `native_playback_policy.py`, and since 5.5
+  `audio_passthrough.py` -- what to ask of mpv for a bitstream --,
+  `display_mode.py` -- the temporary 1920x2205 frame-packing display mode and
+  the choice of the 3D display --, `nvidia_display.py` -- creating that mode
+  through NVAPI when the display lacks it -- and `picture_format.py` -- the anamorphic scale geometry, a statement-for-
+  statement mirror of the renderer's), services
+  (`synth3d_matting_service.py`, `thumbnail_service.py`) and the leaf modules
+  below. `sylc.runtime_paths` locates `runtime/` (native binaries) and assets
+  before mpv or the native extension is imported.
+- `src/sylc/cast_sender/` — Quest streaming package
+- `src/sylc/mvc_decoder.py` — MVC pipeline orchestration + presenter; the primary MKV/MVC
   demux/decode path is native C++
-- `framepacking_window_d3d11.py` — the detached frame-packed 3D window (window management + borderless DWM handling). Its companion `framepacking_widget_d3d11.py` was the Qt RHI render surface and was **removed in 4.1.0** with the rest of the Qt/RHI path; rendering is the native C++ D3D11 engine below.
-- `native_renderer/` — **native D3D11 renderer (Tokyo #3)**: `native_framepack_widget.py` (opt-in drop-in 3D widget), `native_tap.py` (A/B diagnostic), `gen_shader_header.py`, `shaders/`, and the design contract `NATIVE_RENDERER_DESIGN.md`
-- `monitoring_overlay.py`, `premium_controls_overlay.py` — UI
-- `subtitle_manager.py`, `subtitle_extractor.py`, `pgs_subtitle_parser.py`, `fast_mkv_subtitle_extractor.py` — PGS subtitles
+- `src/sylc/framepacking_window_d3d11.py` — the detached frame-packed 3D window (window management + borderless DWM handling). Its companion `framepacking_widget_d3d11.py` was the Qt RHI render surface and was **removed in 4.1.0** with the rest of the Qt/RHI path; rendering is the native C++ D3D11 engine below.
+- `src/sylc/native_renderer/` — Python facade for the **native D3D11 renderer (Tokyo #3)**: `native_framepack_widget.py` (opt-in drop-in 3D widget), `native_tap.py` (A/B diagnostic) and the HLSL sources in `shaders/`
+- `src/sylc/monitoring_overlay.py`, `premium_controls_overlay.py` — UI
+- `src/sylc/subtitle_manager.py`, `subtitle_extractor.py`, `pgs_subtitle_parser.py`, `fast_mkv_subtitle_extractor.py` — PGS subtitles
 
 > **Freeware build:** the license/subscription system has been removed entirely — no `license_system/`, `subscription_window.py`, license checks, or trial gates. All features are unlocked.
 
@@ -115,7 +137,8 @@ files each depth preset can open:
 - **Models are per PRESET, not global.** Since round 4 there is no single
   "preferred model" and no single fallback: each of the three depth presets is
   one `(name, candidate models, inference grid)` entry in
-  `SyLC_3D_Player.SYNTH3D_DEPTH_PRESETS`, and resolution walks that preset's
+  `SYNTH3D_DEPTH_PRESETS` (canonical in `src/sylc/synth3d_policy.py`, still
+  re-exported by `SyLC_3D_Player`), and resolution walks that preset's
   own candidates, all exported for that preset's own grid. **Quality** (the
   default, 756) tries `da3_base_756.onnx`, then `da3_small_756.onnx`, then
   `da3_small.onnx`; **Balanced** (518) tries `da3_base_518.onnx` then
@@ -199,10 +222,12 @@ files each depth preset can open:
   the manifest equal to the player's own preset tables.
 
 **Packaging whitelist:** `scripts/build/build_exe_v530.bat` bundles **no model weights at
-all** — only `onnxruntime.dll`, `DirectML.dll` and `models/MANIFEST.json`: the
-inference runtime and the download manifest. The twenty graphs are fetched at
-runtime (see "How to get the models" above). It also never uses
-`--include-data-dir=models=models`, which would sweep the whole tree in.
+all** — only `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` and
+`models/MATTE_MANIFEST.json`: the inference runtime and the two download
+manifests. The twenty graphs are fetched at runtime (see "How to get the
+models" above), and so is the human matte (see "Human matte" below). It also
+never uses `--include-data-dir=models=models`, which would sweep the whole
+tree in.
 
 The exclusion list below still matters, for a different reason — these
 artifacts must never be **published** either. The `t3` graph (a qualification
@@ -221,9 +246,63 @@ manifest even by accident.
 
 `models_dev_nc/` is a separate directory for third-party model probes whose
 licence chain is not verified Apache-2.0 end to end — evaluated locally, never
-bundled, never referenced by the player. See its own `README.md`. The rule:
-only an artifact with a clean Apache-2.0 chain may live in `models/`;
-everything else goes there or is not downloaded at all.
+bundled. See its own `README.md`. The rule: only an artifact with a clean
+Apache-2.0 chain may live in `models/`; everything else goes there or is not
+downloaded at all. The one thing the player still recognises in it is a
+developer's own MatAnyone 2 environment, after the on-demand install below.
+
+### Human matte (MatAnyone 2): installed on demand, never shipped
+
+The matte runs in a PyTorch process of its own
+(`src/sylc/synth3d_matting_service.py` talks to
+`synth3d_matanyone2_worker.py` over stdio). That process needs an interpreter,
+PyTorch with its CUDA libraries, MatAnyone 2 and five checkpoint files: 3.09
+GiB to download, 4.84 GiB on disk, and MatAnyone 2 is under the S-Lab License
+1.0 (non-commercial). For both reasons it is not part of the portable build,
+and for both reasons the player may not redistribute it: it is assembled on
+the user's machine, from the publishers' own servers, when the user asks for
+it — **2D→3D menu → Human matte**.
+
+- **`models/MATTE_MANIFEST.json`** names every file with its URL, size and
+  SHA-256: the python.org embeddable interpreter (3.14.2), 27 wheels (PyTorch
+  2.10.0 and torchvision 0.25.0 from the `cu128` index, the rest from PyPI),
+  one pure-Python source archive (the antlr4 runtime omegaconf needs), the
+  39 files of MatAnyone 2 at commit `0079197a…` and five checkpoints. It is
+  the exact runtime the matte was developed and measured against; nothing is
+  resolved "newest" at install time.
+- **`src/sylc/matte_fetcher.py`** (standard library only, no Qt) downloads
+  with resume, checks each file, and installs by extraction: a wheel is a zip.
+  No pip, no uv, no virtual environment, no build step runs on the user's
+  machine. Everything is assembled in `matanyone2.partial/`, the assembled
+  interpreter then has to import the worker's modules and compute on the GPU,
+  and only then is the directory renamed to `matanyone2/` and marked
+  `.installed`. A directory without that marker is never used.
+- **Where**: `matanyone2/` beside the executable when that is writable,
+  otherwise `%LOCALAPPDATA%\SyLC\matanyone2` — the rule the depth models
+  follow. `MatAnyone2Runtime.discover` looks in both, and in the source tree.
+- **Offline start**: the three ImageNet backbones torchvision's constructors
+  ask torch.hub for are installed under `weights/torch-cache/` (the service
+  points `TORCH_HOME` there), so a matte never reaches for the network when a
+  conversion starts.
+- **Requirements**: an NVIDIA GPU of compute capability 7.0 or later (the
+  pinned PyTorch build carries kernels for sm_70 to sm_120). On anything else
+  the menu row says so and offers nothing.
+
+From a source checkout, the same install without the player window:
+
+```
+.venv\Scripts\python.exe -m sylc.matte_fetcher            :: into .\matanyone2
+.venv\Scripts\python.exe -m sylc.matte_fetcher --plan-only
+```
+
+To move a pin (a new PyTorch, a new MatAnyone 2 commit): build a scratch
+environment with the candidate versions, run the matte in the player on real
+content, then put those versions in `tools_dev/gen_matte_manifest.py` and run
+it. It takes each SHA-256 from the publisher (PyPI's JSON API, the PyTorch
+index, the commit's own git tree) rather than from the bytes it happened to
+receive, and re-measure `INSTALLED_BYTES` on an install made from the new
+manifest. `SYLC_MATANYONE2_PYTHON`, `SYLC_MATANYONE2_MODELS` and
+`SYLC_MATANYONE2_WORKER` still override every lookup.
 
 ### Test suite
 
@@ -370,6 +449,18 @@ cut that was never there.
 - **Source histogram (`CutGate`).** A fallback on the depth worker's own input.
 - **Depth residual.** Inside `DepthStabilizer::step()`.
 
+**HEVC ordering is load-bearing.** The scout's hard-cut shape test confirms a
+boundary dated at T0 only when it sees T0+1 (spike, then calm). Consequently
+`HevcDecodeThread.run()` must keep one decoded pair prefetched while the scout
+is enabled: tap T0+1, emit `lookaheadCutReady(T0)`, then pace/emit frame T0.
+Returning to decode/tap/emit one frame at a time recreates the UHD 13:13 defect
+where live analysis paints the previous shot's Geometry on the new shot.
+`tests/synth3d/test_lookahead_scout.py` pins production run-loop order and flash
+rejection; `tools_dev/verify_hevc_t0_order.py` proves the same invariant on
+extracted real frames. The native renderer independently forces both disparity
+and temporal fill to zero on exact T0, then leaves later frames to the
+state-based cross-shot gate.
+
 **Do not chase `cut_src`.** `cut_gate.update(cur.boundary_cut, ...)` takes the
 scout's verdict as its first argument and returns immediately when it is set,
 and the counters are a priority chain (`boundary` else `source` else `depth`).
@@ -504,7 +595,18 @@ moving-checkerboard service bench:
 | `da3_small_756x322.onnx` | 33.7 | 18.8 | 5.4 | 16.3 |
 
 That is a **52.9% inference-latency reduction / 2.03x delivered depth rate**
-for the default Base graph, and **47.4% / 1.90x** for Small. Detection
+for the default Base graph, and **47.4% / 1.90x** for Small.
+
+**Re-measured on TensorRT, 2026-08-09**, the two graphs benched back to back in
+one session so the pair is comparable even though the absolutes have drifted:
+`da3_base_756` 17.8 maps/s (infer 17.1, flow 14.6, stab 36.7) against
+`da3_base_756x322` 38.1 (infer 7.2, flow 5.3, stab 17.5) — a **2.14x** delivered
+rate. The rectangular gain therefore carries to TensorRT, slightly better than
+on DirectML. Note the square cell reads 17.8 here against the 14.9 in the preset
+table above, with stab_ms 36.7 against 10.3: the render path now carries Stereo
+Lab (`render=v521c+lab`), so **the preset table is stale rather than wrong and is
+due a full re-run**. Quote ratios from pairs measured together, never a ratio
+built from two rows taken on different days. Detection
 deliberately costs the first eight square-grid observations for encoded
 mattes; a pre-cropped source can switch from its coded dimensions immediately.
 After the switch, inference, flow and temporal stabilization all run on the rectangular grid.
@@ -529,11 +631,12 @@ inactive for a live TensorRT service.
 
 The user picks one of three depth presets (Quality / Balanced / Performance) in
 the 2D→3D menu; each is one `(name, candidate models, inference grid)` entry in
-`SyLC_3D_Player.SYNTH3D_DEPTH_PRESETS`. **This is the only throughput table in
+`SYNTH3D_DEPTH_PRESETS` (`src/sylc/synth3d_policy.py`, re-exported by
+`SyLC_3D_Player`). **This is the only throughput table in
 this file** — the TensorRT section below points back here rather than carrying
-its own copy. (User-facing summaries of these same numbers live in
-`RELEASE_NOTES.md` and the validation checklist; if you change a figure here,
-change it there too.)
+its own copy. (User-facing summaries of these same numbers live in the
+GitHub Release notes and the validation checklist; if you change a figure
+here, change it there too.)
 
 **How to read it, and the rule that produced it:** `infer_ms` is the model's own
 inference latency. **maps/s is the MEASURED service rate** — the `fps` field of
@@ -549,7 +652,17 @@ RTX 4090, `tools_dev/bench_depth_models.py`, 640x360 checkerboard source, ~12 s
 per model, **one model per subprocess** (see that script's docstring: a single
 process benching the whole list measures the tail under GPU memory pressure the
 head never saw, off by up to 10x). TensorRT columns are measured with
-`SYLC_BENCH_ORT_DIR=G:\SyLC-main\ort_tensorrt` and pre-warmed engines.
+`SYLC_BENCH_ORT_DIR=<root>\ort_tensorrt` and pre-warmed engines.
+
+Pass a model name to bench exactly that one cell instead of the whole list —
+which is how a single row gets re-checked without paying for the other twenty:
+
+```bash
+SYLC_BENCH_ORT_DIR=I:/SyLC_Final/ort_tensorrt PYTHONPATH="I:/SyLC_Final/src;I:/SyLC_Final/runtime" .venv/Scripts/python.exe tools_dev/bench_depth_models.py da3_base_756x322.onnx
+```
+
+`SYLC_BENCH_MOTION_PX=0` measures the static ceiling deliberately; the default
+of 1 px per pushed frame is the moving regime and the one that describes a film.
 
 **Two regimes, both real, and the difference is large.** A depth cycle only
 pays for optical flow and the stabilizer's reprojection when the source is
@@ -564,26 +677,69 @@ static and both stages are skipped outright (`shared_depth_service.cpp`,
   where flow and reprojection are in the cycle. This is the regime most real
   content is in.
 
-| preset | model | grid | DML maps/s (static / **moving**) | TRT maps/s (static / **moving**) |
-|---|---|---|---|---|
-| **Quality** (default) | `da3_base_756.onnx` | 756 | 8.6 / **7.4** | 29.0 / **14.9** |
-| **Balanced** | `da3_base_518.onnx` | 518 | 16.4 / **13.3** | 37.9 / **23.3** |
-| **Performance** | `da3_small_518.onnx` | 518 | 22.8 / **15.0** | 47.6 / **25.0** |
+**Re-measured 2026-08-09** on the shipping build, all twelve cells in one
+session, one model per subprocess. The previous campaign predates Stereo Lab
+entering the render path (`render=v521c+lab`), which is why the absolutes moved;
+the round-4 figures it replaces are kept in the delta column so the drift stays
+auditable rather than silently overwritten.
 
-Where each cycle goes on **moving** content (ms):
+| preset | model | grid | DML (static / **moving**) | TRT (static / **moving**) | was, round 4 |
+|---|---|---|---|---|---|
+| **Quality** (default) | `da3_base_756.onnx` | 756 | 8.2 / **7.9** | 24.4 / **17.6** | 8.6/7.4 · 29.0/14.9 |
+| **Balanced** | `da3_base_518.onnx` | 518 | 15.2 / **14.8** | 44.5 / **34.5** | 16.4/13.3 · 37.9/23.3 |
+| **Performance** | `da3_small_518.onnx` | 518 | **17.7** / 24.7 | **17.1** / 29.8 | 22.8/15.0 · 47.6/25.0 |
 
-| preset | provider | infer_ms | flow_ms | stab_ms |
-|---|---|---|---|---|
-| Quality | DirectML | 92.8 | 25.7 | 9.9 |
-| Quality | TensorRT | 20.5 | **28.4** | 10.3 |
-| Balanced | DirectML | 49.8 | 16.6 | 5.2 |
-| Balanced | TensorRT | 15.4 | 18.2 | 5.5 |
-| Performance | DirectML | 41.3 | 16.2 | 5.7 |
-| Performance | TensorRT | 12.2 | 18.2 | 5.9 |
+Balanced/TensorRT moving gained the most (23.3 -> 34.5); Quality/TensorRT moving
+gained too (14.9 -> 17.6) while its static cell fell (29.0 -> 24.4). Read
+Balanced/TRT static (44.5) as "at least this": the bench feed sleeps 20 ms
+between pushes, so ~48/s is its ceiling, not the service's.
 
-Read the Quality/TensorRT row twice: **optical flow costs more than the model
-does** (28.4 vs 20.5 ms). That is the whole reason the static numbers flatter
-TensorRT so badly — they omit the single most expensive stage.
+**Performance is inverted, and that is a defect, not a measurement artifact.**
+Its static cell is SLOWER than its moving one on both providers — 17.7 against
+24.7 on DirectML, 17.1 against 29.8 on TensorRT — which cannot be right, because
+the static path skips both flow estimations and the reprojection outright. The
+cause is visible in the stage split below: `flow_ms` does drop to ~1 ms as
+designed, but `stab_ms` more than DOUBLES, 22 -> 52 ms, and only for
+`da3_small_518`. The other two presets behave correctly (static stab is lower
+than moving). Whatever the Small model's depth field does to the stabilizer on a
+locked-off shot, it costs more than the two stages the static path saves. This
+matters in playback, not just on the bench: a large share of real film is below
+the motion threshold, so the preset sold as "the fast one" is at its slowest
+exactly there. Not diagnosed here.
+
+Where each cycle goes (ms), same session:
+
+| preset | provider | regime | infer_ms | flow_ms | stab_ms | cycle_ms |
+|---|---|---|---|---|---|---|
+| Quality | DirectML | moving | 127.5 | 13.1 | 35.2 | 128.7 |
+| Quality | DirectML | static | 122.1 | 2.5 | 23.5 | 122.8 |
+| Quality | TensorRT | moving | 19.2 | 15.5 | 36.7 | 57.1 |
+| Quality | TensorRT | static | 16.1 | 2.7 | 27.1 | 41.2 |
+| Balanced | DirectML | moving | 67.2 | 6.8 | 18.0 | 67.8 |
+| Balanced | DirectML | static | 65.9 | 1.3 | 15.5 | 66.5 |
+| Balanced | TensorRT | moving | 19.9 | 7.4 | 18.1 | 29.0 |
+| Balanced | TensorRT | static | 17.9 | 1.1 | 15.7 | 22.5 |
+| Performance | DirectML | moving | 40.1 | 6.3 | 23.0 | 40.8 |
+| Performance | DirectML | static | 38.8 | 0.9 | **51.4** | 56.9 |
+| Performance | TensorRT | moving | 9.8 | 7.0 | 22.1 | 33.5 |
+| Performance | TensorRT | static | 12.9 | 1.0 | **52.9** | 58.2 |
+
+Under TensorRT on moving content, **Balanced now beats Performance outright**
+(34.5 against 29.8) while giving strictly better contours — both run the 518
+grid, and the stages added since round 3 scale with the grid rather than the
+model. The smaller model earns its place only where inference itself is the
+bottleneck, which on this hardware it no longer is.
+
+Read the Quality/TensorRT row twice, and note that its lesson has MOVED. Round 4
+said optical flow cost more than the model (28.4 vs 20.5 ms); on the 2026-08-09
+build flow has fallen to 15.5 against 19.2 of inference, and the stage that now
+dwarfs the model is the **stabilizer at 36.7 ms — nearly twice the inference**.
+The conclusion is unchanged and only sharper: under TensorRT the model is not
+the expensive part of a depth cycle, so a faster model buys less than its
+latency ratio suggests, and the static columns flatter TensorRT precisely
+because they omit the stages that actually dominate. Where the headroom is has
+changed, though, and any further throughput work belongs in the stabilizer, not
+in inference.
 
 Graphs no preset selects, DirectML maps/s (static / **moving**), from the same
 script's full sweep: `da3_small_756.onnx` 13.6 / **10.1** ·
@@ -697,6 +853,14 @@ full-frame motion average.
 Scene-persistent percentile grading prevents shot-wide depth breathing; the GPU
 warp uses edge/depth-guided sampling, Jacobian fold detection, bilateral
 background candidates, and a soft disocclusion blend.
+Spatial disocclusion donors are also validated photometrically against samples
+6, 10 and 14 luma pixels deeper on the selected rear-layer side. This closes a
+depth/luma-registration hole in which a face boundary could be mistaken for
+background and stretched into one eye. The donor advances only when the deeper
+luma/chroma samples agree with each other and reject the anchor; textured rear
+layers, true thin hair/wire preimages and the opposite direction remain no-ops.
+The rule is resolution-independent (`inv_w`), matte-independent and shared by
+the luma, chroma and Stereo Lab provenance passes.
 `NativeRenderer.synth3d_status()` exposes the provider, the active inference
 grid (`side=`), inference FPS, map age, attached-client count, cut count, compensated mean motion, mean flow in pixels,
 adaptive EMA alpha, mean DA3 confidence, and source scene-change score for
@@ -995,7 +1159,7 @@ grid, build time and value-gate numbers.
 
 **It probes every graph the PLAYER can open** (round 4) --
 `_engine_probe_graphs()` walks `ENGINE_PROBE_MODEL_CANDIDATES`, which mirrors
-`SyLC_3D_Player.SYNTH3D_DEPTH_PRESETS` entry for entry, models **and**
+`SYNTH3D_DEPTH_PRESETS` (`src/sylc/synth3d_policy.py`) entry for entry, models **and**
 inference grid, and builds an engine for every candidate present in `models\`.
 `tests/synth3d/test_trt_optin.py::test_engine_probe_candidates_match_player`
 pins the two equal, so the lists cannot drift apart silently. It probes every
@@ -1060,7 +1224,7 @@ it had two engines already cached). Use
 `--verify-manual` (read-only) or `--engine-probe`
 (no downloads, no staging) when you only want to re-check an existing
 `ort_tensorrt\`; reserve the flagless full run for an actual re-acquisition.
-**`SyLC_3D_Player.py`'s `_synth3d_ort_dir()` requires this marker's presence
+**`_synth3d_ort_dir()` (`src/sylc/synth3d_coordination_mixin.py`) requires this marker's presence
 AND freshness** (no `*.dll` in the directory newer than the marker -- see
 fix round 1, F2) **in addition to the DLL checks** before ever preferring
 `ort_tensorrt\` over the DirectML root -- DLL presence alone is deliberately
@@ -1110,16 +1274,16 @@ mpv-2 / ffprobe + av*/sw* as data files; ebml, matroska and the
 git-ignored — rebuild via `scripts\build\build_exe_v530.bat`.
 
 **The `v530` in the script name is historical.** It is the current release
-script and stamps `--file-version=5.3.1 --product-version=5.3.1`; the version
+script and stamps `--file-version=5.5.0 --product-version=5.5.0`; the version
 of a build comes from those flags, not from the filename. The same applies to
 its `--output-dir=build_release_v530` and to `tools_dev/make_github_release.py`'s
 `--dest GitHub_v530` default. Renaming them would touch `.gitignore`, this file,
 `README.md`, `docs/PROJECT_LAYOUT.md` and `wiki/Building-from-Source.md`, so the
 names are kept and documented instead of quietly drifting.
 
-**`scripts/build/build_exe_onefile.bat` is not part of the v5.3.1 release.** It still carries
+**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.0 release.** It still carries
 v5.0.0 version stamps throughout and predates the 2D→3D packaging whitelist, so
 it bundles neither `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` nor
 `model_fetcher` / `model_download_dialog`: a binary built from it plays video but
 answers `models/MANIFEST.json is missing from this install` to every AI action.
-v5.3.1 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.
+v5.5.0 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.

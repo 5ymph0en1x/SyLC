@@ -91,7 +91,9 @@ class WindowPresentationMixin:
             for name in ('export_menu', 'export_mvhevc_menu',
                          'export_eye_order_menu', 'cast_menu',
                          'synth3d_menu', 'synth3d_preset_menu',
-                         'synth3d_depth_preset_menu'):
+                         'synth3d_depth_preset_menu',
+                         'picture_format_menu', 'picture_format_submenu',
+                         'picture_lens_submenu'):
                 menu = getattr(self.controls_overlay, name, None)
                 if menu is not None and menu.isVisible():
                     return True
@@ -383,8 +385,11 @@ class WindowPresentationMixin:
                 except Exception as e:
                     logger.warning(f"[HDR] Could not set d3d11-flip: {e}")
 
-            # Sync framepacking window
-            if self.framepacking_window and self.mvc_mode_active and self.framepacking_window.isVisible():
+            # Sync framepacking window -- unless the player sent it to the 3D
+            # display by itself: there its fullscreen is not the main window's.
+            if (self.framepacking_window and self.mvc_mode_active
+                    and self.framepacking_window.isVisible()
+                    and getattr(self.framepacking_window, 'on_3d_display', False) is not True):
                 self.framepacking_window.exit_fake_fullscreen()
                 self.framepacking_window.raise_()
 
@@ -462,7 +467,9 @@ class WindowPresentationMixin:
             # round 1, Critical 2b): same reasoning as the visibility-changed
             # handler this mirrors, F-fullscreen on the main window must not
             # force the detached window back to 'framepack' mid-Glasses-session.
-            if self.framepacking_window and self.mvc_mode_active and self.framepacking_window.isVisible():
+            if (self.framepacking_window and self.mvc_mode_active
+                    and self.framepacking_window.isVisible()
+                    and getattr(self.framepacking_window, 'on_3d_display', False) is not True):
                 if getattr(self, 'current_stereo_mode', None) != 'glasses':
                     self.framepacking_window.display_widget.set_stereo_mode('framepack')
                 self.framepacking_window.enter_fake_fullscreen()

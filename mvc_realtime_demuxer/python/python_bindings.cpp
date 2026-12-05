@@ -505,14 +505,17 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                     return py::make_tuple(false, py::none(), py::none());
                 }
 
+                 const int64_t timestamp =
+                     self.toMediaTimestampMs(pair.timestamp);
+
                  py::dict base;
                  base["data"] = py::array_t<uint8_t>(pair.baseData.size(), pair.baseData.data());
-                 base["timestamp"] = pair.timestamp;
+                 base["timestamp"] = timestamp;
                  base["isKeyframe"] = pair.isKeyframe;
 
                  py::dict dep;
                  dep["data"] = py::array_t<uint8_t>(pair.dependentData.size(), pair.dependentData.data());
-                 dep["timestamp"] = pair.timestamp;
+                 dep["timestamp"] = timestamp;
                  dep["isKeyframe"] = pair.isKeyframe;
 
                  return py::make_tuple(true, base, dep);
@@ -529,7 +532,9 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                  if (!success) {
                      return false;
                  }
-                 ring.push(pair.baseData, pair.dependentData, pair.timestamp, pair.isKeyframe);
+                 ring.push(pair.baseData, pair.dependentData,
+                           self.toMediaTimestampMs(pair.timestamp),
+                           pair.isKeyframe);
                  return true;
              },
              py::arg("ring_buffer"),
@@ -904,6 +909,36 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::call_guard<py::gil_scoped_release>(),
              "Draw and Present. interval 1 is the timing authority; interval 0 "
              "is intended for a simultaneous non-blocking secondary preview.")
+        .def("present_timing",
+             [](const sylc::NativeRenderer& self) {
+                 const sylc::NativeRenderer::PresentTiming t = self.present_timing();
+                 py::dict d;
+                 d["serial"] = t.serial;
+                 d["interval"] = t.interval;
+                 d["lock_ms"] = t.lock_ms;
+                 d["synth_ms"] = t.synth_ms;
+                 d["draw_ms"] = t.draw_ms;
+                 d["gpu_ms"] = t.gpu_ms;
+                 d["present_ms"] = t.present_ms;
+                 d["stats_valid"] = t.stats_valid;
+                 d["present_count"] = t.present_count;
+                 d["present_refresh_count"] = t.present_refresh_count;
+                 d["sync_refresh_count"] = t.sync_refresh_count;
+                 d["sync_qpc"] = t.sync_qpc;
+                 d["last_present_count"] = t.last_present_count;
+                 return d;
+             },
+             "Where the most recent present() spent its time (ms). The swap chain's "
+             "frame statistics are filled in only while set_present_frame_stats "
+             "is on (stats_valid tells).")
+        .def("set_present_gpu_probe", &sylc::NativeRenderer::set_present_gpu_probe,
+             py::arg("enabled"),
+             "Diagnostic only: make present() wait for the GPU to finish the frame "
+             "and report that wait as gpu_ms. Changes timing; never leave it on.")
+        .def("set_present_frame_stats", &sylc::NativeRenderer::set_present_frame_stats,
+             py::arg("enabled"),
+             "Diagnostic only: read DXGI's frame statistics after each present, so "
+             "present_timing() can tell which refresh a frame reached.")
         .def("is_hdr", &sylc::NativeRenderer::is_hdr,
              "True if the scRGB HDR color space was accepted.")
         .def("set_uniforms", &sylc::NativeRenderer::set_uniforms,
@@ -929,6 +964,11 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              "C2: display-aspect override (width/height). >0 forces the letterbox/pillarbox "
              "aspect (half-SBS/half-TAB, where the packed frame carries the original 2D "
              "dims); 0.0 = derive from the uploaded eye dimensions (full formats/MVC/2D).")
+        .def("set_picture_scale", &sylc::NativeRenderer::set_picture_scale,
+             py::arg("scale_x"), py::arg("scale_y"),
+             "Picture format (anamorphic lens): independent horizontal/vertical scale of "
+             "the displayed picture, applied per eye about the centre of its slot and "
+             "clipped to it. 1.0/1.0 (DEFAULT) is byte-identical to the unscaled path.")
         .def("set_color_params", &sylc::NativeRenderer::set_color_params,
              py::arg("yuv_matrix_sel"), py::arg("transfer_sel"),
              "HDR10/PQ color selectors (HEVC). yuv_matrix_sel: 0=BT.601 limited (legacy), "
@@ -1116,7 +1156,8 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                  bool diagnostics, int side, int grid_width, int grid_height,
                  float crop_top, float crop_bottom, bool auto_convergence,
                  bool temporal_fill, bool stereo_lab, bool comfort_enabled,
-                 float comfort_soft_pct, float comfort_hard_pct) {
+                 float comfort_soft_pct, float comfort_hard_pct,
+                 bool comfort_apply) {
                   if (side <= 0)
                       throw std::runtime_error("side must be a positive inference grid");
                   if ((grid_width > 0) != (grid_height > 0))
@@ -1128,7 +1169,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                                        grid_width, grid_height, crop_top, crop_bottom,
                                        auto_convergence, temporal_fill, stereo_lab,
                                        comfort_enabled, comfort_soft_pct,
-                                       comfort_hard_pct);
+                                       comfort_hard_pct, comfort_apply);
              },
              py::arg("enabled"), py::arg("strength_pct") = 1.5f,
              py::arg("convergence") = 0.5f, py::arg("depth_view") = false,
@@ -1142,6 +1183,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
               py::arg("comfort_enabled") = false,
               py::arg("comfort_soft_pct") = 0.0f,
               py::arg("comfort_hard_pct") = 0.0f,
+              py::arg("comfort_apply") = false,
              "Enable the real-time 2D->3D conversion. strength_pct = max disparity as a "
              "% of image width; convergence = normalized nearness at zero parallax (0..1); "
              "depth_view replaces the warp with a false-color depth visualization; "
@@ -1151,7 +1193,9 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
               "crop_bottom remove normalized encoded mattes before inference; "
               "stereo_lab adds a reversible final coherence pass above the "
               "immutable v5.2.1c raw pair; the calibrated comfort envelope "
-              "remains bypassed. "
+              "is carried by comfort_enabled but remains bypassed on that raw "
+              "pair unless comfort_apply explicitly requests projection (the "
+              "player's calibrated path). "
              "Renderers share one asynchronous ORT service, so playback never waits "
              "for the model. False on error (see last_error()).")
         .def("synth3d_set_lookahead_frame",
@@ -1232,6 +1276,11 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              &sylc::NativeRenderer::synth3d_clear_lookahead,
              py::call_guard<py::gil_scoped_release>(),
              "Discard pending future-frame evidence (seek/cut/format reset).")
+        .def("synth3d_prewarm", &sylc::NativeRenderer::synth3d_prewarm,
+             py::call_guard<py::gil_scoped_release>(),
+             "Create the conversion's shader objects on this renderer's device "
+             "ahead of set_synth3d(True), so the driver has compiled them by "
+             "then. Changes nothing observable; False before initialize().")
         .def("synth3d_status", &sylc::NativeRenderer::synth3d_status,
              py::call_guard<py::gil_scoped_release>(),
              "One line with state/provider/fps, map age, shared-client and cut counts, "
@@ -1430,6 +1479,81 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("matte"), py::arg("mode") = "guard",
              py::arg("reliability") = py::none(),
              "Compatibility alias retained for the offline A/B prototype.")
+        .def_static("synth3d_pack_human_matte",
+             [](py::array_t<uint8_t,
+                    py::array::c_style | py::array::forcecast> matte,
+                py::object reliability) -> py::array_t<uint8_t> {
+                 if (matte.ndim() != 2 || matte.shape(0) <= 0 ||
+                     matte.shape(1) <= 0 || matte.shape(0) > 16384 ||
+                     matte.shape(1) > 16384)
+                     throw std::runtime_error(
+                         "matte must be a non-empty 2-D uint8 alpha array "
+                         "within the D3D11 texture limits");
+                 const auto height = static_cast<uint32_t>(matte.shape(0));
+                 const auto width = static_cast<uint32_t>(matte.shape(1));
+                 py::array_t<uint8_t> packed(std::vector<py::ssize_t>{
+                     matte.shape(0), matte.shape(1), 4});
+                 const uint8_t* alpha = matte.data();
+                 uint8_t* out = packed.mutable_data();
+                 if (reliability.is_none()) {
+                     py::gil_scoped_release nogil;
+                     sylc::NativeRenderer::synth3d_pack_human_matte(
+                         alpha, width, height, nullptr, out);
+                 } else {
+                     auto local = reliability.cast<py::array_t<uint8_t,
+                         py::array::c_style | py::array::forcecast>>();
+                     if (local.ndim() != 2 ||
+                         local.shape(0) != matte.shape(0) ||
+                         local.shape(1) != matte.shape(1)) {
+                         throw std::runtime_error(
+                             "matte reliability must match the alpha shape");
+                     }
+                     const uint8_t* local_data = local.data();
+                     py::gil_scoped_release nogil;
+                     sylc::NativeRenderer::synth3d_pack_human_matte(
+                         alpha, width, height, local_data, out);
+                 }
+                 return packed;
+             },
+             py::arg("matte"), py::arg("reliability") = py::none(),
+             "The renderer's matte texture layout for a uint8 human alpha matte "
+             "and its optional local reliability: an (H, W, 4) uint8 array, the "
+             "very bytes synth3d_set_human_matte uploads. Needs no renderer and "
+             "releases the GIL: compute it once, off the interface thread, and "
+             "hand it to every renderer with synth3d_set_packed_matte.")
+        .def("synth3d_set_packed_matte",
+             [](sylc::NativeRenderer& r,
+                py::array_t<uint8_t,
+                    py::array::c_style | py::array::forcecast> packed,
+                const std::string& mode) -> bool {
+                 int mode_id = 0;
+                 if (mode == "guard") mode_id = 1;
+                 else if (mode == "contour") mode_id = 2;
+                 else throw std::runtime_error(
+                     "matte mode must be 'guard' or 'contour'");
+                 if (packed.ndim() != 3 || packed.shape(2) != 4 ||
+                     packed.shape(0) <= 0 || packed.shape(1) <= 0)
+                     throw std::runtime_error(
+                         "packed matte must be an (H, W, 4) uint8 array");
+                 const auto height = static_cast<uint32_t>(packed.shape(0));
+                 const auto width = static_cast<uint32_t>(packed.shape(1));
+                 const size_t count = static_cast<size_t>(width) * height;
+                 const uint8_t* data = packed.data();
+                 bool ok = false;
+                 {
+                     py::gil_scoped_release nogil;
+                     ok = r.synth3d_set_packed_matte(
+                         data, width, height, count, mode_id);
+                 }
+                 if (!ok)
+                     throw std::runtime_error(
+                         "human matte dimensions or mode are invalid for D3D11");
+                 return true;
+             },
+             py::arg("packed"), py::arg("mode") = "contour",
+             "Attach a human matte already laid out by synth3d_pack_human_matte. "
+             "Same effect as synth3d_set_human_matte(matte, mode, reliability) "
+             "for the matte it was packed from, without recomputing the layout.")
         .def("synth3d_side", &sylc::NativeRenderer::synth3d_side,
              py::call_guard<py::gil_scoped_release>(),
              "Backward-compatible horizontal inference-grid dimension. Use "
@@ -1534,8 +1658,10 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              },
              py::arg("slot"),
              "Debug: read back one synth3d output (slot 0..5 = Y_L,U_L,V_L,Y_R,U_R,"
-             "V_R; 6/7 = packed provenance L/R; 8 = packed Geometry RG16; "
-             "9 = raw surface RGBA16; 10 = transport RGBA16).")
+              "V_R; 6/7 = packed provenance L/R; 8 = packed Geometry RG16; "
+              "9 = raw surface RGBA16; 10 = transport RGBA16; 11 = packed "
+              "human matte RGBA8 [raw alpha, support-boundary distance, "
+              "local reliability, effective alpha]).")
         .def("synth3d_read_plate",
              [](sylc::NativeRenderer& r) -> py::object {
                  std::vector<uint8_t> buf;
@@ -1908,6 +2034,56 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
           "Test the production RGBA8 Lab/comfort shadow reducer. B is "
           "normalized comfort loss and A is protected-edge strength.");
 
+    // Graph hand-over (2D->3D reactivity, lot 4): the depth service of the
+    // graph the player is about to move to, loaded and kept before any
+    // renderer attaches.  States: 0 absent, 1 loading, 2 running, 3 failed.
+    m.def("synth3d_service_hold",
+          [](const std::wstring& model_path, const std::wstring& ort_dir,
+             int side, int grid_width, int grid_height) {
+              int width = 0, height = 0;
+              SharedDepthService::resolve_grid(
+                  side, grid_width, grid_height, width, height);
+              py::gil_scoped_release nogil;
+              return SharedDepthService::hold_warm(
+                  model_path, ort_dir, width, height);
+          },
+          py::arg("model_path"), py::arg("ort_dir"),
+          py::arg("side") = kDefaultDepthSide,
+          py::arg("grid_width") = 0, py::arg("grid_height") = 0,
+          "Create (if needed) and keep the depth service a set_synth3d() call "
+          "with the same model, runtime and grid would attach to. Returns its "
+          "state. One service is held at a time; the hold ends when a "
+          "renderer attaches or synth3d_service_release() is called.");
+    m.def("synth3d_service_release",
+          [](const std::wstring& model_path, const std::wstring& ort_dir,
+             int side, int grid_width, int grid_height) {
+              int width = 0, height = 0;
+              SharedDepthService::resolve_grid(
+                  side, grid_width, grid_height, width, height);
+              py::gil_scoped_release nogil;
+              SharedDepthService::release_warm(
+                  model_path, ort_dir, width, height);
+          },
+          py::arg("model_path"), py::arg("ort_dir"),
+          py::arg("side") = kDefaultDepthSide,
+          py::arg("grid_width") = 0, py::arg("grid_height") = 0,
+          "End a hold taken with synth3d_service_hold(). The service then "
+          "follows the registry's ordinary rules. Never waits for the engine.");
+    m.def("synth3d_service_state",
+          [](const std::wstring& model_path, const std::wstring& ort_dir,
+             int side, int grid_width, int grid_height) {
+              int width = 0, height = 0;
+              SharedDepthService::resolve_grid(
+                  side, grid_width, grid_height, width, height);
+              return SharedDepthService::warm_state(
+                  model_path, ort_dir, width, height);
+          },
+          py::arg("model_path"), py::arg("ort_dir"),
+          py::arg("side") = kDefaultDepthSide,
+          py::arg("grid_width") = 0, py::arg("grid_height") = 0,
+          "State of that depth service: 0 absent, 1 loading, 2 running, "
+          "3 failed. Changes nothing.");
+
     m.def("_synth3d_registry_stats", [] {
               size_t services = 0, active = 0, idle = 0;
               SharedDepthService::debug_registry_stats(
@@ -1944,6 +2120,17 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
           "map's source observation from the presented frame (map < cut <= "
           "presented, with the +-4 ms media-clock jitter tolerance). Any "
           "negative/invalid clock never gates.");
+
+    m.def("_synth3d_cut_reset_budget_test",
+          [](float requested_max_disp, bool cut_crossed) {
+              return SharedDepthService::cut_reset_disparity_budget(
+                  requested_max_disp, cut_crossed);
+          },
+          py::arg("requested_max_disp"), py::arg("cut_crossed"),
+          "Test surface for the exact-T0 production invariant: a newly "
+          "reached cut forces the disparity/diagnostic budget to zero, "
+          "independently of map identity; a non-boundary frame preserves "
+          "the requested budget.");
 
     m.def("_synth3d_boundary_signal_test",
           [](float histogram_distance, float scene_cut_threshold) {
@@ -2655,6 +2842,15 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
         .def_readwrite("fine_structure_motion_discount",
                        &DepthStabilizer::fine_structure_motion_discount)
         .def_readwrite("cut_threshold", &DepthStabilizer::cut_threshold)
+        // Depth-cut storm hardening (2026-08-10, see depth_stabilizer.h).
+        .def_readwrite("cut_storm_hardening",
+                       &DepthStabilizer::cut_storm_hardening)
+        .def_readwrite("cut_baseline_floor",
+                       &DepthStabilizer::cut_baseline_floor)
+        .def_readwrite("cut_min_confidence",
+                       &DepthStabilizer::cut_min_confidence)
+        .def_readwrite("cut_refractory_ms",
+                       &DepthStabilizer::cut_refractory_ms)
         .def_readwrite("scene_cut_threshold", &DepthStabilizer::scene_cut_threshold)
         .def_readwrite("snap_frac", &DepthStabilizer::snap_frac)
         .def_readwrite("auto_convergence_percentile",
@@ -2681,7 +2877,15 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                                &DepthStabilizer::last_stability)
         .def_property_readonly("last_history_support",
                                &DepthStabilizer::last_history_support)
+        .def_property_readonly("residual_baseline",
+                               &DepthStabilizer::residual_baseline)
         .def_property_readonly("cut_count", &DepthStabilizer::cut_count)
+        .def_property_readonly("cut_suppressed_floor",
+                               &DepthStabilizer::cut_suppressed_floor)
+        .def_property_readonly("cut_suppressed_conf",
+                               &DepthStabilizer::cut_suppressed_conf)
+        .def_property_readonly("cut_suppressed_rate",
+                               &DepthStabilizer::cut_suppressed_rate)
         .def("snap_count", &DepthStabilizer::snap_count)
         .def("set_dt_ms", &DepthStabilizer::set_dt_ms, py::arg("dt_ms"),
              "Backward-compatible single-clock setter: applies the same "

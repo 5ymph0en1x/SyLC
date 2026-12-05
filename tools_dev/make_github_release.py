@@ -23,10 +23,17 @@ ROOT_FILES = [
     # assets and build scripts keep their repository-relative directories.
     "SyLC_3D_Player.py",
     "pyproject.toml", "requirements.txt", "requirements-dev.txt", "uv.lock", ".gitignore",
-    # Documentation and legal notices
-    "README.md", "BUILD.md", "RELEASE_NOTES.md", "LICENSE",
-    "NOTICE-THIRD-PARTY.md", "REFACTORING_PLAN.md",
+    # Documentation and legal notices. NOT RELEASE_NOTES.md nor
+    # REFACTORING_PLAN.md: they are the maintainers' working notes, the
+    # repository has never carried them, and listing them here made the tool
+    # copy them into the publication tree from the source checkout and fail
+    # ("MISSING") when run from a published one. What users read about a
+    # release is the text of its GitHub Release.
+    "README.md", "BUILD.md", "LICENSE", "NOTICE-THIRD-PARTY.md",
 ]
+
+# Present in the source checkout, never published (see above).
+INTERNAL_DOCS = ("RELEASE_NOTES.md", "REFACTORING_PLAN.md")
 
 ROOT_FILES_OPTIONAL = set()
 
@@ -48,10 +55,16 @@ COMPLETE_ROOT_FILES = [
     "runtime/avfilter-11.dll",
 ]
 COMPLETE_TREES = [
-    "models_dev_nc/matanyone2",
-    "models_dev_nc/matanyone2_runtime",
+    # The human matte as the player installs it on demand (matte_fetcher):
+    # relocatable, unlike the developer's uv environment under models_dev_nc,
+    # which is bound to its base interpreter and to an editable checkout and
+    # never ran from a copy. NTU S-Lab License 1.0: a local archive only.
+    "matanyone2",
     "ort_tensorrt",
 ]
+# Present only where the feature was installed; its absence from a snapshot is
+# a fact about this machine, not an incomplete publication.
+COMPLETE_TREES_OPTIONAL = {"matanyone2"}
 
 # NOT docs/superpowers: 56 internal task briefs and design specs are development
 # artifacts, not part of "only what is necessary". README.md links to
@@ -61,7 +74,9 @@ TREES = [
     "mvc_realtime_demuxer", "edge264",
 ]
 
-EXTRA_FILES = ["models/MANIFEST.json", "docs/Z2A_VALIDATION.md",
+EXTRA_FILES = ["models/MANIFEST.json", "models/MATTE_MANIFEST.json",
+               "tools_dev/gen_matte_manifest.py",
+               "docs/Z2A_VALIDATION.md",
                "docs/PROJECT_LAYOUT.md",
                "tools_dev/make_github_release.py",
                "tools_dev/analyze.py", "tools_dev/build_add_icon.py",
@@ -75,6 +90,13 @@ EXTRA_FILES = ["models/MANIFEST.json", "docs/Z2A_VALIDATION.md",
 EXCLUDE = [
     "*/__pycache__/*", "*.pyc", "*.pyo",
     "*/.git/*", "*/.git", "*/.gradle/*",
+    # Local to one developer's machine, and in one case secret: the APK signing
+    # key and its passwords (app/build.gradle.kts: neither is distributed - the
+    # key asserts update identity), the Android SDK path of this machine, and
+    # the IDE's own state. quest_app_native is copied as a whole tree, so they
+    # have to be named here.
+    "*.keystore", "*.jks", "*.lineage", "*/keystore.properties",
+    "*/local.properties", "*/.idea/*",
     # Gradle build OUTPUT, not the cache: 656 MB across 3008 files, and one of
     # them (app/build/outputs/apk/debug/app-debug.apk, 104 MB) is over GitHub's
     # hard per-file limit, so leaving these in does not merely bloat the clone —
@@ -165,7 +187,8 @@ def main():
     parser.add_argument(
         "--complete-runtime", action="store_true",
         help=("include required >100 MB media DLLs, all manifest ONNX graphs, "
-              "the offline MatAnyone2 environment and the local TensorRT runtime"))
+              "the installed human matte (matanyone2/) when there is one and "
+              "the local TensorRT runtime"))
     args = parser.parse_args()
 
     dest_root = os.path.join(ROOT, args.dest)
@@ -190,7 +213,10 @@ def main():
     for tree in selected_trees:
         base = os.path.join(ROOT, tree)
         if not os.path.isdir(base):
-            missing.append(tree + "/")
+            if tree in COMPLETE_TREES_OPTIONAL:
+                print(f"not installed here, left out: {tree}/")
+            else:
+                missing.append(tree + "/")
             continue
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = [d for d in dirnames if not _excluded(

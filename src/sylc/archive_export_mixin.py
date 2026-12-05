@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 class ArchiveExportMixin:
     def open_file_dialog(self):
-        # MKV (MVC) + Blu-ray 3D raw streams (SSIF/M2TS) via the native demuxer.
+        # MKV (MVC) + Blu-ray raw streams (3D SSIF / 2D M2TS).
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Open a video or Blu-ray ISO",
             "",
@@ -31,10 +31,9 @@ class ArchiveExportMixin:
             self.play_file(file_path)
 
     def open_disc_dialog(self):
-        """Open a Blu-ray 3D disc/folder: pick a drive letter (e.g. J:\\) or a BDMV folder.
-        The feature film's SSIF is auto-detected (duration-based main-title detection)."""
+        """Open a 2D or 3D Blu-ray disc/folder and auto-detect its main feature."""
         folder = QFileDialog.getExistingDirectory(
-            self, "Open a Blu-ray 3D — pick the drive (e.g. J:\\) or the BDMV folder", ""
+            self, "Open a Blu-ray — pick the drive (e.g. J:\\) or the BDMV folder", ""
         )
         if folder:
             self.play_file(folder)
@@ -75,12 +74,14 @@ class ArchiveExportMixin:
         except Exception:
             optical = set()
         codec = None
+        field_order = None
         try:
             codec = (self.video_3d_info or {}).get('codec_name')
+            field_order = (self.video_3d_info or {}).get('field_order')
         except Exception:
             pass
         mode, is_optical = _decide_thumbs_mode(
-            file_path, self._mounted_iso_letters(), optical, codec)
+            file_path, self._mounted_iso_letters(), optical, codec, field_order)
         svc = self._ensure_thumbnail_service()
         dur = 0.0
         try:
@@ -103,7 +104,9 @@ class ArchiveExportMixin:
         # so the thumbnail un-squeezes its display aspect. HEVC refines this later
         # via set_layout(half=) once the SEI/side-data verdict lands.
         half = (_sm == 'sbs' and 0 < _w < 2560) or (_sm == 'tab' and 0 < _h < 1600)
-        svc.configure(file_path, dur, mode, optical=is_optical, layout=layout, half=half)
+        svc.configure(
+            file_path, dur, mode, optical=is_optical, layout=layout,
+            half=half, codec_name=codec)
         slider = self.controls_overlay.time_slider
         # 'avcodec' now = the in-process ThumbnailService too (HEVC via LavfHevcSource,
         # bundled avcodec-62.dll — NO ffmpeg.exe). Only 'off' leaves the provider unset.
@@ -478,8 +481,12 @@ class ArchiveExportMixin:
                     # OR the HEVC 3D path (_hevc_mode_active) — the latter never sets
                     # mvc_mode_active, so gate on both (repo idiom, see :3356). _cast_renderer()
                     # resolves the framepack display renderer for both.
-                    session_3d = (getattr(self, 'mvc_mode_active', False)
-                                  or getattr(self, '_hevc_mode_active', False))
+                    native_session = (
+                        getattr(self, 'mvc_mode_active', False)
+                        or getattr(self, '_hevc_mode_active', False))
+                    # Both native paths also decode ordinary 2D. Casting becomes
+                    # stereoscopic only for authored 3D or while Synth3D owns the pair.
+                    session_3d = native_session and self._effective_3d()
                     if not session_3d or renderer is None:
                         cast_ok = False
                         ctip = ("Available during 3D playback "

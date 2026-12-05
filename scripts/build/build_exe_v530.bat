@@ -1,12 +1,14 @@
 @echo off
-REM === SyLC 3D Player v5.3.1 - standalone no-console build (Nuitka, one-folder) ===
+REM === SyLC 3D Player v5.5.0 - standalone no-console build (Nuitka, one-folder) ===
 REM Prereqs: Python 3.14 venv with requirements.txt + nuitka (run from the activated venv)
 REM          + MSVC 2022 build tools. The script may be run from any directory.
-REM The portable build ships no depth model weights. The twenty ONNX graphs
-REM are fetched at runtime by model_fetcher.py from the manifest. The local
-REM GitHub_v530 COMPLETE snapshot may contain those graphs and optional
-REM MatAnyone2/TensorRT runtimes, but they are deliberately not swept into the
-REM redistributable portable by this exact-file whitelist.
+REM The portable build ships no depth model weights and no human matte. The
+REM twenty ONNX graphs are fetched at runtime by model_fetcher.py from
+REM models/MANIFEST.json; the MatAnyone 2 runtime (its own Python, PyTorch,
+REM the checkpoints - 3.1 GiB, non-commercial licence) is assembled on demand
+REM by matte_fetcher.py from models/MATTE_MANIFEST.json; TensorRT by
+REM trt_fetcher.py. None of the three is swept into the redistributable
+REM portable: the data files below are an exact-file whitelist.
 REM
 REM Deferred/load-by-path modules are explicit because a frozen build can
 REM otherwise compile and launch while silently losing the corresponding
@@ -33,13 +35,21 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-module=sylc.mvhevc_exporter ^
   --include-module=sylc.thumbnail_service ^
   --include-module=sylc.model_fetcher ^
+  --include-module=sylc.matte_fetcher ^
   --include-module=sylc.model_download_dialog ^
   --include-module=sylc.trt_runtime ^
   --include-module=sylc.trt_fetcher ^
   --include-module=sylc.trt_engines ^
   --include-module=sylc.lookahead_scout ^
   --include-module=sylc.playback_memory ^
+  --include-module=sylc.audio_passthrough ^
+  --include-module=sylc.audio_passthrough_mixin ^
+  --include-module=sylc.display_mode ^
+  --include-module=sylc.nvidia_display ^
+  --include-module=sylc.picture_format ^
+  --include-module=sylc.picture_format_mixin ^
   --include-module=sylc.synth3d_matting_service ^
+  --include-module=sylc.synth3d_matte_prep ^
   --include-module=sylc.synth3d_stereo_comfort ^
   --include-package=sylc.native_renderer ^
   --include-package=sylc.cast_sender ^
@@ -57,6 +67,7 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-data-files=runtime/DirectML.dll=runtime/DirectML.dll ^
   --include-data-files=NOTICE-THIRD-PARTY.md=NOTICE-THIRD-PARTY.md ^
   --include-data-files=models/MANIFEST.json=models/MANIFEST.json ^
+  --include-data-files=models/MATTE_MANIFEST.json=models/MATTE_MANIFEST.json ^
   --include-data-files=src/sylc/synth3d_matanyone2_worker.py=synth3d_matanyone2_worker.py ^
   --include-data-dir=tools=tools ^
   --windows-icon-from-ico=assets/icon.ico ^
@@ -64,7 +75,7 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-data-files=assets/splash.png=assets/splash.png ^
   --output-dir=build_release_v530 ^
   --output-filename=SyLC_3D_Player.exe ^
-  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.3.1 --product-version=5.3.1
+  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.5.0 --product-version=5.5.0
 
 if errorlevel 1 (
   echo.

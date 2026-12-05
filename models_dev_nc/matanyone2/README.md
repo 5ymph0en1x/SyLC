@@ -1,7 +1,15 @@
-# MatAnyone 2 local runtime assets
+# MatAnyone 2 local runtime assets (developer environment)
 
 These files support SyLC's optional, asynchronous human-contour guidance.
 They are intentionally outside `models/` and are not release assets.
+
+**This directory is a developer's own environment, not how the matte reaches
+a user.** Since 5.5.0 the player installs the matte on demand — 2D→3D menu →
+**Human matte** — into a self-contained `matanyone2/` directory beside the
+executable, from the pins in `models/MATTE_MANIFEST.json` (see BUILD.md,
+"Human matte"). `MatAnyone2Runtime.discover` looks for that install first and
+for this directory after it, so a checkout that already has the environment
+below keeps working unchanged.
 
 ## Pinned assets
 
@@ -16,18 +24,21 @@ They are intentionally outside `models/` and are not release assets.
   - SHA-256: `D234D4EAE9D55D5F76DE18B77CF0DC62C66FE5C5482758209D00F950C92BB280`
   - purpose: Pascal VOC person-class seed; MatAnyone 2 then reconstructs the alpha.
 
-The worker runs in `../matanyone2_runtime/.venv`, created with `uv`, and is
-discovered only when both checkpoints and the isolated Python executable are
-present. Playback never downloads a model and always falls back to depth-only
-synthesis if this optional runtime is absent or unhealthy.
+Here the worker runs in `../matanyone2_runtime/.venv`, created with `uv`, and
+is discovered only when both checkpoints and the isolated Python executable
+are present. Playback never downloads a model and always falls back to
+depth-only synthesis if no runtime is found or the one found is unhealthy.
+`torch-cache/` holds the three ImageNet backbones torchvision's constructors
+ask torch.hub for (`TORCH_HOME` points here).
 
-Recreate the pinned local runtime with:
+To get a runtime on a fresh checkout, use the same installer the player uses
+— it needs no uv, no pip and no vendored source:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools_dev/setup_matanyone2_runtime.ps1
+.venv\Scripts\python.exe -m sylc.matte_fetcher
 ```
 
-The upstream `uv.lock` targets PyTorch `cu128`. This is deliberate even on a
+The pinned runtime targets PyTorch `cu128`. This is deliberate even on a
 machine whose NVIDIA driver reports CUDA 13.1: the driver is backward
 compatible with the CUDA 12.8 runtime carried inside the PyTorch wheels, and
 the system CUDA toolkit is neither loaded nor required.

@@ -113,8 +113,9 @@ class LookAheadScout:
         self.flow_threads = int(flow_threads)
         # edge264 exposes decode-order frames, hence the five-frame reorder
         # guard. FFmpeg's receive_frame path already returns HEVC frames in
-        # presentation order; its thread explicitly opts into zero here so a
-        # cut at T0 is published before that decoded T0 frame is presented.
+        # presentation order; its thread explicitly opts into zero and keeps
+        # one decoded pair prefetched, so the T0+1 shape confirmation is
+        # emitted before decoded T0 enters presentation.
         self.reorder_depth = max(0, int(reorder_depth))
         self._pending = []          # frames poussées, triées pts, pas analysées
         # Confirmation « pic puis calme » du filtre cut (voir _analyze).
@@ -137,6 +138,11 @@ class LookAheadScout:
         self.cuts_reported = 0
         self.cuts_skipped = 0
         self._last_reported_cut = None
+        # PTS daté (ms) de la DERNIÈRE coupe publiée. La confirmation par la
+        # forme arrive une frame APRÈS la coupe : les taps décodeurs qui
+        # détectent une publication via cuts_published doivent émettre CE pts,
+        # jamais celui du push courant (T0 + 1 frame).
+        self.last_published_cut_pts_ms = None
 
     # ------------------------------------------------------------------ push
     def push(self, luma, pts_ms):
@@ -215,6 +221,7 @@ class LookAheadScout:
             with self._events_lock:
                 self._cut_events.append(self._cut_pending_pts)
                 self.cuts_published += 1
+            self.last_published_cut_pts_ms = self._cut_pending_pts
             self._cut_pending_pts = None
         # Seul un dépassement ISOLÉ arme : le second dépassement d'un flash
         # (le retour) ne doit pas pouvoir se faire confirmer par le calme qui

@@ -8,6 +8,11 @@ cbuffer buf : register(b0)
     // > 0 = crossed (left-eye copy shifted right, right-eye left) = in FRONT of
     // the screen; 0 = screen depth (flat). Each eye is shifted by half.
     float _401_subtitle_disparity : packoffset(c0.z);
+    // Picture format (anamorphic lens). 0 (DEFAULT): the 2D/SBS/TAB branches below run
+    // their original statements untouched. 1: they place each eye inside its slot with
+    // fp_hfill/fp_vfill, exactly as FramePack always has -- a fill above 1 crops the eye
+    // symmetrically, below 1 leaves black bars. Reuses the original c0.w padding.
+    int _401_slot_fit : packoffset(c0.w);
     float4 _401_subtitle_rect : packoffset(c1);
     float _401_sdr_white_level : packoffset(c2);
     float _401_output_gamma : packoffset(c2.y);
@@ -349,6 +354,16 @@ float4 sampleHud(float2 videoUV, float eyeShift)
     return hud;
 }
 
+// Slot coordinates (0..1 across one eye's slot) -> that eye's picture coordinates.
+// False when the point lies in a bar, outside the picture.
+bool slotToEye(float2 slot, out float2 eye)
+{
+    float2 fill = float2(_401_fp_hfill, _401_fp_vfill);
+    float2 bar = (1.0f.xx - fill) * 0.5f;
+    eye = (slot - bar) / fill;
+    return slot.x >= bar.x && slot.x <= (1.0f - bar.x) && slot.y >= bar.y && slot.y <= (1.0f - bar.y);
+}
+
 void frag_main()
 {
     float y_flipped = 1.0f - v_texCoord.y;
@@ -363,10 +378,23 @@ void frag_main()
     if (_401_stereo_mode == 0)
     {
         float2 uv = float2(v_texCoord.x, y_flipped);
+        if (_401_slot_fit != 0)
+        {
+            float2 eye_0;
+            if (slotToEye(uv, eye_0))
+            {
+                float2 param_s0 = eye_0;
+                rgb = sampleYUV(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, param_s0);
+                videoUV = eye_0;
+            }
+        }
+        else
+        {
         float2 param = uv;
         float3 _510 = sampleYUV(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, param);
         rgb = _510;
         videoUV = uv;
+        }
     }
     else
     {
@@ -429,18 +457,44 @@ void frag_main()
                 if (v_texCoord.x < 0.5f)
                 {
                     float2 uv_3 = float2(v_texCoord.x * 2.0f, y_flipped);
+                    if (_401_slot_fit != 0)
+                    {
+                        float2 eye_3;
+                        if (slotToEye(uv_3, eye_3))
+                        {
+                            rgb = sampleYUV_Spline36_H(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, eye_3);
+                            videoUV = eye_3;
+                            eyeSign = 1.0f;
+                        }
+                    }
+                    else
+                    {
                     float2 param_3 = uv_3;
                     rgb = sampleYUV_Spline36_H(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, param_3);
                     videoUV = uv_3;
                     eyeSign = 1.0f;
+                    }
                 }
                 else
                 {
                     float2 uv_4 = float2((v_texCoord.x - 0.5f) * 2.0f, y_flipped);
+                    if (_401_slot_fit != 0)
+                    {
+                        float2 eye_4;
+                        if (slotToEye(uv_4, eye_4))
+                        {
+                            rgb = sampleYUV_Spline36_H(texY_R, _texY_R_sampler, texU_R, _texU_R_sampler, texV_R, _texV_R_sampler, eye_4);
+                            videoUV = eye_4;
+                            eyeSign = -1.0f;
+                        }
+                    }
+                    else
+                    {
                     float2 param_4 = uv_4;
                     rgb = sampleYUV_Spline36_H(texY_R, _texY_R_sampler, texU_R, _texU_R_sampler, texV_R, _texV_R_sampler, param_4);
                     videoUV = uv_4;
                     eyeSign = -1.0f;
+                    }
                 }
             }
             else
@@ -450,18 +504,44 @@ void frag_main()
                     if (y_flipped < 0.5f)
                     {
                         float2 uv_5 = float2(v_texCoord.x, y_flipped * 2.0f);
+                        if (_401_slot_fit != 0)
+                        {
+                            float2 eye_5;
+                            if (slotToEye(uv_5, eye_5))
+                            {
+                                rgb = sampleYUV_Spline36_V(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, eye_5);
+                                videoUV = eye_5;
+                                eyeSign = 1.0f;
+                            }
+                        }
+                        else
+                        {
                         float2 param_5 = uv_5;
                         rgb = sampleYUV_Spline36_V(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, param_5);
                         videoUV = uv_5;
                         eyeSign = 1.0f;
+                        }
                     }
                     else
                     {
                         float2 uv_6 = float2(v_texCoord.x, (y_flipped - 0.5f) * 2.0f);
+                        if (_401_slot_fit != 0)
+                        {
+                            float2 eye_6;
+                            if (slotToEye(uv_6, eye_6))
+                            {
+                                rgb = sampleYUV_Spline36_V(texY_R, _texY_R_sampler, texU_R, _texU_R_sampler, texV_R, _texV_R_sampler, eye_6);
+                                videoUV = eye_6;
+                                eyeSign = -1.0f;
+                            }
+                        }
+                        else
+                        {
                         float2 param_6 = uv_6;
                         rgb = sampleYUV_Spline36_V(texY_R, _texY_R_sampler, texU_R, _texU_R_sampler, texV_R, _texV_R_sampler, param_6);
                         videoUV = uv_6;
                         eyeSign = -1.0f;
+                        }
                     }
                 }
             }

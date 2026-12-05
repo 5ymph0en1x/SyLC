@@ -14,6 +14,18 @@ def test_mounted_iso_keeps_thumbnails_with_optical_pacing():
             'edge264', True)
 
 
+def test_interlaced_h264_mounted_iso_uses_avcodec_thumbnails():
+    assert _decide_thumbs_mode(
+        r'D:\BDMV\STREAM\00001.m2ts', {'D'}, {'D'}, 'h264', 'tt') == (
+            'avcodec', True)
+
+
+def test_progressive_h264_mounted_iso_keeps_edge264_thumbnails():
+    assert _decide_thumbs_mode(
+        r'D:\BDMV\STREAM\00001.m2ts', {'D'}, {'D'},
+        'h264', 'progressive') == ('edge264', True)
+
+
 def test_hevc_in_matroska_never_routes_to_the_h264_thumbnail_decoder():
     assert _decide_thumbs_mode(
         r'I:\Films\stereo.mkv', set(), set(), 'hevc') == ('avcodec', False)

@@ -1,5 +1,9 @@
 import math
 from pathlib import Path
+import queue
+import subprocess
+import threading
+import time
 
 import cv2
 import numpy as np
@@ -209,3 +213,309 @@ def test_parallel_contour_flow_is_identical_to_sequential(monkeypatch):
         for advector in advectors:
             if advector._flow_pool is not None:
                 advector._flow_pool.shutdown()
+
+
+class _BlockingStream:
+    """stdout/stderr stand-in that blocks like a pipe with no data yet."""
+
+    def __init__(self):
+        self._chunks = queue.Queue()
+
+    def feed(self, data):
+        self._chunks.put(data)
+
+    def readline(self):
+        return self._chunks.get()
+
+    def read(self, size):
+        return self._chunks.get()
+
+
+class _RecordingStdin:
+    def __init__(self, proc):
+        self._proc = proc
+        self.closed = False
+
+    def write(self, data):
+        data = bytes(data)
+        self._proc.events.append(("stdin", data))
+        if self._proc.exits_on_shutdown and b'"shutdown"' in data:
+            self._proc.exit_now(0)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeWorkerProc:
+    """MatAnyone2 worker process stand-in; never a real subprocess.
+
+    Records the exact teardown ladder (stdin control, waits, terminate,
+    kill) so the tests can pin the protocol order.  ``wait`` stalls for
+    ``wait_delay`` like a live CUDA teardown, then honours a scripted exit
+    or raises TimeoutExpired exactly like Popen.wait.
+    """
+
+    def __init__(self, wait_delay=0.0, exits_on_shutdown=False,
+                 exits_on_terminate=False):
+        self.events = []
+        self.exits_on_shutdown = exits_on_shutdown
+        self.exits_on_terminate = exits_on_terminate
+        self.stdin = _RecordingStdin(self)
+        self.stdout = _BlockingStream()
+        self.stderr = _BlockingStream()
+        self.finished = threading.Event()
+        self._exited = threading.Event()
+        self._wait_delay = float(wait_delay)
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        if self._wait_delay:
+            time.sleep(self._wait_delay)
+        if timeout is None:
+            self._exited.wait()
+            return self.returncode
+        if self._exited.is_set():
+            return self.returncode
+        raise subprocess.TimeoutExpired("matanyone2-worker", timeout)
+
+    def terminate(self):
+        self.events.append(("terminate",))
+        if self.exits_on_terminate:
+            self.exit_now(1)
+
+    def kill(self):
+        self.events.append(("kill",))
+        self.exit_now(137)
+
+    def exit_now(self, code):
+        self.returncode = code
+        self._exited.set()
+        self.stdout.feed(b"")
+        self.stderr.feed(b"")
+        self.finished.set()
+
+
+def test_matte_framing_error_never_leaves_the_worker_gate_stuck():
+    # The wedge: a "matte" header whose size does not match width*height (a
+    # C-level printf on fd 1 is enough) used to abort the reader between
+    # marking the worker busy and clearing it.  The pump then waited forever.
+    service = MatAnyone2Service(_runtime_stub())
+    proc = _FakeWorkerProc()
+    proc.stdout.feed(b'{"kind":"matte","generation":1,"pts_ms":0,'
+                     b'"width":8,"height":8,"size":3}\n')
+    service._proc = proc
+    service._worker_busy = True
+
+    service._read_stdout(proc)
+
+    assert service._worker_busy is False
+    assert service._state == "error"
+
+
+def test_running_is_false_when_protocol_threads_are_dead():
+    service = MatAnyone2Service(_runtime_stub())
+    service._proc = _FakeWorkerProc()  # poll() is None: process alive
+    gate = threading.Event()
+    alive_a = threading.Thread(target=gate.wait, daemon=True)
+    alive_b = threading.Thread(target=gate.wait, daemon=True)
+    dead = threading.Thread(target=lambda: None)
+    alive_a.start()
+    alive_b.start()
+    dead.start()
+    dead.join()
+    try:
+        service._reader_thread, service._pump_thread = alive_a, alive_b
+        assert service.running is True
+        # A dead reader (or pump) with the CUDA process still alive is the
+        # wedged state: controls queued for it are read by nobody.
+        service._reader_thread = dead
+        assert service.running is False
+        service._reader_thread, service._pump_thread = alive_a, dead
+        assert service.running is False
+    finally:
+        gate.set()
+
+
+def test_stop_returns_promptly_while_teardown_escalates_off_thread():
+    service = MatAnyone2Service(_runtime_stub())
+    proc = _FakeWorkerProc(wait_delay=0.2)  # every wait stalls like CUDA
+    service._proc = proc
+
+    started = time.perf_counter()
+    service.stop(timeout=0.0)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 0.1
+    assert service.running is False
+    assert service._proc is None
+    service.stop(timeout=0.0)  # idempotent: no process left to tear down
+    assert proc.finished.wait(3.0)
+    names = [event[0] for event in list(proc.events)]
+    assert "terminate" in names and "kill" in names
+
+
+def test_stop_sends_shutdown_control_before_terminate():
+    service = MatAnyone2Service(_runtime_stub())
+    proc = _FakeWorkerProc(wait_delay=0.05)
+    service._proc = proc
+
+    service.stop()
+
+    assert proc.finished.wait(3.0)
+    events = list(proc.events)
+    sends = [event for event in events if event[0] == "stdin"]
+    assert any(b'"shutdown"' in event[1] for event in sends), events
+    shutdown_at = next(index for index, event in enumerate(events)
+                       if event[0] == "stdin" and b'"shutdown"' in event[1])
+    terminate_at = next(index for index, event in enumerate(events)
+                        if event[0] == "terminate")
+    assert shutdown_at < terminate_at
+
+
+def test_worker_exiting_in_grace_is_never_terminated():
+    service = MatAnyone2Service(_runtime_stub())
+    proc = _FakeWorkerProc(exits_on_shutdown=True, exits_on_terminate=True)
+    service._proc = proc
+
+    service.stop()
+
+    assert proc.finished.wait(3.0)
+    names = [event[0] for event in list(proc.events)]
+    assert "terminate" not in names and "kill" not in names
+
+
+def test_start_after_stop_is_not_confused_by_teardown_in_flight(monkeypatch):
+    import sylc.synth3d_matting_service as matting_module
+
+    service = MatAnyone2Service(_runtime_stub())
+    old = _FakeWorkerProc(wait_delay=0.2)
+    service._proc = old
+    new = _FakeWorkerProc(exits_on_shutdown=True, exits_on_terminate=True)
+    monkeypatch.setattr(matting_module.subprocess, "Popen",
+                        lambda *args, **kwargs: new)
+
+    service.stop()
+    assert not old.finished.is_set()  # old ladder still in flight
+
+    assert service.start() is True
+    assert service._proc is new
+    assert service.running is True
+
+    assert old.finished.wait(3.0)  # old ladder completes independently
+    # The in-flight teardown must never touch the fresh process.
+    assert [e[0] for e in list(new.events) if e[0] in ("terminate", "kill")] == []
+
+    service.stop()
+    assert new.finished.wait(3.0)
+
+
+# ---------------------------------------------------------- borrowed planes
+# 2026-12-04: the plane copy of submit_yuv was 18 MB and 6 to 9 ms per UHD
+# frame on the matte preparation thread. A caller whose planes are private
+# to the frame may lend them instead.
+
+class _AlwaysRunning(MatAnyone2Service):
+    running = True
+
+
+def _private_planes(dtype=np.uint8, width=64, height=48):
+    peak = 1023 if dtype == np.uint16 else 255
+    rng = np.random.default_rng(11)
+    return tuple(
+        np.array(rng.integers(0, peak, shape, dtype=dtype), copy=True)
+        for shape in ((height, width), (height // 2, width // 2),
+                      (height // 2, width // 2)))
+
+
+def test_only_memory_numpy_allocated_counts_as_private():
+    from sylc.synth3d_matting_service import _is_private_plane
+
+    own = np.array(np.arange(48, dtype=np.uint8).reshape(6, 8), copy=True)
+    assert _is_private_plane(own)
+    # The HEVC source's 16-bit luma: a uint16 view of the bytes it copied out.
+    raw = np.array(np.zeros((6, 16), np.uint8), copy=True)
+    assert _is_private_plane(raw.view(np.uint16).reshape(6, 8))
+    # A row range of a private plane is contiguous and still private...
+    assert _is_private_plane(own[2:4])
+    # ... a strided one is not usable as is.
+    assert not _is_private_plane(own[:, ::2])
+    # Memory somebody else owns and may recycle.
+    assert not _is_private_plane(np.frombuffer(bytes(48), np.uint8).reshape(6, 8))
+    assert not _is_private_plane(
+        np.frombuffer(bytearray(48), np.uint8).reshape(6, 8))
+    import ctypes
+    pool = (ctypes.c_uint8 * 48)()
+    assert not _is_private_plane(np.ctypeslib.as_array(pool).reshape(6, 8))
+    assert not _is_private_plane(np.frombuffer(pool, np.uint8).reshape(6, 8))
+    assert not _is_private_plane([[1, 2], [3, 4]])
+
+
+def test_submit_copies_unless_the_caller_lends_private_planes():
+    service = _AlwaysRunning(_runtime_stub())
+    assert service.accepts_borrowed_planes is True
+
+    planes = _private_planes()
+    assert service.submit_yuv(planes, 1000.0)
+    _generation, pts, kept, peak = service._pending
+    assert pts == 1000.0
+    for mine, theirs in zip(planes, kept):
+        assert theirs is not mine and not np.shares_memory(mine, theirs)
+        assert np.array_equal(mine, theirs)
+
+    assert service.submit_yuv(planes, 2000.0, borrow=True)
+    _generation, pts, lent, lent_peak = service._pending
+    assert pts == 2000.0
+    for mine, theirs in zip(planes, lent):
+        assert theirs is mine, "kept by reference: no second copy"
+    assert lent_peak == peak
+    # What the worker will receive is the same bytes either way.
+    assert b"".join(p.tobytes() for p in lent) == \
+        b"".join(p.tobytes() for p in kept)
+
+
+def test_lending_ten_bit_planes_keeps_the_sample_peak():
+    service = _AlwaysRunning(_runtime_stub())
+    planes = _private_planes(np.uint16)
+    assert service.submit_yuv(planes, 1000.0)
+    copied_peak = service._pending[3]
+    assert service.submit_yuv(planes, 2000.0, borrow=True)
+    assert service._pending[2][0] is planes[0]
+    assert service._pending[3] == copied_peak
+
+
+def test_planes_in_foreign_memory_are_copied_even_when_lent():
+    service = _AlwaysRunning(_runtime_stub())
+    pool = bytearray(64 * 48)
+    y = np.frombuffer(pool, np.uint8).reshape(48, 64)
+    u, v = _private_planes()[1:]
+    assert service.submit_yuv((y, u, v), 1000.0, borrow=True)
+    kept = service._pending[2]
+    assert not any(np.shares_memory(y, plane) for plane in kept)
+    pool[:] = b"\xff" * len(pool)          # the decoder recycles its buffer
+    assert int(kept[0].max()) == 0
+
+    # A strided view is copied into contiguous memory, as before.
+    wide = np.array(np.zeros((48, 128), np.uint8), copy=True)
+    assert service.submit_yuv((wide[:, ::2], u, v), 2000.0, borrow=True)
+    kept = service._pending[2]
+    assert kept[0].flags.c_contiguous and not np.shares_memory(wide, kept[0])
+
+
+def test_the_capped_transport_lends_only_when_it_does_not_resize():
+    service = _AlwaysRunning(_runtime_stub())
+    service.transport = "yuv420-capped"
+    small = _private_planes(width=64, height=48)
+    assert service.submit_yuv(small, 1000.0, borrow=True)
+    assert service._pending[2][0] is small[0]
+
+    service.short_side = 24
+    assert service.submit_yuv(small, 2000.0, borrow=True)
+    kept = service._pending[2]
+    assert kept[0].shape[0] == 24 and not np.shares_memory(small[0], kept[0])

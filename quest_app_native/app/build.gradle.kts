@@ -1,5 +1,135 @@
+import com.android.build.api.artifact.ArtifactTransformationRequest
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.BuiltArtifact
+import java.util.Properties
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
 plugins {
     id("com.android.application")
+}
+
+// Release signing is local to the author's machine and never published: the
+// key (sylc-release.keystore), its successor if there is one, and their
+// passwords (keystore.properties, or the SYLC_KEYSTORE_PASSWORD /
+// SYLC_KEY_PASSWORD environment variables) sit beside this project, outside the
+// repository - or in the folder named by -PsylcSigningDir=<path>. A checkout
+// without them signs the release build with the debug key, so `assembleRelease`
+// still builds.
+val signingDir: File = providers.gradleProperty("sylcSigningDir").orNull?.let { File(it) }
+    ?: rootProject.projectDir
+val releaseKeystore = File(signingDir, "sylc-release.keystore")
+val releaseSigning = Properties().apply {
+    val file = File(signingDir, "keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+val releaseStorePassword: String? = releaseSigning.getProperty("storePassword")
+    ?: providers.environmentVariable("SYLC_KEYSTORE_PASSWORD").orNull
+val releaseKeyPassword: String? = releaseSigning.getProperty("keyPassword")
+    ?: providers.environmentVariable("SYLC_KEY_PASSWORD").orNull
+    ?: releaseStorePassword
+val releaseKeyAlias: String = releaseSigning.getProperty("keyAlias") ?: "sylc"
+val canSignRelease = releaseKeystore.exists() && releaseStorePassword != null
+
+// Key rotation (APK Signature Scheme v3). A self-signed key cannot be revoked;
+// it can hand over to a successor. scripts/build/rotate_quest_signing_key.ps1
+// creates the successor and the signed hand-over ("lineage") and records them
+// as the rotated* entries of keystore.properties. From then on every release
+// APK is signed by BOTH keys: a device that knows the first key installs it as
+// an ordinary update, and after that update it accepts the successor only.
+// The Android Gradle plugin signs with one key, so the release APK it produces
+// is re-signed by RotateReleaseSigning below before it reaches build/outputs.
+val rotatedKeystore: File? = releaseSigning.getProperty("rotatedStoreFile")?.let { File(signingDir, it) }
+val rotatedLineage: File? = releaseSigning.getProperty("rotatedLineageFile")?.let { File(signingDir, it) }
+val rotatedStorePassword: String? = releaseSigning.getProperty("rotatedStorePassword")
+val rotatedKeyPassword: String? = releaseSigning.getProperty("rotatedKeyPassword") ?: rotatedStorePassword
+val rotatedKeyAlias: String = releaseSigning.getProperty("rotatedKeyAlias") ?: releaseKeyAlias
+// apksigner's own default (API 33) unless keystore.properties says otherwise:
+// below that level a device keeps trusting the first key, which is how the
+// platform's authors chose to sidestep rotation bugs in Android 9 to 12L.
+val rotatedMinSdk: Int? = releaseSigning.getProperty("rotatedMinSdk")?.trim()?.toIntOrNull()
+val rotationDeclared = rotatedKeystore != null || rotatedLineage != null
+val canRotateRelease = canSignRelease && rotatedStorePassword != null &&
+    rotatedKeystore?.exists() == true && rotatedLineage?.exists() == true
+if (rotationDeclared && !canRotateRelease) {
+    // An APK signed by the first key alone would be refused by every device
+    // that already took the rotated one: better no build than that build.
+    throw GradleException(
+        "keystore.properties in $signingDir declares a rotated signing key, but the first key, " +
+            "the successor, the lineage or a password is missing. Restore them, or remove the " +
+            "rotated* entries if the rotation was never published.")
+}
+
+/** Re-signs the release APK with the first key, its successor and the lineage. */
+abstract class RotateReleaseSigning @Inject constructor(
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val signedApks: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val rotatedApks: DirectoryProperty
+
+    @get:Internal
+    abstract val request: Property<ArtifactTransformationRequest<RotateReleaseSigning>>
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val apksignerJar: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val firstStore: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val successorStore: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val lineage: RegularFileProperty
+
+    @get:Input
+    abstract val firstAlias: Property<String>
+
+    @get:Input
+    abstract val successorAlias: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val rotationMinSdk: Property<Int>
+
+    // Passwords travel in the child process's environment, never on its
+    // command line, and are not part of the task's cache key.
+    @get:Internal
+    abstract val passwords: MapProperty<String, String>
+
+    @TaskAction
+    fun rotate() {
+        request.get().submit(this) { artifact: BuiltArtifact ->
+            val input = File(artifact.outputFile)
+            val output = rotatedApks.get().file(input.name).asFile
+            val arguments = mutableListOf(
+                "sign",
+                "--ks", firstStore.get().asFile.path, "--ks-key-alias", firstAlias.get(),
+                "--ks-pass", "env:SYLC_SIGN_FIRST_STORE", "--key-pass", "env:SYLC_SIGN_FIRST_KEY",
+                "--next-signer",
+                "--ks", successorStore.get().asFile.path, "--ks-key-alias", successorAlias.get(),
+                "--ks-pass", "env:SYLC_SIGN_NEXT_STORE", "--key-pass", "env:SYLC_SIGN_NEXT_KEY",
+                "--lineage", lineage.get().asFile.path,
+            )
+            rotationMinSdk.orNull?.let { arguments += listOf("--rotation-min-sdk-version", it.toString()) }
+            arguments += listOf("--out", output.path, input.path)
+            execOperations.javaexec {
+                classpath(apksignerJar.get().asFile)
+                mainClass.set("com.android.apksigner.ApkSignerTool")
+                environment(passwords.get())
+                args(arguments)
+            }
+            output
+        }
+    }
 }
 
 android {
@@ -26,8 +156,9 @@ android {
         // needs an API above 34; compileSdk stays at 36 so the newer AndroidX
         // artifacts still compile.
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.3"
+        // 6 / 1.3.1: same app as 1.3, first release signed by the rotated key.
+        versionCode = 6
+        versionName = "1.3.1"
     }
 
     signingConfigs {
@@ -37,13 +168,16 @@ android {
         // they arrive via messaging apps ("Appli bloquée pour protéger votre
         // appareil", and the install session dies even after "Installer quand
         // même"). A stable release identity + non-debuggable build restores
-        // the normal sideload flow. The password is deliberately plain — this
-        // key asserts UPDATE CONTINUITY across our own devices, not secrecy.
-        create("release") {
-            storeFile = rootProject.file("sylc-release.keystore")
-            storePassword = "sylc-cast-release"
-            keyAlias = "sylc"
-            keyPassword = "sylc-cast-release"
+        // the normal sideload flow. The key asserts UPDATE CONTINUITY: whoever
+        // holds it can publish an update Android accepts over the installed
+        // app, so neither the key nor its passwords are in the repository.
+        if (canSignRelease) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -60,10 +194,10 @@ android {
             }
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // The release keystore is NOT distributed (it asserts update
-            // continuity across the author's devices). Public checkouts fall
-            // back to the debug key so `assembleRelease` still builds.
-            signingConfig = if (rootProject.file("sylc-release.keystore").exists())
+            // The release keystore and its passwords are NOT distributed (see
+            // the top of this file). Public checkouts fall back to the debug
+            // key so `assembleRelease` still builds.
+            signingConfig = if (canSignRelease)
                 signingConfigs.getByName("release")
             else
                 signingConfigs.getByName("debug")
@@ -95,6 +229,42 @@ android {
                 "**/libimpress_api_jni.so"
             )
         }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        if (!canRotateRelease) return@onVariants
+        val buildTools = androidComponents.sdkComponents.sdkDirectory.map { sdk ->
+            // The newest build-tools that carry apksigner; any of them can sign
+            // with a lineage (the option dates from build-tools 30).
+            sdk.dir("build-tools").asFile.listFiles().orEmpty()
+                .filter { File(it, "lib/apksigner.jar").isFile }
+                .maxWithOrNull(compareBy<File> { it.name.substringBefore('.').toIntOrNull() ?: 0 }
+                    .thenBy { it.name })
+                ?.let { File(it, "lib/apksigner.jar") }
+                ?: throw GradleException("No Android build-tools with apksigner under ${sdk.asFile}")
+        }
+        val task = tasks.register<RotateReleaseSigning>(
+            "rotate${variant.name.replaceFirstChar { it.uppercase() }}Signing") {
+            apksignerJar.fileProvider(buildTools)
+            firstStore.set(releaseKeystore)
+            successorStore.set(rotatedKeystore!!)
+            lineage.set(rotatedLineage!!)
+            firstAlias.set(releaseKeyAlias)
+            successorAlias.set(rotatedKeyAlias)
+            rotatedMinSdk?.let { rotationMinSdk.set(it) }
+            passwords.set(mapOf(
+                "SYLC_SIGN_FIRST_STORE" to releaseStorePassword!!,
+                "SYLC_SIGN_FIRST_KEY" to releaseKeyPassword!!,
+                "SYLC_SIGN_NEXT_STORE" to rotatedStorePassword!!,
+                "SYLC_SIGN_NEXT_KEY" to rotatedKeyPassword!!,
+            ))
+        }
+        val transformation = variant.artifacts.use(task)
+            .wiredWithDirectories(RotateReleaseSigning::signedApks, RotateReleaseSigning::rotatedApks)
+            .toTransformMany(SingleArtifact.APK)
+        task.configure { request.set(transformation) }
     }
 }
 

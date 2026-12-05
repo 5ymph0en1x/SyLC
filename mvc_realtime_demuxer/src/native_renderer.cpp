@@ -15,6 +15,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -48,13 +49,14 @@ static constexpr int kNumTex = 8;
 
 // cbuffer 'buf' (register b0) — layout must match the HLSL packoffsets:
 //   c0.x int stereo_mode, c0.y int subtitle_enabled, c0.z float subtitle_disparity,
+//   c0.w int slot_fit (picture format: every layout fits its eyes with fp_*fill),
 //   c1 float4 subtitle_rect, c2.x float sdr_white_level, c3.x float plane_scale,
 //   c4 HUD flags/depth/opacity, c5 float4 HUD rect. 96 bytes total (6 x 16).
 struct FrameCB {
     int   stereo_mode;        // c0.x (offset 0)
     int   subtitle_enabled;   // c0.y (offset 4)
     float subtitle_disparity; // c0.z (offset 8)   normalized eye-width; >0 = pop-out
-    int   _pad0;              // c0.w
+    int   slot_fit;           // c0.w (offset 12)  1 = 2D/SBS/TAB also fit each eye with fp_*fill
     float subtitle_rect[4];   // c1   (offset 16)
     float sdr_white_level;    // c2.x (offset 32)
     float output_gamma;       // c2.y (offset 36)  EOTF exponent; <=0 disables
@@ -121,6 +123,10 @@ struct NativeRenderer::Impl {
     // six warp outputs are substituted for srv[1..6] in present()/cast_encode().
     std::unique_ptr<Synth3D> synth3d;
     Synth3DParams            synth3d_params;
+    // Prepared by synth3d_prewarm() and adopted by the first set_synth3d(true).
+    // Kept apart so that no accessor sees a pipeline before the conversion was
+    // ever switched on.
+    std::unique_ptr<Synth3D> synth3d_warm;
 
     // Last-written constant-buffer contents. set_uniforms rebuilds this fully each
     // call; set_plane_scale mutates only .plane_scale and re-uploads — so a
@@ -133,6 +139,12 @@ struct NativeRenderer::Impl {
     // D3D11 immediate context simultaneously. Non-recursive: no locked public
     // method calls another locked public method (setup paths take no lock).
     std::mutex mtx;
+
+    // Present timing (see NativeRenderer::PresentTiming). Guarded by mtx.
+    NativeRenderer::PresentTiming timing;
+    bool                          frame_stats = false;
+    bool                          gpu_probe = false;
+    ComPtr<ID3D11Query>           gpu_probe_query;
 };
 
 NativeRenderer::NativeRenderer() : impl_(new Impl()) {}
@@ -568,6 +580,77 @@ void NativeRenderer::set_source_aspect(float aspect) {
     aspect_ = aspect;
 }
 
+// Slot geometry shared by set_uniforms, set_picture_scale and present.
+//
+// Without a picture scale this is, statement for statement, the computation set_uniforms
+// always made: fp_*fill letterboxes a frame-packed eye inside its 1920x1080 slot, the
+// other layouts ignore both fields (slot_fit 0) and are shaped by present()'s viewport.
+//
+// With a picture scale the frame-packed fills are simply multiplied -- the shader already
+// crops a fill above 1 symmetrically -- and the main-window layouts switch to the same
+// mechanism (slot_fit 1): present() draws over the whole surface and the shader fits each
+// eye inside its own slot, which is what keeps the two eyes of an SBS/TAB picture cropped
+// identically instead of each losing its outer edge.
+bool NativeRenderer::apply_slot_geometry_locked(void* frame_cb) const {
+    FrameCB& cb = *static_cast<FrameCB*>(frame_cb);
+    float vfill = 1.0f, hfill = 1.0f;
+    int slot_fit = 0;
+    const bool scaled = picture_scaled();
+    if (stereo_mode_ == 1 || !scaled) {
+        // FramePack letterbox: fit the decoded eye (src_w_ x src_h_) into a 1920x1080
+        // slot preserving aspect — a non-16:9 eye (e.g. Full-SBS 1920x1012) gets black
+        // bars instead of a vertical stretch. 1.0/1.0 = fills the slot (16:9 / MVC).
+        if (src_w_ > 0 && src_h_ > 0) {
+            // C2: use the display-aspect override when set (half-SBS/half-TAB), else derive
+            // the per-eye aspect from the uploaded plane dimensions.
+            float eye = aspect_ > 0.0f ? aspect_ : float(src_w_) / float(src_h_);
+            const float slot = 1920.0f / 1080.0f;
+            if (eye >= slot) { hfill = 1.0f; vfill = slot / eye; }
+            else             { vfill = 1.0f; hfill = eye / slot; }
+        }
+        if (scaled) { hfill *= pic_scale_x_; vfill *= pic_scale_y_; }
+    } else {
+        // 2D / SBS / TAB with a picture scale: the fraction of the surface the unscaled
+        // picture would cover (the same aspect fit present()'s viewport performs), scaled.
+        const float source_aspect =
+            aspect_ > 0.0f ? aspect_
+                           : (src_h_ ? float(src_w_) / float(src_h_)
+                                     : 1920.0f / 1080.0f);
+        if (width_ > 0 && height_ > 0 && source_aspect > 0.0f) {
+            const float out_aspect = float(width_) / float(height_);
+            if (out_aspect > source_aspect) hfill = source_aspect / out_aspect;
+            else                            vfill = out_aspect / source_aspect;
+        }
+        hfill *= pic_scale_x_;
+        vfill *= pic_scale_y_;
+        slot_fit = 1;
+    }
+    const bool changed =
+        cb.fp_vfill != vfill || cb.fp_hfill != hfill || cb.slot_fit != slot_fit;
+    cb.fp_vfill = vfill;
+    cb.fp_hfill = hfill;
+    cb.slot_fit = slot_fit;
+    return changed;
+}
+
+void NativeRenderer::set_picture_scale(float scale_x, float scale_y) {
+    // 0.25..4 is far wider than any lens (1.25x-1.5x) or format needs; it only keeps a
+    // nonsensical value from collapsing or exploding the picture.
+    auto clean = [](float v) {
+        if (!std::isfinite(v) || v <= 0.0f) return 1.0f;
+        return v < 0.25f ? 0.25f : (v > 4.0f ? 4.0f : v);
+    };
+    const float sx = clean(scale_x), sy = clean(scale_y);
+    if (!impl_) { pic_scale_x_ = sx; pic_scale_y_ = sy; return; }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (sx == pic_scale_x_ && sy == pic_scale_y_) return;
+    pic_scale_x_ = sx;
+    pic_scale_y_ = sy;
+    // Push now rather than on the next frame: a paused picture must follow the control.
+    if (impl_->cbuffer && impl_->context && apply_slot_geometry_locked(&impl_->cb))
+        impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+}
+
 void NativeRenderer::set_video_time_ms(double video_time_ms) {
     const double value =
         std::isfinite(video_time_ms) && video_time_ms >= 0.0
@@ -612,20 +695,8 @@ void NativeRenderer::set_uniforms(int stereo_mode, int subtitle_enabled,
     // Same carry for the HDR10/PQ selectors (set_color_params mutates just these two).
     cb.yuv_matrix_sel   = yuv_matrix_sel_;
     cb.transfer_sel     = transfer_sel_;
-    // FramePack letterbox: fit the decoded eye (src_w_ x src_h_) into a 1920x1080
-    // slot preserving aspect — a non-16:9 eye (e.g. Full-SBS 1920x1012) gets black
-    // bars instead of a vertical stretch. 1.0/1.0 = fills the slot (16:9 / MVC).
-    float vfill = 1.0f, hfill = 1.0f;
-    if (src_w_ > 0 && src_h_ > 0) {
-        // C2: use the display-aspect override when set (half-SBS/half-TAB), else derive
-        // the per-eye aspect from the uploaded plane dimensions.
-        float eye = aspect_ > 0.0f ? aspect_ : float(src_w_) / float(src_h_);
-        const float slot = 1920.0f / 1080.0f;
-        if (eye >= slot) { hfill = 1.0f; vfill = slot / eye; }
-        else             { vfill = 1.0f; hfill = eye / slot; }
-    }
-    cb.fp_vfill = vfill;
-    cb.fp_hfill = hfill;
+    // FramePack letterbox (and, with a picture scale, every layout's slot fit).
+    apply_slot_geometry_locked(&cb);
     impl_->cb = cb;   // cache so set_plane_scale can re-upload with the rest intact
     impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
 }
@@ -676,7 +747,10 @@ void NativeRenderer::resume() {
 
 bool NativeRenderer::present(uint32_t sync_interval) {
     if (!impl_ || !impl_->swapchain || !impl_->context) { last_error_ = "present before initialize"; return false; }
+    using timing_clock = std::chrono::steady_clock;
+    const auto t_enter = timing_clock::now();
     std::lock_guard<std::mutex> lk(impl_->mtx);
+    const auto t_locked = timing_clock::now();
     if (paused_) return true;   // seek/pause gate: hold last frame, no GPU work
 
     // Self-heal a drifted backbuffer. A resize event can be MISSED (fake-fullscreen
@@ -719,6 +793,7 @@ bool NativeRenderer::present(uint32_t sync_interval) {
                 impl_->cb.transfer_sel, video_time_ms_);
         }
     }
+    const auto t_synth = timing_clock::now();
 
     ID3D11RenderTargetView* rtv = impl_->rtv.Get();
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
@@ -726,6 +801,13 @@ bool NativeRenderer::present(uint32_t sync_interval) {
     ctx->ClearRenderTargetView(rtv, black);
 
     if (has_frame_ && pipeline_ready_) {
+        // Picture format: with a scale the slot geometry also depends on the surface
+        // size, which only this function knows for certain (see the self-heal above).
+        // Never taken without a scale, so the unscaled path keeps its exact timing.
+        const bool slot_fit = picture_scaled() && stereo_mode_ != 1;
+        if (picture_scaled() && apply_slot_geometry_locked(&impl_->cb))
+            ctx->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+
         // Aspect-preserving, PIXEL-SNAPPED viewport (pillarbox/letterbox). Integer
         // TopLeftX/Width/TopLeftY/Height are required for EXACT pixel coverage: the old
         // fractional viewport, combined with D3D11's top-left fill rule and the black
@@ -750,7 +832,8 @@ bool NativeRenderer::present(uint32_t sync_interval) {
         vp.MinDepth = 0.f; vp.MaxDepth = 1.f;
         const uint32_t ow = width_, oh = height_;
         uint32_t vw = ow, vh = oh, vx = 0, vy = 0;
-        if (ow > 0 && oh > 0 && target_aspect > 0.0f) {
+        // slot_fit: the whole surface is drawn and the shader places each eye.
+        if (!slot_fit && ow > 0 && oh > 0 && target_aspect > 0.0f) {
             const float out_aspect = float(ow) / float(oh);
             if (out_aspect > target_aspect) {            // wider -> pillarbox (bars left/right)
                 vh = oh;
@@ -825,12 +908,86 @@ bool NativeRenderer::present(uint32_t sync_interval) {
     // DXGI accepts 0..4. The player uses 1 for the framepack timing authority
     // and 0 for the simultaneous main-window preview.
     const UINT interval = static_cast<UINT>(sync_interval > 4 ? 4 : sync_interval);
+    const auto t_draw = timing_clock::now();
+
+    // Diagnostic probe (off by default): wait for the GPU to finish this frame
+    // so its render time can be told apart from the wait inside Present.
+    double gpu_ms = -1.0;
+    if (impl_->gpu_probe) {
+        if (!impl_->gpu_probe_query) {
+            D3D11_QUERY_DESC qd = {};
+            qd.Query = D3D11_QUERY_EVENT;
+            impl_->device->CreateQuery(&qd, &impl_->gpu_probe_query);
+        }
+        if (ID3D11Query* q = impl_->gpu_probe_query.Get()) {
+            ctx->End(q);
+            ctx->Flush();
+            BOOL done = FALSE;
+            const auto give_up = t_draw + std::chrono::milliseconds(500);
+            while (ctx->GetData(q, &done, sizeof(done), 0) != S_OK || !done) {
+                if (timing_clock::now() > give_up) break;
+                SwitchToThread();
+            }
+            gpu_ms = std::chrono::duration<double, std::milli>(
+                timing_clock::now() - t_draw).count();
+        }
+    }
+    const auto t_gpu = timing_clock::now();
+
     const HRESULT hr = impl_->swapchain->Present(interval, 0);
+    const auto t_presented = timing_clock::now();
     if (FAILED(hr)) {
         last_error_ = d3d_error("Present", hr, impl_->device.Get());
         return false;
     }
+
+    PresentTiming& tm = impl_->timing;
+    const auto ms = [](timing_clock::time_point a, timing_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    ++tm.serial;
+    tm.interval = interval;
+    tm.lock_ms = ms(t_enter, t_locked);
+    tm.synth_ms = ms(t_locked, t_synth);
+    tm.draw_ms = ms(t_synth, t_draw);
+    tm.gpu_ms = gpu_ms;
+    tm.present_ms = ms(t_gpu, t_presented);
+    tm.stats_valid = false;
+    if (impl_->frame_stats) {
+        // Which refresh each present reached, by the swap chain's own account:
+        // the ground truth for "was a picture repeated". Two more DXGI calls
+        // per frame, hence asked for only by a measuring session.
+        DXGI_FRAME_STATISTICS fs = {};
+        tm.stats_valid = SUCCEEDED(impl_->swapchain->GetFrameStatistics(&fs));
+        if (tm.stats_valid) {
+            tm.present_count = fs.PresentCount;
+            tm.present_refresh_count = fs.PresentRefreshCount;
+            tm.sync_refresh_count = fs.SyncRefreshCount;
+            tm.sync_qpc = fs.SyncQPCTime.QuadPart;
+        }
+        UINT last_count = 0;
+        if (SUCCEEDED(impl_->swapchain->GetLastPresentCount(&last_count)))
+            tm.last_present_count = last_count;
+    }
     return true;
+}
+
+NativeRenderer::PresentTiming NativeRenderer::present_timing() const {
+    if (!impl_) return PresentTiming{};
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return impl_->timing;
+}
+
+void NativeRenderer::set_present_gpu_probe(bool enabled) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->gpu_probe = enabled;
+}
+
+void NativeRenderer::set_present_frame_stats(bool enabled) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->frame_stats = enabled;
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,7 +1170,8 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
                                   bool auto_convergence, bool temporal_fill,
                                   bool stereo_lab, bool comfort_enabled,
                                   float comfort_soft_pct,
-                                  float comfort_hard_pct) {
+                                  float comfort_hard_pct,
+                                  bool comfort_apply) {
     last_error_.clear();
     if (!impl_) { last_error_ = "set_synth3d: no impl"; return false; }
     std::lock_guard<std::mutex> lk(impl_->mtx);
@@ -1048,9 +1206,13 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
     // The calibrated envelope is consumed once by Synth3D's authoritative
     // disparity function. Stereo Lab sees the same parameters for passive
     // audit metrics; it does not perform a second geometric warp.
+    // Ruling 2026-08-09: carrying the envelope (comfort_enabled) and applying
+    // it (comfort_apply) are separate. Without the explicit apply request the
+    // raw v5.2.1c pair stays byte-comparable to the reference.
     p.comfort_enabled = comfort_enabled;
     p.comfort_soft_pct = comfort_enabled ? comfort_soft_pct : 0.0f;
     p.comfort_hard_pct = comfort_enabled ? comfort_hard_pct : 0.0f;
+    p.comfort_apply = comfort_apply && comfort_enabled;
     p.depth_view   = depth_view;
     p.diagnostics  = diagnostics;
     p.model_path   = model_path;
@@ -1067,7 +1229,11 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
         p.crop_bottom = 0.0f;
     }
 
-    if (!impl_->synth3d) impl_->synth3d = std::make_unique<Synth3D>();
+    if (!impl_->synth3d) {
+        impl_->synth3d = impl_->synth3d_warm ? std::move(impl_->synth3d_warm)
+                                             : std::make_unique<Synth3D>();
+    }
+    impl_->synth3d_warm.reset();
     std::string err;
     if (!impl_->synth3d->start(impl_->device.Get(), p, err)) {
         last_error_ = "set_synth3d: " + err;
@@ -1075,6 +1241,20 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
         return false;
     }
     impl_->synth3d_params = p;
+    return true;
+}
+
+bool NativeRenderer::synth3d_prewarm() {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!impl_->device) return false;
+    std::string err;
+    if (impl_->synth3d) return impl_->synth3d->prewarm(impl_->device.Get(), err);
+    if (!impl_->synth3d_warm) impl_->synth3d_warm = std::make_unique<Synth3D>();
+    if (!impl_->synth3d_warm->prewarm(impl_->device.Get(), err)) {
+        impl_->synth3d_warm.reset();
+        return false;
+    }
     return true;
 }
 
@@ -1146,6 +1326,23 @@ bool NativeRenderer::synth3d_set_test_matte(const uint8_t* alpha_or_null,
     return impl_->synth3d->set_test_matte(
         alpha_or_null, width, height, count, mode,
         reliability_or_null, reliability_count);
+}
+
+void NativeRenderer::synth3d_pack_human_matte(const uint8_t* alpha,
+                                              uint32_t width, uint32_t height,
+                                              const uint8_t* reliability_or_null,
+                                              uint8_t* out_rgba) {
+    Synth3D::pack_human_matte(alpha, width, height, reliability_or_null,
+                              out_rgba);
+}
+
+bool NativeRenderer::synth3d_set_packed_matte(const uint8_t* rgba,
+                                              uint32_t width, uint32_t height,
+                                              size_t count, int mode) {
+    if (!impl_) return true;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!impl_->synth3d) return true;
+    return impl_->synth3d->set_packed_matte(rgba, width, height, count, mode);
 }
 
 bool NativeRenderer::synth3d_set_lookahead_frame(
@@ -1267,11 +1464,13 @@ void NativeRenderer::shutdown() {
     // synth3d: the worker is already joined (above); destroy the object so its D3D
     // resources are released BEFORE the device they were created on.
     impl_->synth3d.reset();
+    impl_->synth3d_warm.reset();
     impl_->synth3d_params = Synth3DParams{};
     for (int i = 0; i < kNumTex; ++i) { impl_->srv[i].Reset(); impl_->tex[i].Reset(); }
     impl_->raster.Reset(); impl_->sampler.Reset(); impl_->cbuffer.Reset();
     impl_->vbuffer.Reset(); impl_->input_layout.Reset();
     impl_->ps.Reset(); impl_->vs.Reset();
+    impl_->gpu_probe_query.Reset();
     impl_->rtv.Reset(); impl_->swapchain.Reset();
     impl_->context.Reset(); impl_->device.Reset();
     hdr_enabled_ = false; pipeline_ready_ = false; has_frame_ = false;

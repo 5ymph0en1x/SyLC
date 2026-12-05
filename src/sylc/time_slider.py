@@ -59,7 +59,9 @@ def _extract_thumbnail_ffmpeg(video_file, time_pos):
         return None
 
 
-def _decide_thumbs_mode(file_path, mounted_iso_letters, optical_letters, codec_name=None):
+def _decide_thumbs_mode(
+        file_path, mounted_iso_letters, optical_letters, codec_name=None,
+        field_order=None):
     """Thumbnail provider decision. Physical optical → 'off' (single head,
     measured 45-120s thrash with a third reader). Player-mounted ISO → 'off'
     too: the in-process thumbnail path opens its OWN demuxer + edge264 session
@@ -74,14 +76,21 @@ def _decide_thumbs_mode(file_path, mounted_iso_letters, optical_letters, codec_n
     EDGE_EXTS = {'.ssif', '.m2ts', '.ts', '.mkv', '.mk3d'}
     ext = os.path.splitext(file_path)[1].lower()
     codec = (codec_name or '').lower()
+    fields = (field_order or '').lower()
+    interlaced_h264 = codec == 'h264' and fields in ('tt', 'bb', 'tb', 'bt')
     # Codec verdict wins over the extension shortcut: HEVC lives in .mkv/.ts too,
     # so `ext in EDGE_EXTS` would (wrongly) route HEVC to edge264 (H.264-only) and
     # leave HEVC files with NO hover preview. edge264 only when the stream is
     # genuinely H.264; HEVC -> 'avcodec' (in-process LavfHevcSource, spec 2026-07-21).
     if codec == 'hevc':
         is_h264 = False
-    elif codec == 'h264':
+    elif codec == 'h264' and not interlaced_h264:
         is_h264 = True
+    elif interlaced_h264:
+        # Keep preview extraction on the same decoder family as playback.
+        # edge264 parses interlaced Blu-ray AVC but never emits a picture; a
+        # distant hover then burns its full scan budget while showing black.
+        is_h264 = False
     else:
         is_h264 = ext in EDGE_EXTS
     d = os.path.splitdrive(os.path.abspath(file_path))[0]
@@ -274,4 +283,3 @@ class TimeSlider(QSlider):
 __all__ = [
     'TimeSlider', '_decide_thumbs_mode', '_extract_thumbnail_ffmpeg',
 ]
-

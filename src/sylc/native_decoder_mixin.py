@@ -2,6 +2,7 @@
 """Native MVC/HEVC decoder lifecycle and stereo frame presentation."""
 
 import faulthandler
+import functools
 import gc
 import logging
 import os
@@ -13,8 +14,9 @@ from PySide6.QtCore import QTimer, Qt, Slot
 from PySide6.QtGui import QImage
 
 from sylc.native_playback_policy import (
-    _edge264_startup_timeout_ms, _recommended_edge264_threads,
-    _select_stereo_presentation_targets,
+    _edge264_startup_timeout_ms, _framepack_present_vsync,
+    _framepack_present_async,
+    _recommended_edge264_threads, _select_stereo_presentation_targets,
 )
 from sylc.stereo_eye_order import UNKNOWN
 
@@ -33,6 +35,8 @@ _EYE_INHERITED_RENDER_PARAMS = (
     'synth3d_depth_view', 'synth3d_diagnostics', 'synth3d_model_path',
     'synth3d_ort_dir', 'synth3d_side', 'synth3d_grid_width',
     'synth3d_grid_height', 'synth3d_crop_top', 'synth3d_crop_bottom',
+    # Not per-source, but an eye window built mid-playback needs it all the same.
+    'picture_scale',
 )
 
 
@@ -271,7 +275,13 @@ class NativeDecoderMixin:
         try/except degrades to mpv (#388)."""
         from sylc.native_renderer.native_framepack_widget import NativeFramepackWidget
         logger.info("[RENDER] display widget = NativeFramepackWidget (C++ D3D11)")
-        return NativeFramepackWidget()
+        widget = NativeFramepackWidget()
+        # Picture format (anamorphic lens): a widget born after the viewer chose
+        # one starts with it. (1, 1) -- the default -- changes nothing.
+        scale = getattr(self, '_picture_scale', None)
+        if scale:
+            widget.picture_scale = tuple(scale)
+        return widget
 
     def _start_mvc_decoder(self, start_time=None):
         if getattr(self, "_mvc_restarting", False):
@@ -378,6 +388,7 @@ class NativeDecoderMixin:
                     use_yuv_shader=USE_GPU_YUV_CONVERSION,
                     display_widget=_dw
                 )
+                self._configure_framepack_display_mode(self.framepacking_window)
                 self.framepacking_window.visibilityChanged.connect(self._on_framepacking_visibility_changed)
                 self.framepacking_window.geometryChanged.connect(self._on_framepacking_geometry_changed)
 
@@ -467,6 +478,7 @@ class NativeDecoderMixin:
             # with video time.
             self.mvc_decoder_thread.frameYUVTimedReady.connect(
                 self._on_mvc_frame_yuv_timed_ready, Qt.QueuedConnection)
+            self._install_matte_prefeed(self.mvc_decoder_thread)
             logger.info("[MVC INIT] frameYUVTimedReady connected with Qt.QueuedConnection")
             # Export MV (04/08) : indices de mouvement du décodeur vers le
             # service de profondeur (3e candidat de la fusion). getattr :
@@ -918,14 +930,34 @@ class NativeDecoderMixin:
                     source, clock_s)
         return True
 
-    def _try_start_hevc(self, file_path):
-        """Probe + start the HEVC path. Returns True when it took the file (the caller
-        must NOT fall back to mpv), False to let the normal mpv 2D path play it.
+    @staticmethod
+    def _native_avcodec_candidates(
+            file_path, *, content_is_3d=False, allow_h264=False):
+        """Codecs allowed to enter the generic native avcodec renderer.
 
-        Contract: LavfHevcSource().open() returns MediaInfo for an in-scope HEVC stream
-        or None (H.264 / 12-bit / 4:2:2 …). On None → close + False. On MediaInfo → start
-        the HEVC pipeline; ANY startup exception → clean teardown → False (the plan's
-        "jamais de crash": mpv, which .play()s this same file right after, takes over)."""
+        HEVC owns this path for every supported container. Interlaced H.264,
+        plus VC-1 and MPEG-2, are intentionally narrower: only flat Blu-ray-style
+        transport streams use them here, because this is the surface needed by
+        Synth3D; progressive H.264 remains owned by edge264.
+        """
+        codecs = ['hevc']
+        ext = os.path.splitext(str(file_path))[1].lower()
+        if ext in ('.m2ts', '.mts', '.ts') and not content_is_3d:
+            if allow_h264:
+                codecs.append('h264')
+            codecs.extend(('vc1', 'mpeg2video'))
+        return tuple(codecs)
+
+    def _try_start_hevc(self, file_path):
+        """Probe + start the avcodec native path. Returns True when it took the file
+        (the caller must NOT fall back to mpv), False to let mpv play it.
+
+        HEVC remains supported for every container. A flat Blu-ray transport stream may
+        additionally use interlaced H.264, VC-1 or MPEG-2; those codecs are admitted
+        only for M2TS/MTS/TS and produce the same YUV frame contract, enabling the
+        existing 2D->3D renderer. Progressive H.264 remains owned by edge264. Any
+        open/start/decode failure still tears down cleanly and returns the source to mpv.
+        """
         try:
             from sylc import lavf_hevc_source
         except Exception as e:
@@ -938,7 +970,34 @@ class NativeDecoderMixin:
                 "[HEVC] A previous native decoder is still blocked; refusing "
                 "to stack another native owner and falling back to mpv")
             return False
-        src = lavf_hevc_source.LavfHevcSource()
+        field_order = str(
+            (getattr(self, 'video_3d_info', None) or {}).get('field_order') or ''
+        ).lower()
+        accepted_codecs = self._native_avcodec_candidates(
+            file_path,
+            content_is_3d=getattr(self, '_content_is_3d', lambda: False)(),
+            allow_h264=field_order in ('tt', 'bb', 'tb', 'bt'))
+        feature_segments = getattr(self, '_pending_feature_segments', None)
+        ext = os.path.splitext(str(file_path))[1].lower()
+        transport_stream = ext in ('.m2ts', '.mts', '.ts')
+        if feature_segments:
+            # Set by the disc loader for a multi-clip playlist, and for a single
+            # PlayItem that plays only part of its clip: both follow the playlist.
+            src = lavf_hevc_source.LavfVideoSequenceSource(
+                feature_segments, accepted_codecs=accepted_codecs)
+        elif transport_stream:
+            # Raw Blu-ray transport streams commonly start around PTS=600 s.
+            # Even a one-clip title therefore needs the sequence wrapper: it
+            # rebases the first decoded frame to zero (and seek landings to the
+            # requested position), keeping native video on mpv's feature clock.
+            duration_s = float(
+                (getattr(self, 'video_3d_info', None) or {}).get('duration') or 0.0)
+            src = lavf_hevc_source.LavfVideoSequenceSource(
+                [{'path': file_path, 'duration_s': duration_s}],
+                accepted_codecs=accepted_codecs)
+        else:
+            src = lavf_hevc_source.LavfHevcSource(
+                accepted_codecs=accepted_codecs)
         try:
             mi = src.open(file_path, allow_hw=True)
         except Exception as e:
@@ -949,18 +1008,21 @@ class NativeDecoderMixin:
                 pass
             return False
         if mi is None:
-            # Not HEVC / out of perimeter — open() already logged the refusal and closed.
+            # Codec/pixel format outside the native perimeter. open() has already
+            # logged the refusal and closed, so mpv remains the safe fallback.
             try:
                 src.close()
             except Exception:
                 pass
             return False
 
-        # Genuine in-scope HEVC stream from here on.
+        # Genuine in-scope native avcodec stream from here on.
         try:
             from sylc.hevc_stereo_detect import detect
             from sylc.hevc_decode_thread import HevcDecodeThread
             from PySide6.QtCore import Qt
+
+            codec_name = str(getattr(mi, 'codec_name', 'hevc')).lower()
 
             # MV-4: MV-HEVC multiview (spec §5) PRIME sur toute autre detection. Quand la
             # source a ete re-ouverte en multiview (mi.multiview), les DEUX vues decodees
@@ -970,7 +1032,12 @@ class NativeDecoderMixin:
             # que detect() applique au chemin mono-vue), la plomberie swap_eyes de configure()
             # restant applicable par-dessus. On court-circuite detect()/analyzer-fallback/
             # UI-override ET tout le traitement 2D (le fichier est promu 3D comme un MVC).
-            if getattr(mi, 'multiview', False):
+            if codec_name != 'hevc':
+                # H.264/VC-1/MPEG-2 are admitted only for a flat 2D transport stream.
+                # They must never inherit HEVC filename/SEI stereo heuristics or a stale
+                # UI override; Synth3D is the sole route that turns their mono view stereo.
+                mode, half, inverted = None, False, False
+            elif getattr(mi, 'multiview', False):
                 mode, half, inverted = 'mvhevc', False, bool(mi.stereo_inverted)
             else:
                 mode, half, inverted = detect(file_path, mi)
@@ -1024,6 +1091,7 @@ class NativeDecoderMixin:
                 USE_GPU_YUV_CONVERSION = True
                 self.framepacking_window = Framepacking3DWindow(
                     parent=None, use_yuv_shader=USE_GPU_YUV_CONVERSION, display_widget=_dw)
+                self._configure_framepack_display_mode(self.framepacking_window)
                 self.framepacking_window.visibilityChanged.connect(
                     self._on_framepacking_visibility_changed)
                 self.framepacking_window.geometryChanged.connect(
@@ -1233,6 +1301,9 @@ class NativeDecoderMixin:
             # preserving boundary-before-frame order across the thread hop.
             self.hevc_thread.lookaheadCutReady.connect(
                 self._forward_lookahead_cut_boundary, Qt.QueuedConnection)
+            # 2D->3D matte preparation ahead of presentation: the decoder hands
+            # each frame (and each boundary, first) straight to the stage.
+            self._install_matte_prefeed(self.hevc_thread)
             self.hevc_thread.frameYUVTimedReady.connect(
                 self._on_hevc_frame_yuv_timed_ready, Qt.QueuedConnection)
             self.hevc_thread.decodeFailed.connect(self._on_hevc_failed)
@@ -1264,7 +1335,8 @@ class NativeDecoderMixin:
             _mv_ids_str = (getattr(src, '_mv_view_ids', None) or b'0,1').decode('ascii', 'replace')
             _mv_seg = (f"views={_mv_ids_str} left={mi.left_view_id} "
                        if getattr(mi, 'multiview', False) else "")
-            logger.info(f"[HEVC] lecture via avcodec: mode={mode} {_mv_seg}half={half} "
+            logger.info(f"[AVCODEC] lecture native codec={codec_name}: "
+                        f"mode={mode} {_mv_seg}half={half} "
                         f"inverted={inverted} {mi.width}x{mi.height} {mi.bit_depth}-bit "
                         f"hw={int(src.hw_active())} matrix={mi.color_space} trc={mi.color_trc} "
                         f"sel={_matrix_sel}/{_sel_t} ({os.path.basename(str(file_path))})")
@@ -1488,6 +1560,79 @@ class NativeDecoderMixin:
         if hasattr(self, '_synth3d_handle_decoder_stop'):
             self._synth3d_handle_decoder_stop(restarting)
 
+    def _configure_framepack_display_mode(self, fp):
+        """Automatic frame packing (see sylc.display_mode): fullscreen on the
+        frame-packed output switches its display to 1920x2205 by itself.
+
+        On by default and without a control of its own -- there is nothing to
+        choose. 'auto_frame_packing': false in the settings file is the opt-out
+        for a setup that must keep managing the display mode by hand; it also
+        turns off the automatic move to the 3D display below.
+        """
+        try:
+            settings = getattr(self, '_app_settings', None) or {}
+            fp.auto_display_mode = bool(settings.get('auto_frame_packing', True))
+            # A plain attribute read: decides between the 23.976 and 24 Hz modes.
+            fp.content_fps_provider = lambda: getattr(self, 'current_video_fps', None)
+            # The move to the 3D display waits for a mode that had to be
+            # created first (see _send_framepacking_output_to_3d_display).
+            ready = getattr(fp, 'displayModeReady', None)
+            if ready is not None:
+                ready.connect(lambda: self._on_framepack_display_mode_ready(fp))
+        except Exception:
+            logger.exception("[DISPLAY] could not configure automatic frame packing")
+
+    # The 3D output skips frames once it is this many frames behind the decoder.
+    _FRAMEPACK_LATE_FRAMES = 2.5
+    # ... but never leaves its picture unchanged for longer than this.
+    _FRAMEPACK_LATE_MAX_HOLD_S = 0.5
+
+    def _framepack_frame_is_late(self, video_time_ms, now):
+        """Should the 3D output skip this frame because newer ones are waiting?
+
+        The 3D output presents vsync-locked on this thread, and in frame
+        packing its display refreshes exactly as fast as the film plays
+        (23.976 / 24 Hz for 23.976 / 24 fps). A queue of frames is then worked
+        off at the very rate it fills: whatever holds this thread -- a display
+        mode change takes about a second -- leaves the picture late on the
+        sound for good, and the interface late by as much (measured: 2.4 s
+        after the mode change). Any faster display drains the queue by itself;
+        this one cannot.
+
+        So once the frame handed to this slot is several frames older than the
+        one the decoder has just delivered, the 3D output skips to the newest.
+        The main-window preview still gets every frame.
+        """
+        newest = getattr(getattr(self, 'mvc_decoder_thread', None),
+                         'last_emitted_pts_ms', None)
+        if (getattr(self, '_hevc_mode_active', False)   # that thread waits for us
+                or not isinstance(newest, float) or newest < 0.0
+                or video_time_ms is None or video_time_ms < 0.0):
+            self._framepack_late = None
+            return False
+        fps = getattr(self, 'current_video_fps', None)
+        period_ms = 1000.0 / float(fps) if fps and fps > 0 else 1000.0 / 24.0
+        behind_ms = newest - float(video_time_ms)
+        state = getattr(self, '_framepack_late', None)
+        if state is None:
+            if behind_ms < self._FRAMEPACK_LATE_FRAMES * period_ms:
+                return False
+            state = self._framepack_late = {
+                'behind_ms': behind_ms, 'skipped': 0, 'shown_at': now}
+        if behind_ms >= 0.5 * period_ms:
+            if now - state['shown_at'] < self._FRAMEPACK_LATE_MAX_HOLD_S:
+                state['skipped'] += 1
+                return True
+            # Catching up is taking long: show this one, keep catching up.
+            state['shown_at'] = now
+            return False
+        # This is the newest frame: caught up.
+        logger.log(logging.INFO if state['skipped'] >= 5 else logging.DEBUG,
+                   "[FRAME-ROUTE] 3D output was %.0f ms behind the decoder: "
+                   "%d late frames skipped", state['behind_ms'], state['skipped'])
+        self._framepack_late = None
+        return False
+
     def _show_framepacking_output(self):
         """Show the detached 3D output without stealing the main UI's focus."""
         fp = getattr(self, 'framepacking_window', None)
@@ -1498,9 +1643,90 @@ class NativeDecoderMixin:
         # would otherwise put it straight back on top of a projector.
         if getattr(self, 'eye_windows', None):
             return
+        try:
+            was_hidden = fp.isVisible() is False
+        except Exception:
+            was_hidden = False
         fp.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         fp.showNormal()
         fp.raise_()
+        if was_hidden:
+            # Once the event loop is idle: the mode change behind it takes a
+            # second, and has no business in the middle of configuring 3D.
+            try:
+                QTimer.singleShot(
+                    0, fp, lambda: self._send_framepacking_output_to_3d_display(fp))
+            except Exception:
+                pass
+
+    def _send_framepacking_output_to_3d_display(self, fp):
+        """Zero-setting frame packing: the 3D output goes fullscreen on the 3D
+        display by itself.
+
+        The 3D display is the one whose EDID declares HDMI 3D (or that already
+        has a 1920x2205 mode), provided it is not the display the player's own
+        window is on -- with a single screen nothing changes and F works as it
+        always did. Only when the output appears, never while it is on screen:
+        a user who takes it out of fullscreen keeps it that way. The optional
+        'frame_packing_display' setting names the display when several qualify.
+        """
+        try:
+            if os.name != 'nt':
+                return
+            wanted = getattr(fp, '_display_mode_wanted', None)
+            send = getattr(fp, 'fullscreen_on_display', None)
+            if wanted is None or send is None or not wanted():
+                return
+            if getattr(fp, '_is_fake_fullscreen', False) or not fp.isVisible():
+                return
+            from sylc import display_mode
+            display = display_mode.Win32Display()
+            settings = getattr(self, '_app_settings', None) or {}
+            target = display_mode.choose_frame_pack_display(
+                display.displays(),
+                lambda device: display_mode.pick_mode(display.modes(device)) is not None,
+                avoid=display.device_for_window(int(self.winId())),
+                preferred=settings.get('frame_packing_display'))
+            if target is None:
+                return
+            prepare = getattr(getattr(fp, '_display_switch', None), 'prepare', None)
+            fps = getattr(fp, '_display_mode_fps', lambda: None)()
+            if prepare is not None and prepare(target.device, fps) is True:
+                # First 3D session on this display: its frame-packing mode is
+                # being created. The output stays where it is meanwhile -- a
+                # window on the display would freeze for the whole trial --
+                # and follows as soon as the mode is there.
+                self._framepack_send_pending = True
+                logger.info("[DISPLAY] 3D output waits for %s to get its mode",
+                            target.name)
+                self.show_3d_notification(
+                    "Setting up %s for 3D (first time)" % target.name, success=True)
+                # The driver holds every window of the session while it tries
+                # the timing (measured: about nine seconds, this thread
+                # included). The film waits for it rather than play on unseen.
+                if getattr(self, 'is_playing', False) is True:
+                    self._framepack_setup_paused = True
+                    self.toggle_play()
+                return
+            if send((target.x, target.y, target.width, target.height)):
+                logger.info("[DISPLAY] 3D output sent to %s (%s)",
+                            target.name, target.device)
+                self.show_3d_notification("3D on %s" % target.name, success=True)
+        except Exception:
+            logger.exception("[DISPLAY] could not send the 3D output to the 3D display")
+
+    def _on_framepack_display_mode_ready(self, fp):
+        """The mode the 3D display lacked has been created (or could not be):
+        finish the move that was waiting for it."""
+        if getattr(self, '_framepack_send_pending', False):
+            self._framepack_send_pending = False
+            self._send_framepacking_output_to_3d_display(fp)
+        if (getattr(self, '_framepack_setup_paused', False)
+                and not getattr(self, '_framepack_send_pending', False)):
+            # The film was paused for the setup: it goes on, now in 3D.
+            self._framepack_setup_paused = False
+            if getattr(self, 'is_playing', True) is False:
+                self.toggle_play()
 
     def _make_eye_window(self, eye):
         """One Dual Projector output window. Split out so the lifecycle below
@@ -2165,6 +2391,28 @@ class NativeDecoderMixin:
             return (left_planes, None)
         return (left_planes, right_planes)
 
+    def _install_matte_prefeed(self, thread):
+        """Let `thread` hand its frames to the 2D->3D matte preparation stage.
+
+        The hooks are plain callables run on the decoder thread; they do
+        nothing unless 2D->3D matting is live and `thread` still owns the
+        session (see Synth3DCoordinationMixin._synth3d_prefeed_matte).
+        """
+        prefeed = getattr(self, '_synth3d_prefeed_matte', None)
+        cut = getattr(self, '_synth3d_prefeed_cut', None)
+        if prefeed is None or cut is None:
+            return
+        if os.environ.get('SYLC_SYNTH3D_MATTE_PREP', '1') == '0':
+            # Exact rollback: no stage, and the decoder keeps its historical
+            # one-pair lead.
+            return
+        try:
+            thread.matte_prefeed = functools.partial(prefeed, thread)
+            if hasattr(thread, 'matte_cut_hook'):
+                thread.matte_cut_hook = functools.partial(cut, thread)
+        except Exception:
+            logger.exception("[MATTE-PREP] decoder hooks not installed")
+
     @Slot(object, object)
     def _on_mvc_frame_yuv_ready(self, left_planes, right_planes):
         """Compatibility entry point for callers without a media timestamp."""
@@ -2192,7 +2440,11 @@ class NativeDecoderMixin:
                 owner = self.sender()
             except Exception:
                 owner = None
-            if owner is None:
+            # sender() can name something else than the decoder when this slot is
+            # served by a nested event loop (see MediaSessionMixin._decoder_sender):
+            # the acknowledgement must reach the decoder all the same, or it
+            # holds every following frame until its token expires.
+            if owner is None or not hasattr(owner, 'presentation_consumed'):
                 owner = getattr(self, 'hevc_thread', None)
             if owner is not None and hasattr(owner, 'presentation_consumed'):
                 owner.presentation_consumed()
@@ -2232,8 +2484,12 @@ class NativeDecoderMixin:
                 signal_owner = self.sender()
             except Exception:
                 signal_owner = None
+            # Only a decoder (stamped with its session) can be a stale one: in a
+            # nested event loop sender() names the slot that pumps it instead
+            # (see MediaSessionMixin._decoder_sender).
             if (signal_owner is not None and self.mvc_decoder_thread is not None
-                    and signal_owner is not self.mvc_decoder_thread):
+                    and signal_owner is not self.mvc_decoder_thread
+                    and hasattr(signal_owner, '_sylc_session_id')):
                 logger.debug("[EDGE264-HANDOFF] Ignoring a queued frame from a stale decoder")
                 return
             if not self._commit_edge264_video_handoff():
@@ -2292,12 +2548,50 @@ class NativeDecoderMixin:
 
         cast = getattr(self, '_cast', None)
         cast_frame_uploaded = False
+        # The frame-packing output skips frames it would show late (see
+        # _framepack_frame_is_late); every other target takes every frame.
+        fp_widget = getattr(fp_window, 'display_widget', None)
+        fp_late = (fp_widget is not None
+                   and any(widget is fp_widget and vsync
+                           for widget, vsync in presentations)
+                   and self._framepack_frame_is_late(video_time_ms, time.monotonic()))
+        synth3d_active = bool(getattr(self, '_synth3d_active', False))
         for target, use_vsync in presentations:
+            if fp_late and target is fp_widget:
+                continue
             try:
+                # While 2D->3D runs, the 3D output presents without waiting for
+                # the refresh: see _framepack_present_vsync for the measurement.
+                wait_vsync = bool(use_vsync)
+                present_async = False
+                if target is fp_widget and wait_vsync:
+                    wait_vsync = _framepack_present_vsync(True, synth3d_active)
+                    if wait_vsync != getattr(self, '_framepack_present_waits', True):
+                        logger.info(
+                            "[FRAME-ROUTE] 3D output presents %s",
+                            "on the display refresh" if wait_vsync else
+                            "each frame as soon as it is ready (2D->3D active)")
+                    self._framepack_present_waits = wait_vsync
+                    # ... and its Present, which waits for the picture before
+                    # it to reach the screen, does that waiting on a thread of
+                    # its own: see _framepack_present_async.
+                    present_async = _framepack_present_async(
+                        synth3d_active,
+                        renderer_shared=(
+                            cast is not None
+                            and getattr(target, '_r', None)
+                            is getattr(cast, '_renderer', None)))
+                    if present_async != getattr(self, '_framepack_present_threaded', False):
+                        logger.info(
+                            "[FRAME-ROUTE] 3D output's Present runs %s",
+                            "on a thread of its own (2D->3D active)"
+                            if present_async else "on the interface thread")
+                    self._framepack_present_threaded = present_async
                 # NativeFramepackWidget reads this immediately in the same GUI
                 # thread. An attribute keeps the call contract compatible with
                 # older/test widgets while the new renderer honours Present(0).
-                target.present_vsync = bool(use_vsync)
+                target.present_vsync = wait_vsync
+                target.present_async = present_async
                 # Exact media PTS travels beside the planes without widening
                 # set_frame_yuv_views(), whose compatibility surface is used by
                 # test and fallback widgets. NativeFramepackWidget consumes it
@@ -2316,7 +2610,6 @@ class NativeDecoderMixin:
                     cast_frame_uploaded = True
             except Exception as e:
                 logger.error(f"[FRAME-ROUTE] delivery to {type(target).__name__} failed: {e}")
-
         # Native renderer A/B tap (Tokyo #3, S4): diagnostic only, env-gated by
         # SYLC_NATIVE_TAP=1. Mirrors the same frame into a separate native-D3D11
         # window for live parity comparison. Zero impact when the flag is unset.
@@ -2373,6 +2666,12 @@ class NativeDecoderMixin:
                 )
 
         self._record_display_frame_stats()
+
+        # 2D->3D start-up (lot 4), after the frame is on its way: what a
+        # conversion start needs to have known or prepared beforehand.
+        note_frame = getattr(self, '_synth3d_note_frame', None)
+        if note_frame is not None:
+            note_frame(left_planes)
 
     @Slot(str)
     def _on_mvc_error(self, error_msg):

@@ -33,6 +33,18 @@ def configure_media_loading_support(
 
 class MediaLoadingMixin:
     @staticmethod
+    def _flat_2d_h264_prefers_avcodec(codec, container_ext, field_order=None):
+        """Return whether a flat H.264 transport stream should bypass edge264.
+
+        Blu-ray permits interlaced AVC streams that edge264 can parse without ever
+        producing a picture. The generic libavcodec source supports those streams
+        and exposes the same native YUV contract required by Synth3D.
+        """
+        return (str(codec or '').lower() == 'h264'
+                and str(container_ext or '').lower() in ('.m2ts', '.mts', '.ts')
+                and str(field_order or '').lower() in ('tt', 'bb', 'tb', 'bt'))
+
+    @staticmethod
     def _media_display_name(path):
         """Return a human title for files, ISOs, BDMV folders and drives."""
         text = str(path or '').strip()
@@ -154,9 +166,9 @@ class MediaLoadingMixin:
     def _play_file_impl(self, file_path, request_id):
         """Loads and starts playing a video file - V7a Enhanced with cleanup delay.
 
-        Also accepts a Blu-ray 3D disc/folder: a drive letter (J:\\), a BDMV folder,
-        an index.bdmv, or any folder containing a BDMV. In that case the feature film
-        ("main title") SSIF is auto-detected (duration-based, robust to decoy playlists).
+        Also accepts a 2D or 3D Blu-ray disc/folder: a drive letter (J:\\), a BDMV
+        folder, an index.bdmv, or any folder containing a BDMV. The main feature is
+        selected by authored duration (SSIF preferred, M2TS otherwise), robust to decoys.
         """
         original_request = file_path
         if getattr(self, '_archiving', False):
@@ -182,9 +194,12 @@ class MediaLoadingMixin:
         self._pending_media_display_title = self._media_display_name(
             original_request)
         # Reset multi-segment (seamless-branching) feature state for every load; set below
-        # only when a disc feature spans several SSIF segments (an edl:// URI, no temp file).
+        # when a Blu-ray feature spans several SSIF *or M2TS* segments. mpv consumes the
+        # matching EDL for one continuous audio clock while the native decoder walks the
+        # same ordered clips (required by 2D->3D on authored 2D playlists).
         self._pending_feature_segments = None
         self._feature_edl_uri = None
+        self._bd_feature_kind = None
         # Reset the "authored-3D disc whose SSIF interleave was never materialized"
         # flag (MakeMKV backup: .ssif.smap sidecars but no .ssif). Set below when
         # find_feature reports it; routes the base m2ts to reliable 2D (mpv) instead of
@@ -275,6 +290,7 @@ class MediaLoadingMixin:
                     feat, info = bluray_disc.find_feature(file_path)
                 if feat:
                     kind = info.get('kind')
+                    self._bd_feature_kind = kind
                     mins = (info.get('duration_s') or 0) / 60.0
                     logger.info(f"[DISC] Feature ({kind}): {feat} | method={info.get('method')} "
                                 f"dur={info.get('duration_s', 0):.0f}s playlist={info.get('playlist')} "
@@ -320,17 +336,30 @@ class MediaLoadingMixin:
                                 logger.warning(f"[BD3D-DEPTH] playlist not found: {_pl}")
                     except Exception as _e:
                         logger.warning(f"[BD3D-DEPTH] PG offset map unavailable: {_e}")
-                    # Seamless-branching 3D feature spanning several SSIF segments: build a
-                    # matching mpv EDL (continuous audio on one timeline) + remember the
-                    # ordered segment sequence so the decoder plays them as one film.
+                    # Seamless-branching feature: this applies equally to authored 3D SSIF
+                    # and plain 2D M2TS playlists.  The latter used to stop after clip #1,
+                    # and therefore could not be stereoscopised as a complete Blu-ray.
+                    # Build one mpv EDL (continuous audio clock) and remember the identical
+                    # native sequence for edge264/avcodec.
                     _segs = info.get('segments') or []
-                    if kind == 'ssif' and len(_segs) > 1:
+                    # One segment needs the same treatment when the playlist plays only
+                    # part of its clip: the EDL is then what starts and stops the audio
+                    # where the PlayItem says (build_feature_edl returns "" otherwise).
+                    if kind in ('ssif', 'm2ts') and (
+                            len(_segs) > 1 or any(
+                                bluray_disc.segment_is_trimmed(s) for s in _segs)):
                         try:
                             _uri = bluray_disc.build_feature_edl(_segs)
                             if _uri:
                                 self._pending_feature_segments = _segs
                                 self._feature_edl_uri = _uri
-                                logger.info(f"[DISC] Multi-segment feature: {len(_segs)} SSIF segments via edl:// ({mins:.0f} min)")
+                                _trimmed = sum(
+                                    1 for s in _segs if bluray_disc.segment_is_trimmed(s))
+                                logger.info(
+                                    f"[DISC] Multi-segment {kind.upper()} feature: "
+                                    f"{len(_segs)} segments via edl:// ({mins:.0f} min)"
+                                    + (f", {_trimmed} playing part of their clip"
+                                       if _trimmed else ""))
                         except Exception as _e:
                             logger.warning(f"[DISC] Multi-segment EDL build failed ({_e}); first segment only")
                             self._pending_feature_segments = None
@@ -363,7 +392,7 @@ class MediaLoadingMixin:
             self._abort_media_load(session_id)
             return
 
-        # SSIF/M2TS (Blu-ray 3D raw streams) are now supported via the native demuxer.
+        # SSIF/M2TS Blu-ray raw streams are supported by the native decode paths.
         file_ext = os.path.splitext(file_path)[1].lower()
 
         # CRITICAL FIX V2: Reset playback ended flag when loading new file
@@ -450,10 +479,18 @@ class MediaLoadingMixin:
         _recall = getattr(self, '_recall_for_file', None)
         if _recall is not None:
             _recall()
+        # Picture format (anamorphic lens): the title's own, else the plain
+        # 16:9 picture behind the room's lens. A no-op without lens or memory.
+        _picture_format = getattr(self, '_picture_format_for_new_file', None)
+        if _picture_format is not None:
+            _picture_format()
         # Encoded mattes are per-medium. A rectangular choice from the previous
         # title must never crop a new source before its own detector has spoken.
         self._synth3d_aspect_override = None
         self._synth3d_aspect_unavailable_key = None
+        _cancel_handover = getattr(self, '_synth3d_handover_cancel', None)
+        if _cancel_handover is not None:
+            _cancel_handover()
         # I3: a manual SBS/TAB pick in the stereo combo is per-file — don't let it stick
         # to the NEXT file (which would override that file's own auto-detection, e.g. force
         # a 2D or MVC clip into SBS). Reset to 'auto' so detection wins on a fresh load.
@@ -1060,27 +1097,37 @@ class MediaLoadingMixin:
             self.controls_overlay.clear_format_badge()  # no 3D badge for 2D content
             self.show_3d_notification("2D content detected", success=True, permanent=True)
 
-            # === 2D-via-edge264 path ===
-            # Route supported H.264 containers through the shared edge264 thread.
-            # Each demuxer must report MVC from explicit metadata/bitstream evidence;
-            # an ordinary M2TS runs in base-view-only mode, and the Python decoder
-            # duplicates the decoded left view only at presentation time.
-            # This gives us: HDR via D3D11 widget, consistent codec path, and
-            # MPV stays audio-only (no more MPV vo glitches on 2D files).
+            # === Native 2D path ===
+            # Interlaced flat Blu-ray H.264 transport streams use generic avcodec:
+            # edge264 accepts such a stream but may never emit a frame, whereas
+            # avcodec supports it and exposes the same native YUV contract needed by
+            # Synth3D. Progressive H.264, including Blu-ray transport streams, keeps
+            # its established edge264 path.
             codec = (self.video_3d_info.get('codec_name') or '').lower()
             ext = (self.video_3d_info.get('container_ext') or '').lower()
+            prefer_avcodec = self._flat_2d_h264_prefers_avcodec(
+                codec, ext, self.video_3d_info.get('field_order'))
+            missing_interleave = bool(
+                getattr(self, '_bd_ssif_interleave_missing', False))
             # Containers edge264 can demux: MKV/M2TS/TS via the C++ demuxer; MP4/AVI/
             # MOV/FLV/WebM/raw via lavf_h264_demuxer (task #391). Any edge264 failure
             # degrades to mpv via _fallback_from_edge264 (the 2D try/except below).
             eligible_2d = (MVC_SUPPORT_AVAILABLE
                            and codec == 'h264'
                            and ext in EDGE264_CONTAINERS
+                           and not prefer_avcodec
                            and NATIVE_RENDER_AVAILABLE
                            # A MakeMKV 3D backup whose eyes live in separate .m2ts files
                            # is handled by the explicit dual-file route above. If the pair
                            # could not be resolved, do not silently decode only one eye here.
-                           and not getattr(self, '_bd_ssif_interleave_missing', False))
-            if eligible_2d:
+                           and not missing_interleave)
+            if prefer_avcodec and not missing_interleave:
+                logger.info(
+                    f"[2D-AVCODEC] Routing interlaced Blu-ray H.264 ({ext}) "
+                    "through native avcodec")
+                if not self._try_start_hevc(file_path):
+                    self._present_via_mpv_native()
+            elif eligible_2d:
                 logger.info(f"[2D-EDGE264] Routing 2D H.264 ({ext}) through edge264 decoder")
                 try:
                     self._start_mvc_decoder(start_time=0.0)
@@ -1094,11 +1141,15 @@ class MediaLoadingMixin:
                 except Exception as e:
                     # edge264 first, mpv only on failure (unified fallback path).
                     self._fallback_from_edge264(reason=f"2D edge264 init failed: {e}")
+            elif codec == 'h264' and missing_interleave:
+                # This is an authored 3D backup whose dependent eye could not be
+                # resolved. Preserve the explicit base-view mpv fallback instead of
+                # silently promoting its lone M2TS to the Synth3D-native path.
+                self._present_via_mpv_native()
             else:
-                # 2D not edge264-eligible (non-H.264 or unsupported container).
-                # HEVC (spec 2026-07-21) is probed here, AFTER the H.264 paths and BEFORE
-                # the mpv fallback; open() refuses non-HEVC so H.264/VC-1 fall straight
-                # through to mpv, which plays them natively as before.
+                # 2D not edge264-eligible. Generic avcodec owns HEVC everywhere and
+                # flat Blu-ray H.264/VC-1/MPEG-2 transport streams; unsupported codecs
+                # fall through to mpv.
                 if not self._try_start_hevc(file_path):
                     self._present_via_mpv_native()
 

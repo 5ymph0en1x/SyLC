@@ -134,6 +134,37 @@ bool StereoLab::ensure_pipeline(ID3D11Device* device, std::string& err) {
     return true;
 }
 
+void StereoLab::prepare_pipeline(ID3D11Device* device) {
+    if (!device || failed_ || !environment_enabled() ||
+        environment_gain() <= 0.0f) {
+        return;
+    }
+    if (device_ && device_.Get() != device) release();
+    device_ = device;
+    std::string ignored;
+    if (!ensure_pipeline(device, ignored)) {
+        // process() owns the bypass decision and its message: leave it a
+        // clean slate rather than a half-built pipeline it would take for
+        // a complete one.
+        cb_.Reset(); ps_metrics_.Reset(); ps_chroma_.Reset(); ps_luma_.Reset();
+        ps_pair_field_.Reset();
+    }
+}
+
+void StereoLab::prepare_resources(ID3D11Device* device,
+                                  uint32_t y_w, uint32_t y_h,
+                                  uint32_t c_w, uint32_t c_h,
+                                  DXGI_FORMAT plane_fmt) {
+    // Only behind a pipeline prepared on this very device; process() rebuilds
+    // from scratch whatever a failed attempt leaves here.
+    if (!device || failed_ || device_.Get() != device ||
+        !ps_pair_field_ || !ps_luma_ || !y_w || !y_h || !c_w || !c_h) {
+        return;
+    }
+    std::string ignored;
+    ensure_resources(device, y_w, y_h, c_w, c_h, plane_fmt, ignored);
+}
+
 bool StereoLab::ensure_resources(ID3D11Device* device,
                                  uint32_t y_w, uint32_t y_h,
                                  uint32_t c_w, uint32_t c_h,

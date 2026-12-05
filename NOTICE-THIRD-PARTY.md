@@ -85,3 +85,39 @@ modify SyLC's own license.
   not open source). Distributed as-is per those terms alongside
   `onnxruntime.dll`.
 - **Copyright**: (c) Microsoft Corporation.
+
+## Human matte runtime (fetched on demand, not distributed by SyLC)
+
+Nothing in this section is bundled with, or redistributed by, SyLC 3D Player.
+When the user asks for the optional human matte (2D->3D menu, "Human matte"),
+the player downloads each component below directly from its publisher onto the
+user's machine, after showing the MatAnyone 2 licence and obtaining the user's
+agreement. The exact files, with their SHA-256 digests, are listed in
+`models/MATTE_MANIFEST.json`.
+
+- **MatAnyone 2** -- source code (commit `0079197acd6d16a741f71558809c06c586c579e0`)
+  and the `matanyone2.pth` checkpoint, from
+  https://github.com/pq-yang/MatAnyone2. **S-Lab License 1.0: non-commercial
+  use only; redistribution is subject to its terms.** Copyright (c) the
+  MatAnyone 2 authors (S-Lab, Nanyang Technological University). The licence
+  text is installed beside the runtime as `LICENSE-MATANYONE2.txt`.
+- **CPython 3.14.2**, Windows embeddable package, from https://www.python.org.
+  Python Software Foundation License Version 2.
+- **PyTorch 2.10.0 and torchvision 0.25.0** (CUDA 12.8 builds), from
+  https://download.pytorch.org. BSD 3-Clause License; the wheels carry NVIDIA
+  CUDA runtime libraries under NVIDIA's own licence terms.
+- **torchvision pretrained weights** -- `lraspp_mobilenet_v3_large`,
+  `mobilenet_v3_large`, `resnet18`, `resnet50` -- from
+  https://download.pytorch.org/models. BSD 3-Clause License (torchvision).
+- **Python packages from PyPI**, each under its own licence, whose text is
+  installed with the package: NumPy (BSD-3-Clause, with bundled components
+  under 0BSD, MIT, Zlib and CC0-1.0), OpenCV
+  (`opencv-python-headless`, Apache-2.0), Pillow (MIT-CMU), omegaconf
+  (BSD-3-Clause), hydra-core (MIT), antlr4-python3-runtime (BSD-3-Clause),
+  PyYAML (MIT), huggingface_hub (Apache-2.0), imageio (BSD-2-Clause), tqdm
+  (MPL-2.0 AND MIT), requests (Apache-2.0), urllib3 (MIT), certifi (MPL-2.0),
+  charset-normalizer (MIT), idna (BSD-3-Clause), filelock (MIT),
+  fsspec (BSD-3-Clause), Jinja2 (BSD-3-Clause), MarkupSafe (BSD-3-Clause),
+  mpmath (BSD-3-Clause), networkx (BSD-3-Clause), sympy (BSD-3-Clause),
+  packaging (Apache-2.0 OR BSD-2-Clause), setuptools (MIT),
+  typing_extensions (PSF-2.0), colorama (BSD-3-Clause).

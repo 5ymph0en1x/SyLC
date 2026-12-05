@@ -251,7 +251,7 @@ logging.basicConfig(
     handlers=_log_handlers or None)
 logger = logging.getLogger(__name__)
 
-from sylc.player_constants import PRESENTATION_KEYS
+from sylc.player_constants import PRESENTATION_KEYS, default_window_size
 
 # Grace period between "the viewer closed the window" and a forced process
 # exit (see _arm_exit_watchdog). The honest teardown costs ~5 s worst case
@@ -268,6 +268,15 @@ def _hard_exit(code=0):
     the watchdog's contract is testable without killing the test runner."""
     # Do not acquire logging locks here.  This function is the last resort for
     # precisely the cases where another thread may be wedged while owning one.
+    # Automatic frame packing: a display still in the borrowed 1920x2205 mode
+    # gets its desktop mode back first. Module looked up, never imported (no
+    # import lock here either); the call itself is lock-free and bounded.
+    _display_mode = sys.modules.get('sylc.display_mode')
+    if _display_mode is not None:
+        try:
+            _display_mode.restore_borrowed_displays(timeout=3.0)
+        except Exception:
+            pass
     os._exit(code)
 
 
@@ -745,6 +754,8 @@ from sylc.player_widgets import IconButton, InfoOverlay, LoadingOverlay, Preview
 from sylc.mvhevc_export_dialog import MVHEVCExportDialog
 from sylc.player_memory_mixin import PlayerMemoryMixin
 from sylc.subtitle_track_mixin import SubtitleTrackMixin, configure_subtitle_support
+from sylc.audio_passthrough_mixin import AudioPassthroughMixin
+from sylc.picture_format_mixin import PictureFormatMixin
 from sylc.cast_mixin import CastMixin
 from sylc.archive_export_mixin import ArchiveExportMixin
 from sylc.window_presentation_mixin import WindowPresentationMixin
@@ -786,8 +797,8 @@ configure_media_loading_support(
 class PlayerWindow(
         WindowPresentationMixin, Synth3DCoordinationMixin, NativeDecoderMixin,
         MediaSessionMixin, PlaybackTimelineMixin, MediaLoadingMixin, CastMixin,
-        ArchiveExportMixin, SubtitleTrackMixin,
-        PlayerMemoryMixin, QMainWindow):
+        ArchiveExportMixin, SubtitleTrackMixin, AudioPassthroughMixin,
+        PictureFormatMixin, PlayerMemoryMixin, QMainWindow):
     """Main window."""
 
     # Signals for thread-safe PGS callbacks (cross-thread communication)
@@ -813,6 +824,9 @@ class PlayerWindow(
     mpv_time_event = Signal(object)
     mpv_pause_event = Signal(object)
     mpv_eof_event = Signal(object)
+    # Audio bitstream passthrough (only emitted while that option is on): what
+    # the core really outputs, and "the output refused the bitstream".
+    mpv_audio_event = Signal(object)
 
     def __init__(self, parent=None):
         print("[STARTUP] Initializing PlayerWindow...")
@@ -822,7 +836,13 @@ class PlayerWindow(
         _icon_path = _find_asset('icon.png')
         if _icon_path:
             self.setWindowIcon(QIcon(_icon_path))
-        self.resize(1280, 850)  # Increased height for better 16:9 video area ratio
+        # Wide enough for every button of the controls bar (see player_constants).
+        try:
+            _screen = QApplication.primaryScreen()
+            _avail = _screen.availableGeometry().width() if _screen is not None else None
+        except Exception:
+            _avail = None
+        self.resize(*default_window_size(_avail))
         self.setStyleSheet(APP_STYLE)
         self.setAcceptDrops(True)
 
@@ -867,6 +887,7 @@ class PlayerWindow(
         self.mpv_time_event.connect(self._dispatch_mpv_time)
         self.mpv_pause_event.connect(self._dispatch_mpv_pause)
         self.mpv_eof_event.connect(self._dispatch_mpv_eof)
+        self.mpv_audio_event.connect(self._dispatch_mpv_audio)
 
         # --- Controls Overlay (Floating) ---
         # Reparent to self (QMainWindow) to ensure it sits above the Central Widget
@@ -963,6 +984,10 @@ class PlayerWindow(
         # V60: persisted per-install settings (currently: the A/V sync trim set
         # with [ and ] — re-applied to every new decoder thread).
         self._app_settings = self._load_app_settings()
+        # Optional audio bitstream passthrough (off unless the user enabled it).
+        self._init_audio_passthrough()
+        # Picture format for anamorphic lenses (a plain picture unless set).
+        self._init_picture_format()
 
         # 2D->3D AI synthesis (real-time depth-based stereo synthesis on the
         # native decode path): state + persisted strength/convergence.
@@ -1324,7 +1349,12 @@ class PlayerWindow(
         self.controls_overlay.stop_clicked.connect(self.stop_playback)
         self.controls_overlay.fullscreen_toggled.connect(self.toggle_fullscreen)
         self.controls_overlay.volume_changed.connect(lambda v: setattr(self.player, 'volume', v))
-        
+        self.controls_overlay.audio_passthrough_toggled.connect(self.set_audio_passthrough)
+        self.controls_overlay.picture_format_selected.connect(self.set_picture_format)
+        self.controls_overlay.picture_lens_selected.connect(self.set_picture_lens)
+        self.controls_overlay.picture_scale_preview.connect(self.preview_picture_scale)
+        self.controls_overlay.picture_scale_changed.connect(self.set_picture_scale)
+
         # --- Seek on Release Implementation ---
         # Disconnect old 'seeked' signal which fired on mouse press/click
         # self.controls_overlay.seeked.connect(self.on_seek) 
@@ -1376,6 +1406,8 @@ class PlayerWindow(
             self._synth3d_set_depth_preset)
         self.controls_overlay.synth3d_download_models_requested.connect(
             self._open_model_download_dialog)
+        self.controls_overlay.synth3d_human_matte_requested.connect(
+            self._open_human_matte_dialog)
         self.controls_overlay.synth3d_calibration_requested.connect(
             self._open_stereo_calibration)
         self.controls_overlay.synth3d_strength_preview.connect(

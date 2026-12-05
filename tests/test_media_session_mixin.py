@@ -188,3 +188,43 @@ def test_release_mpv_core_detaches_before_deferred_termination():
     assert player._mpv_dying is core
     assert scheduled[0][0] == session_module._MPV_RELEASE_SETTLE_MS
 
+
+
+def test_native_signal_from_a_nested_event_loop_is_not_taken_for_a_stale_decoder():
+    """2D->3D reactivity, lot 4.
+
+    hide_controls() pumps the event loop while a QTimer slot is being served;
+    for a decoder signal delivered in there PySide's sender() names that QTimer.
+    It carries no session stamp, so it says nothing about the decoder: the
+    signal is served like the ordinary case where sender() is None.
+    """
+    player = _Harness()
+    player.mvc_decoder_thread = None
+    player.hevc_thread = SimpleNamespace(_sylc_session_id=4)
+
+    player._sender = SimpleNamespace(timeout=object())      # a QTimer, a button...
+    assert player._native_signal_is_current()
+    player._sender = None
+    assert player._native_signal_is_current()
+
+
+def test_native_signal_still_rejects_every_stamped_stranger():
+    player = _Harness()
+    player.mvc_decoder_thread = None
+    player.hevc_thread = SimpleNamespace(_sylc_session_id=4)
+
+    # A decoder of the current session that this window no longer owns.
+    player._sender = SimpleNamespace(_sylc_session_id=4, name='orphan')
+    assert not player._native_signal_is_current()
+    # A decoder whose stamp was never set to a session.
+    player._sender = SimpleNamespace(_sylc_session_id=None)
+    assert not player._native_signal_is_current()
+    player._sender = player.hevc_thread
+    assert player._native_signal_is_current()
+
+
+def test_decoder_sender_keeps_only_stamped_objects():
+    stamped = SimpleNamespace(_sylc_session_id=0)
+    assert MediaSessionMixin._decoder_sender(stamped) is stamped
+    assert MediaSessionMixin._decoder_sender(None) is None
+    assert MediaSessionMixin._decoder_sender(object()) is None

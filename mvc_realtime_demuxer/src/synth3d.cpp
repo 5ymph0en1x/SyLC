@@ -54,7 +54,9 @@ struct SynthCB {
     int   lookahead_fill;    // c6.x: one-frame future evidence armed
     float lookahead_min_conf;// c6.y: confidence knee
     float lookahead_strength;// c6.z: maximum future-evidence blend
-    float pad6;              // c6.w
+    float matte_geometry_policy; // c6.w: 2 = independent geometry + human
+                                 // close-up coherence; 1 = independent only;
+                                 // 0 = historical screen-plane crush (A/B)
 };
 static_assert(sizeof(SynthCB) == 112, "SynthCB must be 112 bytes");
 
@@ -64,6 +66,94 @@ constexpr float kMean[3]   = {0.485f, 0.456f, 0.406f};
 constexpr float kInvStd[3] = {1.0f / 0.229f, 1.0f / 0.224f, 1.0f / 0.225f};
 
 std::atomic<uint64_t> gSynthClientId{0};
+
+// 2026-08-10 proof on piece, second ruling: coverage cannot scale disparity.
+// Production keeps matte ownership/reconstruction but derives geometry solely
+// from depth+safety. The new variable is authoritative; the former
+// SYLC_SYNTH3D_MATTE_BG_ANCHOR name remains a compatibility alias so archived
+// A/B commands still reproduce the rejected screen-plane budget crush.
+bool matte_geometry_decoupled_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len,
+                      "SYLC_SYNTH3D_MATTE_GEOMETRY_DECOUPLED") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+            return on;
+        }
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_MATTE_BG_ANCHOR") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
+
+// Process-isolated rollback for the human close-up coherence limiter.  It is
+// deliberately separate from matte/geometry decoupling: disabling this
+// limiter must not resurrect the rejected screen-plane disparity crush.
+// Default production policy is ON; set
+// SYLC_SYNTH3D_HUMAN_CLOSEUP_COHERENCE=0 before loading the PYD for a strict
+// byte-for-byte input A/B against independent geometry without the limiter.
+bool human_closeup_coherence_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len,
+                      "SYLC_SYNTH3D_HUMAN_CLOSEUP_COHERENCE") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
+
+// 2026-08-10 — motion fringe (Oblivion 1080p 30:00): use-time straddle guard
+// in validated_plate_trust().  Under depth-edge temporal lag the reveal band
+// sits inside visible foreground and the remembered plate colour validates
+// against a bracket that straddles two layers; the guard rejects that
+// signature and falls back to the current-frame stretch donor.  Default ON;
+// set SYLC_SYNTH3D_PLATE_STRADDLE_GUARD=0 before loading the PYD for the
+// legacy range-only validation (temporal_fill cbuffer mode 1 instead of 2).
+bool plate_straddle_guard_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len,
+                      "SYLC_SYNTH3D_PLATE_STRADDLE_GUARD") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
+
+// Strict diagnostic A/B for the second half of the face-close-up defect.
+// Default: G is distance to HUMAN SUPPORT. Setting
+// SYLC_SYNTH3D_MATTE_LEGACY_DISTANCE=1 restores the historical field in which
+// every fractional alpha texel seeded distance zero. This switch is not a
+// production policy; it exists so a real-clip provenance capture can reproduce
+// the old broad hair-contour crush without carrying a second binary.
+bool matte_legacy_distance_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = false;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_MATTE_LEGACY_DISTANCE") == 0 && env) {
+            on = env[0] == '1';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
 
 bool gpu_ownership_requested() {
     static const bool requested = []() {
@@ -211,7 +301,38 @@ bool Synth3D::ensure_pipeline(std::string& err) {
             err.clear();
         }
     }
+    prewarm_optional_shaders();
     return true;
+}
+
+// Start-up (2D->3D reactivity, lot 4).  PS_WarpProvenance and the Stereo Lab's
+// four shaders used to be created on the first frame that had a depth map and
+// drawn in that same frame.  The driver compiles a shader on its own thread
+// from the moment the object exists and holds the first draw that uses it until
+// it is done: measured on the 3D output and on the preview alike, that first
+// frame took 2.6 to 3.1 s (2.96 to 3.12 s of it in the provenance draw), with
+// the picture frozen on both, about five seconds after the conversion was
+// switched on.  The shaders created here with the others had those five
+// seconds -- the depth engine was loading -- and cost nothing at first use.
+// Best effort: both are still created, and their failure handled, where they
+// always were.
+void Synth3D::prewarm_optional_shaders() {
+    std::string ignored;
+    if (!ensure_provenance_shader(ignored)) psProvenance_.Reset();
+    if (!stereo_lab_) stereo_lab_ = std::make_unique<StereoLab>();
+    stereo_lab_->prepare_pipeline(device_.Get());
+}
+
+bool Synth3D::prewarm(ID3D11Device* dev, std::string& err) {
+    err.clear();
+    if (!dev) { err = "synth3d prewarm: null device"; return false; }
+    if (device_ && device_.Get() != dev) {
+        // start() owns a live session's move to another device.
+        if (params_.enabled) return true;
+        release_gpu();
+    }
+    device_ = dev;
+    return ensure_pipeline(err);
 }
 
 bool Synth3D::ensure_provenance_shader(std::string& err) {
@@ -294,13 +415,14 @@ bool Synth3D::ensure_depth(std::string& err) {
         err = "synth3d: CreateTexture2D(depth) failed"; return false;
     }
     if (FAILED(device_->CreateShaderResourceView(depthTex_.Get(), nullptr, &depthSrv_))) {
-        err = "synth3d: CreateShaderResourceView(depth) failed"; depthTex_.Reset(); return false;
+        err = "synth3d: CreateShaderResourceView(depth) failed";
+        release_depth_stage(); return false;
     }
     if (compute_available) {
         if (FAILED(device_->CreateUnorderedAccessView(
                 depthTex_.Get(), nullptr, &depthUav_))) {
             err = "synth3d: CreateUnorderedAccessView(depth) failed";
-            depthSrv_.Reset(); depthTex_.Reset(); return false;
+            release_depth_stage(); return false;
         }
 
     // Dynamic input planes are filled from the immutable worker publication.
@@ -321,7 +443,9 @@ bool Synth3D::ensure_depth(std::string& err) {
         return true;
     };
     if (!make_input(ownerSurfaceTex_, ownerSurfaceSrv_, "surface") ||
-        !make_input(ownerRgbTex_, ownerRgbSrv_, "rgb")) return false;
+        !make_input(ownerRgbTex_, ownerRgbSrv_, "rgb")) {
+        release_depth_stage(); return false;
+    }
 
     auto make_intermediate = [&](DXGI_FORMAT format,
                                  CP<ID3D11Texture2D>& tex,
@@ -344,13 +468,15 @@ bool Synth3D::ensure_depth(std::string& err) {
                                ownerUncertaintyUav_[i], "uncertainty") ||
             !make_intermediate(DXGI_FORMAT_R16G16B16A16_UNORM,
                                ownerStateTex_[i], ownerStateSrv_[i],
-                               ownerStateUav_[i], "state")) return false;
+                               ownerStateUav_[i], "state")) {
+            release_depth_stage(); return false;
+        }
     }
     for (int i = 0; i < 2; ++i) {
         if (!make_intermediate(DXGI_FORMAT_R32_FLOAT,
                                safetyHistoryTex_[i], safetyHistorySrv_[i],
                                safetyHistoryUav_[i], "safety history")) {
-            return false;
+            release_depth_stage(); return false;
         }
     }
     safety_history_read_ = 0;
@@ -367,12 +493,13 @@ bool Synth3D::ensure_depth(std::string& err) {
     tt.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     tt.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device_->CreateTexture2D(&tt, nullptr, &transportTex_))) {
-        err = "synth3d: CreateTexture2D(transport) failed"; return false;
+        err = "synth3d: CreateTexture2D(transport) failed";
+        release_depth_stage(); return false;
     }
     if (FAILED(device_->CreateShaderResourceView(
             transportTex_.Get(), nullptr, &transportSrv_))) {
         err = "synth3d: CreateShaderResourceView(transport) failed";
-        transportTex_.Reset(); return false;
+        release_depth_stage(); return false;
     }
     D3D11_TEXTURE2D_DESC pd = td;
     pd.Format         = DXGI_FORMAT_R16G16B16A16_UNORM;
@@ -386,10 +513,7 @@ bool Synth3D::ensure_depth(std::string& err) {
             FAILED(device_->CreateShaderResourceView(
                 plateTex_[i].Get(), nullptr, &plateSrv_[i]))) {
             err = "synth3d: plate texture creation failed";
-            plateTex_[0].Reset(); plateTex_[1].Reset();
-            plateRtv_[0].Reset(); plateRtv_[1].Reset();
-            plateSrv_[0].Reset(); plateSrv_[1].Reset();
-            return false;
+            release_depth_stage(); return false;
         }
     }
     plate_read_ = 0;
@@ -443,6 +567,7 @@ bool Synth3D::ensure_warp(uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h
         plane_fmt_ == fmt) {
         return true;
     }
+    lab_resources_prepared_ = false;   // sized like the warp outputs
     for (int i = 0; i < kNumOut; ++i) {
         warpSrv_[i].Reset(); warpRtv_[i].Reset(); warpTex_[i].Reset();
         out_srv_[i] = nullptr;
@@ -525,18 +650,14 @@ bool Synth3D::ensure_warp(uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h
     return true;
 }
 
-void Synth3D::release_depth_grid() {
-    // Everything sized from the inference grid. Dropped when the attached service changes
-    // grid so ensure_prep/ensure_depth rebuild at the new resolution instead
-    // of returning the previous preset's textures on their "already exists"
-    // fast path. The warp outputs follow the SOURCE geometry, not the grid,
-    // and are deliberately left alone.
-    for (int i = 0; i < kRing; ++i) {
-        stag_[i].Reset();
-        stag_seq_[i] = 0;
-        stag_capture_time_[i] = {};
-        stag_video_time_ms_[i] = -1.0;
-    }
+void Synth3D::release_depth_stage() {
+    // Exactly what ensure_depth() allocates, in one place. Its failure paths
+    // must unwind through here: the "already built" fast path tests depthTex_
+    // alone, so a partial build left behind by one transient creation failure
+    // (VRAM pressure, device hiccup during a preset switch) would answer
+    // "built" forever and turn that hiccup into a permanent 2D fallback --
+    // upload_depth()/run_gpu_ownership() failing every frame on the missing
+    // piece with no path that ever recreates it.
     depthUav_.Reset(); depthSrv_.Reset(); depthTex_.Reset();
     ownerSurfaceSrv_.Reset(); ownerSurfaceTex_.Reset();
     ownerRgbSrv_.Reset(); ownerRgbTex_.Reset();
@@ -563,15 +684,31 @@ void Synth3D::release_depth_grid() {
     plate_read_ = 0;
     plate_valid_ = false;
     plate_cut_seen_ms_ = -1.0;
+    depth_valid_ = false;
+}
+
+void Synth3D::release_depth_grid() {
+    // Everything sized from the inference grid. Dropped when the attached service changes
+    // grid so ensure_prep/ensure_depth rebuild at the new resolution instead
+    // of returning the previous preset's textures on their "already exists"
+    // fast path. The warp outputs follow the SOURCE geometry, not the grid,
+    // and are deliberately left alone.
+    for (int i = 0; i < kRing; ++i) {
+        stag_[i].Reset();
+        stag_seq_[i] = 0;
+        stag_capture_time_[i] = {};
+        stag_video_time_ms_[i] = -1.0;
+    }
+    release_depth_stage();
     prepRtv_.Reset(); prepTex_.Reset();
     stag_write_  = 0;
     seq_ctr_     = 0;
-    depth_valid_ = false;
     depth_dirty_ = test_armed_;
 }
 
 void Synth3D::release_gpu() {
     lab_outputs_valid_ = false;
+    lab_resources_prepared_ = false;
     if (stereo_lab_) stereo_lab_->release();
     for (int i = 0; i < kNumOut; ++i) {
         warpSrv_[i].Reset(); warpRtv_[i].Reset(); warpTex_[i].Reset();
@@ -1095,19 +1232,23 @@ bool Synth3D::upload_depth(ID3D11DeviceContext* ctx, std::string& err) {
     // historical row memcpy, whose layout only matched the 2-channel era.
     constexpr size_t kCh = SharedDepthService::kGeometryChannels;
     if (geometry) {
-        std::vector<uint16_t> depth_upload(
+        // Member scratch, not a local: this runs on the presenter thread once
+        // per published map, and a fresh grid-sized vector here was ~2 MB of
+        // allocate/free churn per cycle (same reasoning as in_scratch_).
+        depth_upload_scratch_.resize(
             2 * static_cast<size_t>(grid_width_) * grid_height_);
         for (int row = 0; row < grid_height_; ++row) {
             const uint16_t* src_row = geometry +
                 kCh * static_cast<size_t>(row) * grid_width_;
-            uint16_t* dst = depth_upload.data() +
+            uint16_t* dst = depth_upload_scratch_.data() +
                 2 * static_cast<size_t>(row) * grid_width_;
             for (int x = 0; x < grid_width_; ++x) {
                 dst[2 * x + 0] = src_row[kCh * x + 0];
                 dst[2 * x + 1] = src_row[kCh * x + 1];
             }
         }
-        ctx->UpdateSubresource(depthTex_.Get(), 0, nullptr, depth_upload.data(),
+        ctx->UpdateSubresource(depthTex_.Get(), 0, nullptr,
+                               depth_upload_scratch_.data(),
                                4 * static_cast<UINT>(grid_width_), 0);
     }
     if (transportTex_) {
@@ -1216,6 +1357,15 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             ownerRgbTex_ && ownerStateUav_[0] && ownerStateUav_[1]);
     }
 
+    // Start-up (lot 4): the Lab's textures exist before the first depth map
+    // instead of being allocated in the frame that shows it (65 ms measured).
+    if (!lab_resources_prepared_ && stereo_lab_ && params_.stereo_lab &&
+        !params_.depth_view) {
+        lab_resources_prepared_ = true;
+        stereo_lab_->prepare_resources(device_.Get(), y_w, y_h, c_w, c_h,
+                                       plane_fmt);
+    }
+
     // The final Stereo Lab pass uses through t11. Any of its corrected outputs
     // may also have been bound by the previous present()/cast. Clear the whole
     // shared range before raw warp or Lab textures return to the OM stage.
@@ -1252,14 +1402,22 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     cb.matte_mode = matte_armed_ ? matte_mode_ : 0;
     const bool plate_on = params_.temporal_fill &&
                           plateTex_[0] && plateTex_[1] && psPlateAccum_;
-    cb.temporal_fill = plate_on ? 1 : 0;
+    // Mode 2 arms the use-time straddle guard in validated_plate_trust()
+    // (2026-08-10, Oblivion 30:00 motion fringe); mode 1 is the legacy
+    // range-only validation, byte-exact old behaviour.
+    cb.temporal_fill = plate_on ? (plate_straddle_guard_requested() ? 2 : 1)
+                                : 0;
     cb.plate_ceiling = 0.45f;
     // The three spatial ownership repairs are part of the validated path.
     cb.far_snap_on = 1.0f;
     cb.guided_snap_on = 1.0f;
     cb.comfort_soft_disp = params_.comfort_soft_pct * 0.01f;
     cb.comfort_hard_disp = params_.comfort_hard_pct * 0.01f;
-    cb.comfort_enabled = (params_.comfort_enabled &&
+    // Ruling 2026-08-09: the shader's project_comfort_disparity() fires only
+    // on the explicit apply request. A carried-but-not-applied envelope keeps
+    // the raw v5.2.1c pair byte-comparable to the reference build.
+    cb.comfort_enabled = (params_.comfort_apply &&
+                          params_.comfort_enabled &&
                           cb.comfort_soft_disp >= 0.0f &&
                           cb.comfort_hard_disp > cb.comfort_soft_disp) ? 1 : 0;
     cb.robust_grid_on = 1.0f;
@@ -1293,6 +1451,10 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     cb.lookahead_fill = lookahead_on ? 1 : 0;
     cb.lookahead_min_conf = 0.24f;
     cb.lookahead_strength = 1.0f;
+    cb.matte_geometry_policy =
+        !matte_geometry_decoupled_requested()
+            ? 0.0f
+            : (human_closeup_coherence_requested() ? 2.0f : 1.0f);
     if (lookahead_on) ++lookaheadFrames_;
     else if (lookahead_armed) ++lookaheadRejects_;
     // Consume now, including on the no-depth early return below.  Reusing t+1
@@ -1450,9 +1612,17 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             plate_cut_seen_ms_ = reached_cut_pts;
             plate_valid_ = false;
             plate_cut_crossed = true;
-            // Even if a post-cut map is already available, do not sample a
-            // plate on the boundary frame. It may be rebuilt from T0 below,
-            // but becomes visible only on a later same-shot frame.
+            // Exact-T0 reset is unconditional.  Even if the depth transport
+            // already labels its upload as post-cut, the boundary frame must
+            // never warp (or paint live-analysis false colours) with geometry
+            // whose visual identity has not yet been established on the new
+            // shot.  The regular cross-shot gate below then keeps subsequent
+            // frames flat until a genuinely post-cut map lands.
+            cb.max_disp = SharedDepthService::cut_reset_disparity_budget(
+                cb.max_disp, true);
+            // Likewise, do not sample a temporal plate on the boundary frame.
+            // It may be rebuilt from T0 below, but becomes visible only on a
+            // later same-shot frame.
             cb.temporal_fill = 0;
             if (stereo_lab_) stereo_lab_->reset_epoch();
         }
@@ -1539,7 +1709,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         if ((map_refreshed_ && !shot_gate && !plate_map_gate) || test_armed_) {
             const int write = 1 - plate_read_;
             ID3D11ShaderResourceView* plate_in[4] = {
-                depthSrv_.Get(), nullptr,
+                depthSrv_.Get(), matte_armed_ ? matteSrv_.Get() : nullptr,
                 plateSrv_[plate_read_].Get(), transportSrv_.Get()
             };
             ctx->PSSetShaderResources(3, 4, plate_in);
@@ -1704,6 +1874,168 @@ bool Synth3D::set_test_geometry(const uint16_t* depth,
     return true;
 }
 
+// The renderer's matte texture layout, computed from a human alpha matte and
+// its optional local reliability. A function of its own since 2026-12-04: the
+// player computes it once per matte, off the interface thread, and hands the
+// result to every renderer (set_packed_matte); set_test_matte calls it too, so
+// both paths upload the same bytes. `out_rgba` receives 4 * width * height
+// bytes, every one of them written.
+void Synth3D::pack_human_matte(const uint8_t* alpha, uint32_t width,
+                               uint32_t height,
+                               const uint8_t* reliability_or_null,
+                               uint8_t* out_rgba) {
+    // R keeps network alpha. G is a genuinely independent horizontal distance
+    // to the boundary of HUMAN SUPPORT (effective alpha > 4), not to every
+    // fractional-alpha texel. The old definition seeded all 5..250 values and
+    // therefore reported distance=0 throughout broad translucent hair regions
+    // inside a close-up, turning them into blanket disparity contours.
+    // B keeps CURRENT-frame local registration reliability. It is deliberately
+    // independent of the scalar tracker score: a globally good transport can
+    // still have no correspondence in the newly uncovered strip behind a
+    // moving actor. A is effective coverage (alpha * reliability), computed
+    // from the same integer samples used to seed G. The shader can therefore
+    // consume raw coverage, distance, reliability and trusted ownership as
+    // four independent fields without reconstructing subtly different masks.
+    std::vector<uint16_t> distance(width, 255);
+    std::vector<uint8_t> effective_alpha(width, 0);
+    const bool legacy_distance = matte_legacy_distance_requested();
+    if (!legacy_distance) {
+        // The current definition, written for speed (2026-12-04). The player
+        // now runs this once per matte on its preparation thread, where every
+        // millisecond is taken from the time left before the frame is due.
+        // Texel for texel the result of the general loop below, which stays
+        // as the reference and as the only path of the legacy definition:
+        //  - a seed is a texel whose support (effective alpha > 4) differs
+        //    from a horizontal neighbour's: `step[x]` compares x with x - 1,
+        //    and x is a seed when step[x] or step[x + 1] is set;
+        //  - min(255, x - last seed) is a counter that restarts at a seed,
+        //    read through a ceiling of 255, in each direction (the counter
+        //    itself is left to run: the ceiling stays out of its chain);
+        //  - a row without any seed has distance 255 everywhere.
+        // The four channels of a texel are stored at once, lowest byte first
+        // (every Windows target of this renderer is little-endian).
+        if (width == 0 || height == 0) return;
+        std::vector<uint8_t> step_store(static_cast<size_t>(width) + 1, 0);
+        std::vector<uint8_t> seed_store(width, 0);
+        std::vector<uint8_t> left_store(width, 255);
+        uint8_t* const eff = effective_alpha.data();
+        uint8_t* const step = step_store.data();
+        uint8_t* const seed = seed_store.data();
+        uint8_t* const left_reach = left_store.data();
+        for (uint32_t row = 0; row < height; ++row) {
+            const size_t row_offset = static_cast<size_t>(row) * width;
+            const uint8_t* const src = alpha + row_offset;
+            const uint8_t* const rel = reliability_or_null
+                ? reliability_or_null + row_offset : nullptr;
+            if (rel) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    eff[x] = static_cast<uint8_t>(
+                        (static_cast<uint32_t>(src[x]) * rel[x] + 127u) / 255u);
+                }
+            } else {
+                for (uint32_t x = 0; x < width; ++x) {
+                    eff[x] = static_cast<uint8_t>(
+                        (static_cast<uint32_t>(src[x]) * 255u + 127u) / 255u);
+                }
+            }
+            step[0] = 0;
+            step[width] = 0;
+            for (uint32_t x = 1; x < width; ++x) {
+                step[x] = static_cast<uint8_t>(
+                    (eff[x] > 4 ? 1 : 0) ^ (eff[x - 1] > 4 ? 1 : 0));
+            }
+            uint32_t any = 0;
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint8_t either = static_cast<uint8_t>(
+                    step[x] | step[x + 1]);
+                seed[x] = either;
+                any |= either;
+            }
+            uint8_t* __restrict const out = out_rgba + 4 * row_offset;
+            if (!any) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const uint32_t texel = static_cast<uint32_t>(src[x])
+                        | (255u << 8)
+                        | (static_cast<uint32_t>(rel ? rel[x] : 255u) << 16)
+                        | (static_cast<uint32_t>(eff[x]) << 24);
+                    std::memcpy(out + 4 * static_cast<size_t>(x), &texel, 4);
+                }
+                continue;
+            }
+            uint32_t run = 255;
+            for (uint32_t x = 0; x < width; ++x) {
+                // seed[x] - 1 is all ones off a seed and zero on one.
+                run = (run + 1u) & (static_cast<uint32_t>(seed[x]) - 1u);
+                left_reach[x] = static_cast<uint8_t>(run < 255u ? run : 255u);
+            }
+            run = 255;
+            for (uint32_t rx = width; rx-- > 0;) {
+                run = (run + 1u) & (static_cast<uint32_t>(seed[rx]) - 1u);
+                const uint32_t right = run < 255u ? run : 255u;
+                const uint32_t left = left_reach[rx];
+                const uint32_t texel = static_cast<uint32_t>(src[rx])
+                    | ((left < right ? left : right) << 8)
+                    | (static_cast<uint32_t>(rel ? rel[rx] : 255u) << 16)
+                    | (static_cast<uint32_t>(eff[rx]) << 24);
+                std::memcpy(out + 4 * static_cast<size_t>(rx), &texel, 4);
+            }
+        }
+        return;
+    }
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint8_t* src = alpha + static_cast<size_t>(row) * width;
+        const size_t row_offset = static_cast<size_t>(row) * width;
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t reliability = reliability_or_null
+                ? reliability_or_null[row_offset + x] : 255u;
+            effective_alpha[x] = static_cast<uint8_t>(
+                (static_cast<uint32_t>(src[x]) * reliability + 127u) / 255u);
+        }
+        int last = -65536;
+        for (uint32_t x = 0; x < width; ++x) {
+            const int a = effective_alpha[x];
+            const bool support = a > 4;
+            const bool fractional = a > 4 && a < 251;
+            const bool left_step = x > 0 && (legacy_distance
+                ? std::abs(a - static_cast<int>(effective_alpha[x - 1])) > 10
+                : support != (effective_alpha[x - 1] > 4));
+            const bool right_step = x + 1 < width && (legacy_distance
+                ? std::abs(a - static_cast<int>(effective_alpha[x + 1])) > 10
+                : support != (effective_alpha[x + 1] > 4));
+            if ((legacy_distance && fractional) || left_step || right_step)
+                last = static_cast<int>(x);
+            distance[x] = static_cast<uint16_t>((std::min)(
+                255, static_cast<int>(x) - last));
+        }
+        int next = 65536;
+        for (uint32_t rx = width; rx-- > 0;) {
+            const int a = effective_alpha[rx];
+            const bool support = a > 4;
+            const bool fractional = a > 4 && a < 251;
+            const bool left_step = rx > 0 && (legacy_distance
+                ? std::abs(a - static_cast<int>(effective_alpha[rx - 1])) > 10
+                : support != (effective_alpha[rx - 1] > 4));
+            const bool right_step = rx + 1 < width && (legacy_distance
+                ? std::abs(a - static_cast<int>(effective_alpha[rx + 1])) > 10
+                : support != (effective_alpha[rx + 1] > 4));
+            if ((legacy_distance && fractional) || left_step || right_step)
+                next = static_cast<int>(rx);
+            distance[rx] = static_cast<uint16_t>((std::min)(
+                static_cast<int>(distance[rx]),
+                (std::min)(255, next - static_cast<int>(rx))));
+        }
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t source_index = static_cast<size_t>(row) * width + x;
+            const size_t out = 4 * source_index;
+            out_rgba[out] = src[x];
+            out_rgba[out + 1] = static_cast<uint8_t>(distance[x]);
+            out_rgba[out + 2] = reliability_or_null
+                ? reliability_or_null[source_index] : 255u;
+            out_rgba[out + 3] = effective_alpha[x];
+        }
+    }
+}
+
 bool Synth3D::set_test_matte(const uint8_t* alpha_or_null,
                              uint32_t width, uint32_t height,
                              size_t count, int mode,
@@ -1726,58 +2058,30 @@ bool Synth3D::set_test_matte(const uint8_t* alpha_or_null,
     if (count != expected) return false;
     if (reliability_or_null && reliability_count != expected) return false;
 
-    // R keeps network alpha, G the horizontal boundary distance, and B the
-    // CURRENT-frame local registration reliability. The latter is deliberately
-    // independent of the scalar tracker score: a globally good transport can
-    // still have no correspondence in the newly uncovered strip behind a
-    // moving actor. A is reserved for a future matte-side diagnostic.
     test_matte_.assign(4 * expected, 0);
-    std::vector<uint16_t> distance(width, 255);
-    std::vector<uint8_t> effective_alpha(width, 0);
-    for (uint32_t row = 0; row < height; ++row) {
-        const uint8_t* src = alpha_or_null + static_cast<size_t>(row) * width;
-        const size_t row_offset = static_cast<size_t>(row) * width;
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint8_t reliability = reliability_or_null
-                ? reliability_or_null[row_offset + x] : 255u;
-            effective_alpha[x] = static_cast<uint8_t>(
-                (static_cast<uint32_t>(src[x]) * reliability + 127u) / 255u);
-        }
-        int last = -65536;
-        for (uint32_t x = 0; x < width; ++x) {
-            const int a = effective_alpha[x];
-            const bool fractional = a > 4 && a < 251;
-            const bool left_step = x > 0 && std::abs(
-                a - static_cast<int>(effective_alpha[x - 1])) > 10;
-            const bool right_step = x + 1 < width &&
-                std::abs(a - static_cast<int>(effective_alpha[x + 1])) > 10;
-            if (fractional || left_step || right_step) last = static_cast<int>(x);
-            distance[x] = static_cast<uint16_t>((std::min)(
-                255, static_cast<int>(x) - last));
-        }
-        int next = 65536;
-        for (uint32_t rx = width; rx-- > 0;) {
-            const int a = effective_alpha[rx];
-            const bool fractional = a > 4 && a < 251;
-            const bool left_step = rx > 0 &&
-                std::abs(a - static_cast<int>(effective_alpha[rx - 1])) > 10;
-            const bool right_step = rx + 1 < width &&
-                std::abs(a - static_cast<int>(effective_alpha[rx + 1])) > 10;
-            if (fractional || left_step || right_step) next = static_cast<int>(rx);
-            distance[rx] = static_cast<uint16_t>((std::min)(
-                static_cast<int>(distance[rx]),
-                (std::min)(255, next - static_cast<int>(rx))));
-        }
-        for (uint32_t x = 0; x < width; ++x) {
-            const size_t source_index = static_cast<size_t>(row) * width + x;
-            const size_t out = 4 * source_index;
-            test_matte_[out] = src[x];
-            test_matte_[out + 1] = static_cast<uint8_t>(distance[x]);
-            test_matte_[out + 2] = reliability_or_null
-                ? reliability_or_null[source_index] : 255u;
-            test_matte_[out + 3] = 0u;
-        }
+    pack_human_matte(alpha_or_null, width, height, reliability_or_null,
+                     test_matte_.data());
+    matte_width_ = width;
+    matte_height_ = height;
+    matte_mode_ = mode;
+    matte_armed_ = true;
+    matte_dirty_ = true;
+    return true;
+}
+
+// A matte already in the texture layout (pack_human_matte), as computed by
+// the player off the interface thread. Same validation and same state as
+// set_test_matte; only the copy is left to do here.
+bool Synth3D::set_packed_matte(const uint8_t* rgba, uint32_t width,
+                               uint32_t height, size_t count, int mode) {
+    if (!rgba || mode < 1 || mode > 2 || width == 0 || height == 0 ||
+        width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        return false;
     }
+    const size_t expected = static_cast<size_t>(width) * height;
+    if (count != expected) return false;
+    test_matte_.assign(rgba, rgba + 4 * expected);
     matte_width_ = width;
     matte_height_ = height;
     matte_mode_ = mode;
@@ -1834,6 +2138,7 @@ bool Synth3D::read_plane(ID3D11DeviceContext* ctx, int slot, std::vector<uint8_t
     const bool is_geometry = slot == 8;
     const bool is_surface = slot == 9;
     const bool is_transport = slot == 10;
+    const bool is_matte = slot == 11;
     ID3D11Texture2D* diagnostic_texture = nullptr;
     DXGI_FORMAT read_format = plane_fmt_;
     uint32_t pb = (plane_fmt_ == DXGI_FORMAT_R16_UNORM) ? 2u : 1u;
@@ -1853,17 +2158,23 @@ bool Synth3D::read_plane(ID3D11DeviceContext* ctx, int slot, std::vector<uint8_t
         diagnostic_texture = transportTex_.Get();
         read_format = DXGI_FORMAT_R16G16B16A16_UNORM;
         pb = 8u;
+    } else if (is_matte) {
+        diagnostic_texture = matteTex_.Get();
+        read_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pb = 4u;
     }
-    if (slot < 0 || slot > 10 ||
+    if (slot < 0 || slot > 11 ||
         (slot >= 6 ? !diagnostic_texture : !warpTex_[slot])) {
         err = "read_plane: bad/unavailable slot"; return false;
     }
     const bool is_grid = is_geometry || is_surface || is_transport;
     const bool isLuma = is_provenance || slot == 0 || slot == 3;
-    const uint32_t pw = is_grid ? static_cast<uint32_t>(grid_width_)
-                                : (isLuma ? y_w_ : c_w_);
-    const uint32_t ph = is_grid ? static_cast<uint32_t>(grid_height_)
-                                : (isLuma ? y_h_ : c_h_);
+    const uint32_t pw = is_matte ? matte_width_ :
+        (is_grid ? static_cast<uint32_t>(grid_width_)
+                 : (isLuma ? y_w_ : c_w_));
+    const uint32_t ph = is_matte ? matte_height_ :
+        (is_grid ? static_cast<uint32_t>(grid_height_)
+                 : (isLuma ? y_h_ : c_h_));
     if (!pw || !ph) { err = "read_plane: no output produced yet"; return false; }
 
     if (!readTex_ || read_w_ != pw || read_h_ != ph || read_fmt_ != read_format) {
@@ -1921,6 +2232,7 @@ void Synth3D::set_params(const Synth3DParams& p) {
     params_.comfort_enabled = p.comfort_enabled;
     params_.comfort_soft_pct = p.comfort_soft_pct;
     params_.comfort_hard_pct = p.comfort_hard_pct;
+    params_.comfort_apply = p.comfort_apply;
     params_.depth_view  = p.depth_view;
     params_.diagnostics = p.diagnostics;
     params_.crop_top     = p.crop_top;
@@ -2075,7 +2387,10 @@ std::string Synth3D::status() const {
               "comfort_loss_mean_px=0.00 comfort_loss_p95_px=0.00 "
               "pair=off pair_grid=0x0";
     char comfort_buf[160] = {};
-    const bool comfort_valid = params_.comfort_enabled &&
+    // comfort=calibrated means the envelope is actually projecting disparity;
+    // a carried-but-bypassed envelope reports comfort=off (ruling 2026-08-09).
+    const bool comfort_valid = params_.comfort_apply &&
+        params_.comfort_enabled &&
         params_.comfort_soft_pct >= 0.0f &&
         params_.comfort_hard_pct > params_.comfort_soft_pct;
     std::snprintf(
@@ -2094,7 +2409,13 @@ std::string Synth3D::status() const {
         static_cast<unsigned long long>(lookaheadFrames_),
         static_cast<unsigned long long>(lookaheadRejects_));
     const std::string final_suffix =
-        " render=" + render_mode + lab_suffix + comfort_buf + lookahead_buf;
+        " render=" + render_mode +
+        (matte_geometry_decoupled_requested()
+             ? " matte_geom=independent" : " matte_geom=legacy-crush") +
+        (matte_geometry_decoupled_requested() &&
+                 human_closeup_coherence_requested()
+             ? " face_coherence=on" : " face_coherence=off") +
+        lab_suffix + comfort_buf + lookahead_buf;
     if (!local_error_.empty()) {
         char buf[640] = {};
         std::snprintf(

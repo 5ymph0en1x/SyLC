@@ -84,6 +84,17 @@ def test_media_display_name_handles_files_isos_and_bdmv_folders():
     assert display(r'C:\Discs\Avatar\BDMV') == 'Avatar'
 
 
+def test_flat_h264_bluray_transport_prefers_avcodec_but_regular_files_do_not():
+    prefer = MediaLoadingMixin._flat_2d_h264_prefers_avcodec
+
+    assert prefer('h264', '.m2ts', 'tt') is True
+    assert prefer('H264', '.TS', 'BT') is True
+    assert prefer('h264', '.m2ts', 'progressive') is False
+    assert prefer('h264', '.m2ts', 'unknown') is False
+    assert prefer('h264', '.mkv', 'tt') is False
+    assert prefer('vc1', '.m2ts', 'tt') is False
+
+
 def test_play_file_contains_unhandled_load_failures():
     player = _Harness()
     player._play_file_impl = lambda *_args: (_ for _ in ()).throw(

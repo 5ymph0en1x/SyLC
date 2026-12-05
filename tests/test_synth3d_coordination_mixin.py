@@ -1,5 +1,6 @@
 """Characterization tests for PlayerWindow's Synth3D coordination."""
 
+import logging
 import math
 import tempfile
 from pathlib import Path
@@ -212,6 +213,12 @@ def test_eligibility_requires_loaded_2d_native_session():
     player.mvc_mode_active = True
     assert player._synth3d_eligible() is True
 
+    # The generic avcodec surface (HEVC / Blu-ray VC-1 / Blu-ray MPEG-2)
+    # satisfies the same native-renderer contract as edge264.
+    player.mvc_mode_active = False
+    player._hevc_mode_active = True
+    assert player._synth3d_eligible() is True
+
     player.has_media = False
     assert player._synth3d_eligible() is False
 
@@ -280,3 +287,104 @@ def test_cuts_overtaken_by_presentation_coalesce_and_are_counted():
     assert service.resets == ['shot boundary @1200.000 ms']
     assert player._synth3d_cuts_coalesced == 1
     assert player._synth3d_matte_cut_seen_ms == 1200.0
+
+
+class _LifecycleMatteService:
+    """Matte service stand-in exposing only the lifecycle surface."""
+
+    def __init__(self, running=False):
+        self.running = running
+        self.resets = []
+        self.stops = 0
+
+    def reset(self, reason):
+        self.resets.append(reason)
+
+    def stop(self, timeout=0.0):
+        self.stops += 1
+
+
+class _FreshMatteService:
+    instances = []
+
+    def __init__(self, runtime, **kwargs):
+        self.started = 0
+        type(self).instances.append(self)
+
+    def start(self):
+        self.started += 1
+        return True
+
+    def status(self):
+        return {}
+
+
+def _matte_env_clear(monkeypatch):
+    monkeypatch.delenv('SYLC_SYNTH3D_MATTE', raising=False)
+    monkeypatch.delenv('SYLC_MATANYONE2_FPS', raising=False)
+    monkeypatch.delenv('SYLC_MATANYONE2_SHORT_SIDE', raising=False)
+
+
+def test_running_matte_service_is_reused_with_a_reset(monkeypatch):
+    _matte_env_clear(monkeypatch)
+    player = _Harness()
+    service = _LifecycleMatteService(running=True)
+    player._synth3d_matte_service = service
+
+    assert player._synth3d_start_human_matting() is True
+    assert service.resets == ['2D->3D enabled']
+    assert service.stops == 0
+    assert player._synth3d_matte_service is service
+
+
+def test_wedged_matte_service_is_restarted_not_reset(monkeypatch):
+    """running=False with the process alive is the wedged state: both stdio
+    threads died on a framing error, so reset() would append to a controls
+    queue nobody reads.  The only recovery is a fresh subprocess -- and the
+    old one must be torn down, not leaked."""
+    import sylc.synth3d_matting_service as matting_module
+
+    _matte_env_clear(monkeypatch)
+    player = _Harness()
+    wedged = _LifecycleMatteService(running=False)
+    player._synth3d_matte_service = wedged
+    monkeypatch.setattr(matting_module.MatAnyone2Runtime, 'discover',
+                        classmethod(lambda cls, root: object()))
+    monkeypatch.setattr(matting_module, 'MatAnyone2Service',
+                        _FreshMatteService)
+    _FreshMatteService.instances = []
+
+    assert player._synth3d_start_human_matting() is True
+
+    assert wedged.stops == 1        # old CUDA process torn down (async stop)
+    assert wedged.resets == []      # never fed to the dead control queue
+    assert len(_FreshMatteService.instances) == 1
+    fresh = _FreshMatteService.instances[0]
+    assert fresh.started == 1
+    assert player._synth3d_matte_service is fresh
+
+
+def test_lookahead_pump_failure_is_logged_and_rate_limited(caplog):
+    player = _Harness()
+    player._synth3d_active = True
+
+    def _boom(enabled):
+        raise RuntimeError('scout exploded')
+
+    # The owner helper requires both lookahead attributes to elect a thread.
+    player.mvc_decoder_thread = SimpleNamespace(
+        set_lookahead_enabled=_boom, lookahead_scout=lambda: None)
+
+    with caplog.at_level(logging.ERROR, logger=coordination_module.__name__):
+        player._pump_lookahead_advisory()   # must log, must not propagate
+        player._pump_lookahead_advisory()   # inside the 30 s window: silent
+        records = [r for r in caplog.records
+                   if 'advisory pump' in r.getMessage()]
+        assert len(records) == 1
+        assert records[0].exc_info is not None
+
+        player._la_pump_error_at -= 31.0    # step the window; no sleeping
+        player._pump_lookahead_advisory()
+        records = [r for r in caplog.records
+                   if 'advisory pump' in r.getMessage()]
+        assert len(records) == 2

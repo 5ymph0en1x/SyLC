@@ -3,6 +3,7 @@
 
 import logging
 import multiprocessing
+import os
 import sys
 
 
@@ -153,8 +154,72 @@ def _select_stereo_presentation_targets(embedded, framepacking_window, active,
     return selected
 
 
+def _framepack_present_vsync(use_vsync, conversion_active, environ=None):
+    """Does the 3D output's Present wait for the display refresh (interval 1)?
+
+    It does, as ever, for every real 3D source. While the 2D->3D conversion
+    runs it does not: the output then presents with interval 0.
+
+    Measured on an RTX 4090 driving a frame-packed projector (1920x2205,
+    refresh 23.976 Hz, a mode Windows reports as "23 Hz"): as soon as the
+    conversion is at work anywhere in the process, a vsync-locked Present on
+    that output is granted exactly 23.00 frames per second -- one refresh
+    repeats its picture every 1.024 s, the beat between 23.000 and 23.976 Hz --
+    whatever the GPU load, and each repeat costs the decoder one frame. Where
+    Windows or the driver takes that 23 from was not established; without the
+    conversion the same Present shows 24.00 frames per second.
+
+    Interval 0 loses nothing here: the swap chain is a flip-model one with a
+    maximum frame latency of 1, so Present still waits when a frame is queued
+    and never discards one, and a flip-model Present cannot tear. Each frame
+    simply reaches the next refresh it is ready for.
+
+    The frame stays the timing authority for everything else (see
+    _select_stereo_presentation_targets); only the Present interval changes.
+    SYLC_SYNTH3D_PRESENT_VSYNC=1 is the exact rollback.
+    """
+    if not use_vsync:
+        return False
+    if not conversion_active:
+        return True
+    env = os.environ if environ is None else environ
+    return env.get('SYLC_SYNTH3D_PRESENT_VSYNC', '0') == '1'
+
+
+def _framepack_present_async(conversion_active, renderer_shared=False,
+                             environ=None):
+    """Is the 3D output's Present handed to a thread of its own?
+
+    Only while the 2D->3D conversion runs, like the interval above.
+
+    Measured on the same frame-packed projector: the swap chain allows one
+    frame in flight, so Present returns when the picture before it reaches the
+    screen -- at the next refresh. How long that is depends only on where in
+    the refresh cycle the frame arrives, which is fixed for a whole playback
+    (the film and the display run at the same rate) and different at each
+    start: 1 to 37 ms of the 41.7 ms frame period, spent by the interface
+    thread inside Present. Near the top of that range the frame slot no longer
+    fits in its period and frames are lost, with or without a matte.
+
+    The wait itself is what keeps the pictures in order, one per refresh; it
+    is kept, on a thread that has nothing else to do (the widget's
+    _PresentWorker). What reaches the screen, and when, does not change.
+
+    Not while another consumer drives the same renderer from the interface
+    thread right after the frame (`renderer_shared`: a cast session encoding
+    from the 3D output's textures): it would only wait for that Present there.
+
+    SYLC_SYNTH3D_PRESENT_ASYNC=0 is the exact rollback.
+    """
+    if not conversion_active or renderer_shared:
+        return False
+    env = os.environ if environ is None else environ
+    return env.get('SYLC_SYNTH3D_PRESENT_ASYNC', '1') != '0'
+
+
 __all__ = [
     '_EDGE264_WORKER_SATURATION', '_physical_core_count',
     '_recommended_edge264_threads', '_edge264_startup_timeout_ms',
-    '_select_stereo_presentation_targets',
+    '_select_stereo_presentation_targets', '_framepack_present_vsync',
+    '_framepack_present_async',
 ]

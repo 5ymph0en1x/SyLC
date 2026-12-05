@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 
+from sylc import matte_fetcher
 from sylc.runtime_paths import PROJECT_ROOT
 
 from PySide6.QtCore import QSettings
@@ -169,6 +170,24 @@ def _synth3d_models_dirs():
             seen.add(key)
             ordered.append(directory)
     return tuple(ordered)
+
+
+def sylc_matte_dirs():
+    """Where an on-demand install of the human matte is looked for: the same
+    three roots as the depth models, in the same order and for the same reason
+    (an install-directory copy wins over a per-user one left by an earlier
+    version). `MatAnyone2Runtime.discover` searches the same places."""
+    return matte_fetcher.candidate_dirs(
+        os.path.dirname(os.path.abspath(sys.argv[0])), _SOURCE_ROOT,
+        sylc_user_data_dir())
+
+
+def sylc_matte_install_dir():
+    """Where the in-app installer assembles the human matte: beside the
+    executable when that is writable, otherwise the per-user directory -- the
+    rule sylc_models_download_dir() applies to the depth models."""
+    return matte_fetcher.install_dir(
+        os.path.dirname(os.path.abspath(sys.argv[0])), sylc_user_data_dir())
 
 
 def synth3d_find_model(candidates):

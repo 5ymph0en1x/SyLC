@@ -124,6 +124,14 @@ public:
     // present; serialized by the same mutex as the sibling setters.
     void set_source_aspect(float aspect);
 
+    // Picture format (anamorphic lens / constant image height): independent horizontal
+    // and vertical scale of the displayed picture. Each eye is scaled about the centre
+    // of ITS OWN slot (the window, its half for SBS/TAB, the 1080-line slot of a frame-
+    // packed eye) and clipped to that slot, so both eyes always show the same part of
+    // the picture. 1/1 (the default) is the unscaled path, byte-identical to a build
+    // without this call. Takes effect immediately, including while paused.
+    void set_picture_scale(float scale_x, float scale_y);
+
     // --- synth3d (2D->3D): AI depth + DIBR warp ------------------------------
     // Turns the uploaded 2D source into a synthesized stereo pair, in place: the six
     // plane SRVs the display draw (and cast_encode) consume are substituted with six
@@ -169,8 +177,15 @@ public:
                       bool stereo_lab = true,
                       bool comfort_enabled = false,
                       float comfort_soft_pct = 0.0f,
-                      float comfort_hard_pct = 0.0f);
+                      float comfort_hard_pct = 0.0f,
+                      bool comfort_apply = false);
     std::string synth3d_status() const;
+    // Start-up (lot 4): build the conversion's shader objects now, on this
+    // renderer's device, so the driver has compiled them when the conversion is
+    // switched on.  Changes nothing observable: the pipeline stays apart until
+    // set_synth3d(true) adopts it, every other synth3d_* call behaves as if it
+    // did not exist.  False before initialize() or when creation failed.
+    bool synth3d_prewarm();
     // Debug/tests. set_test_depth(nullptr, 0) returns to the engine; otherwise q16
     // points at a synth3d_grid_width()*synth3d_grid_height() map that bypasses inference
     // entirely, and `count` is how many uint16 elements that buffer actually holds.
@@ -198,6 +213,16 @@ public:
                                 size_t count, int mode,
                                 const uint8_t* reliability_or_null = nullptr,
                                 size_t reliability_count = 0);
+    // The same matte, already in the renderer's texture layout: computed once
+    // by synth3d_pack_human_matte (any thread, no renderer needed) and handed
+    // to every renderer, which then only copies it. `out_rgba` receives
+    // 4 * width * height bytes; `count` is width * height.
+    static void synth3d_pack_human_matte(const uint8_t* alpha, uint32_t width,
+                                         uint32_t height,
+                                         const uint8_t* reliability_or_null,
+                                         uint8_t* out_rgba);
+    bool synth3d_set_packed_matte(const uint8_t* rgba, uint32_t width,
+                                  uint32_t height, size_t count, int mode);
     // Arm the future-frame evidence consumed by the next synth3d present.
     // `bytes_per_sample` is 1 (R8) or 2 (R16); flow is current->future in
     // inference-grid pixels.  Passing a null luma through
@@ -274,6 +299,36 @@ public:
     // aspect-correct quad before presenting; otherwise presents black (S1).
     bool present(uint32_t sync_interval = 1);
 
+    // Where the most recent present() spent its time, in milliseconds. Always
+    // recorded: the cost is five clock reads per frame. gpu_ms stays -1 unless
+    // the probe below is on. The DXGI counters -- the swap chain's own account
+    // of which refresh a present reached -- are read only while
+    // set_present_frame_stats(true) is in force, and are meaningful only when
+    // stats_valid is true.
+    struct PresentTiming {
+        uint64_t serial = 0;          // presents that reached IDXGISwapChain::Present
+        uint32_t interval = 0;        // sync interval of that present
+        double lock_ms = 0.0;         // waiting for the renderer mutex
+        double synth_ms = 0.0;        // 2D->3D passes, CPU side (command submission)
+        double draw_ms = 0.0;         // display quad, CPU side
+        double gpu_ms = -1.0;         // probe only: until the GPU finished this frame
+        double present_ms = 0.0;      // inside IDXGISwapChain::Present
+        bool     stats_valid = false;
+        uint32_t present_count = 0;          // DXGI_FRAME_STATISTICS.PresentCount
+        uint32_t present_refresh_count = 0;  // refresh at which that present showed
+        uint32_t sync_refresh_count = 0;     // refresh of the last vblank sampled
+        int64_t  sync_qpc = 0;               // QueryPerformanceCounter at that vblank
+        uint32_t last_present_count = 0;     // GetLastPresentCount()
+    };
+    PresentTiming present_timing() const;
+    // Diagnostic only, off by default: make present() wait until the GPU has
+    // finished the frame before handing it to DXGI, and report that wait as
+    // gpu_ms. It changes timing, so it must never be left on in normal playback.
+    void set_present_gpu_probe(bool enabled);
+    // Diagnostic only, off by default: read DXGI's frame statistics after each
+    // present (see PresentTiming). It does not change timing.
+    void set_present_frame_stats(bool enabled);
+
     // True if the scRGB HDR color space was accepted by the swapchain/output.
     bool is_hdr() const { return hdr_enabled_; }
 
@@ -329,6 +384,10 @@ private:
     // both the public resize() and the present()-time self-heal so a locked present
     // never re-locks the non-recursive mutex -> deadlock).
     bool resize_backbuffer_locked(uint32_t width, uint32_t height);
+    // Slot geometry (fp_hfill/fp_vfill + slot_fit) for the current mode, source aspect,
+    // output size and picture scale. Caller holds impl_->mtx. Returns true if `cb` changed.
+    bool apply_slot_geometry_locked(void* frame_cb) const;
+    bool picture_scaled() const { return pic_scale_x_ != 1.0f || pic_scale_y_ != 1.0f; }
     bool create_pipeline();                    // shaders, input layout, sampler, cbuffer, vbuffer
     bool ensure_texture(int slot, uint32_t w, uint32_t h, TexFormat fmt);
 
@@ -351,6 +410,8 @@ private:
     int         yuv_matrix_sel_ = 0;           // cbuffer yuv_matrix_sel (mtx-guarded), 0=legacy BT.601
     int         transfer_sel_   = 0;           // cbuffer transfer_sel (mtx-guarded), 0=legacy
     float       aspect_ = 0.0f;                 // C2 display-aspect override, 0=derive (mtx-guarded)
+    float       pic_scale_x_ = 1.0f;            // picture format: horizontal scale (mtx-guarded)
+    float       pic_scale_y_ = 1.0f;            // picture format: vertical scale (mtx-guarded)
     std::string backend_info_;
     std::string last_error_;
 };

@@ -40,6 +40,21 @@ EXTRACT_DEADLINE_S = 3.0
 MAX_PAIR_SCAN = 600
 
 
+def _avcodec_thumbnail_candidates(codec_name):
+    """Narrow codec admission for the independent thumbnail source."""
+    codec = str(codec_name or '').strip().lower()
+    if codec in ('hevc', 'h264', 'vc1', 'mpeg2video'):
+        return (codec,)
+    return ('hevc',)
+
+
+def _normalized_avcodec_pts_ms(pts_ms, timeline_origin_ms=0.0):
+    """Convert a raw container PTS to the player's zero-based movie domain."""
+    if pts_ms is None or float(pts_ms) < 0.0:
+        return None
+    return max(0.0, float(pts_ms) - max(0.0, float(timeline_origin_ms or 0.0)))
+
+
 def planes_to_qimage_320(y, u, v, layout=None, half=False):
     """Downscale numpy Y/U/V planes (I420 layout) to a 320x180 RGB QImage,
     PRESERVING the display aspect ratio (letterboxed with black bars inside the
@@ -135,6 +150,7 @@ class ThumbnailService(QThread):
         self._filepath = None
         self._duration_s = 0.0
         self._mode = 'off'              # 'edge264' | 'avcodec' | 'off'
+        self._codec_name = None         # codec admitted by the avcodec preview path
         self._optical = False
         self._layout = None             # 'sbs' | 'tab' | None
         self._half = False              # half-packed (HSBS/HTAB) → un-squeeze aspect
@@ -150,14 +166,18 @@ class ThumbnailService(QThread):
         self._arm_logged = False        # one [THUMB] armed log per configure
 
     # ---- GUI-thread API -----------------------------------------------
-    def configure(self, filepath, duration_s, mode, optical=False, layout=None, half=False):
+    def configure(self, filepath, duration_s, mode, optical=False, layout=None,
+                  half=False, codec_name=None):
         with self._lock:
-            if filepath != self._filepath:
+            normalized_codec = str(codec_name or '').strip().lower() or None
+            if (filepath != self._filepath or mode != self._mode
+                    or normalized_codec != self._codec_name):
                 self._close_pipeline_locked()
                 self._blacklist.clear()
             self._filepath = filepath
             self._duration_s = float(duration_s or 0.0)
             self._mode = mode
+            self._codec_name = normalized_codec
             self._optical = bool(optical)
             self._layout = layout        # 'sbs' | 'tab' | None (single-eye crop)
             self._half = bool(half)      # half-packed source → un-squeeze aspect
@@ -352,14 +372,14 @@ class ThumbnailService(QThread):
         self._headers_fed = False
 
     def _open_hevc(self):
-        """Open ONE software LavfHevcSource for the armed HEVC file, kept alive
+        """Open ONE software LavfHevcSource for the armed avcodec file, kept alive
         across extractions (like the edge264 session). SW only (allow_hw=False):
         hover thumbnails are sporadic single frames — a D3D11VA device per hover
         is pure overhead. Created + used + closed on THIS worker thread only."""
         if self._hevc_source is not None:
             return True
         with self._lock:
-            filepath = self._filepath
+            filepath, codec_name = self._filepath, self._codec_name
         if not filepath:
             return False
         try:
@@ -367,11 +387,12 @@ class ThumbnailService(QThread):
         except Exception as e:
             logger.info(f"[THUMB] lavf_hevc_source unavailable: {e}")
             return False
-        src = LavfHevcSource()
+        src = LavfHevcSource(
+            accepted_codecs=_avcodec_thumbnail_candidates(codec_name))
         try:
             mi = src.open(filepath, allow_hw=False)
         except Exception as e:
-            logger.info(f"[THUMB] HEVC open raised: {e}")
+            logger.info(f"[THUMB] avcodec open raised: {e}")
             try:
                 src.close()
             except Exception:
@@ -382,7 +403,7 @@ class ThumbnailService(QThread):
                 src.close()
             except Exception:
                 pass
-            logger.info(f"[THUMB] HEVC open refused (out of scope): {filepath}")
+            logger.info(f"[THUMB] avcodec open refused (out of scope): {filepath}")
             return False
         with self._lock:
             self._hevc_source = src
@@ -417,10 +438,13 @@ class ThumbnailService(QThread):
         img = planes_to_qimage_320(y, u, v, layout, half)   # same crop + I420->RGB as edge264
         if img is None:
             return None
-        # Snap target: the frame's own container PTS (post-BACKWARD-seek this is
-        # the keyframe a click-seek would also land on). +10ms rounding safety so
-        # the seek resolves at-or-after this entry (mirrors the edge264 path).
-        snap_s = (float(pts_ms) / 1000.0) if pts_ms is not None and pts_ms >= 0 else float(t_seconds)
+        # Snap target in the PLAYER'S zero-based domain. Raw M2TS can begin at
+        # PTS=600 s; exposing that absolute PTS would turn a 120 s thumbnail
+        # click into a 720 s playback seek.
+        normalized_pts_ms = _normalized_avcodec_pts_ms(
+            pts_ms, getattr(src, '_timeline_origin_ms', 0.0))
+        snap_s = (normalized_pts_ms / 1000.0
+                  if normalized_pts_ms is not None else float(t_seconds))
         snap_s += 0.010
         return (img, snap_s)
 

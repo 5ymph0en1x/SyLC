@@ -14,10 +14,16 @@ Texture2D<float> SrcV : register(t2);
 // texture bandwidth of every warp probe.
 Texture2D<float2> Geometry : register(t3);
 // Optional precomputed human matte (MatAnyone/MatAnyone 2 prototype). R is
-// alpha; G is the CPU-computed horizontal distance to its nearest boundary in
-// matte pixels, capped at 255. The distance field turns the many multi-scale
-// alpha probes of the first prototype into one texture fetch.
-Texture2D<float2> HumanMatte : register(t4);
+// alpha; G is the CPU-computed horizontal distance to the nearest boundary of
+// the HUMAN SUPPORT (effective alpha > 4), in matte pixels and capped at 255.
+// Fractional alpha is deliberately not a boundary seed: a broad translucent
+// hair region inside a close-up remains coverage, not a second silhouette.
+// B retains current-frame registration reliability. A is the effective
+// coverage R*B computed on the CPU from the SAME samples that seed G. Keeping
+// raw coverage, support distance, reliability and trusted coverage in four
+// independent fields prevents confidence/mode changes from silently changing
+// the geometric meaning of alpha.
+Texture2D<float4> HumanMatte : register(t4);
 // Round 5a — temporal background plate (grid resolution). RGB = flow-
 // transported background YUV in SOURCE plane space (sampled raw from
 // SrcY/U/V, so exact colors — no round trip through the prep RGB transform);
@@ -66,7 +72,9 @@ cbuffer SynthCB : register(b0) {
     int lookahead_fill;      // c6.x  future evidence valid for this exact PTS
     float lookahead_min_conf;// c6.y  conservative acceptance knee
     float lookahead_strength;// c6.z  maximum reveal blend
-    float _pad6;             // c6.w
+    float matte_geometry_policy; // c6.w  2 = independent + close-up coherence;
+                                 //       1 = independent, limiter off (A/B);
+                                 //       0 = legacy screen-plane crush (A/B)
 };
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -116,29 +124,43 @@ float2 depth_to_source_uv(float2 uv) {
 
 float human_alpha(float2 uv) {
     if (matte_mode == 0 || !in_active_content(uv)) return 0.0;
+    return HumanMatte.SampleLevel(linSmp, saturate(uv), 0).a;
+}
+
+float human_raw_alpha(float2 uv) {
+    if (matte_mode == 0 || !in_active_content(uv)) return 0.0;
     return HumanMatte.SampleLevel(linSmp, saturate(uv), 0).r;
 }
 
-// Fractional coverage catches soft hair/fur/cloth pixels; the symmetric
-// gradient also catches a binary matte after bilinear resampling. This is a
-// narrow ownership signal, not a blanket "all humans are flat" mask.
+float human_reliability(float2 uv) {
+    if (matte_mode == 0 || !in_active_content(uv)) return 0.0;
+    return HumanMatte.SampleLevel(linSmp, saturate(uv), 0).b;
+}
+
+// Fractional coverage strengthens a real soft silhouette, but it is gated by
+// the independent support-distance field. It can no longer turn a broad
+// translucent hair/veil region inside the person into a blanket contour.
+// The proximity term also catches a binary matte after bilinear resampling.
 float human_boundary_score(float2 uv) {
     if (matte_mode == 0 || !in_active_content(uv)) return 0.0;
-    float2 matte = HumanMatte.SampleLevel(linSmp, saturate(uv), 0);
-    float a = matte.r;
+    float4 matte = HumanMatte.SampleLevel(linSmp, saturate(uv), 0);
+    float a = matte.a;
     float distance_px = matte.g * 255.0;
-    float wide_px = matte_mode >= 2 ? 7.0 : 4.5;
+    // Geometry/ownership support is mode-invariant. `guard` versus `contour`
+    // may choose a reconstruction policy, but it must never move a binocular
+    // point when tracker confidence crosses a scalar threshold.
+    float wide_px = 7.0;
     // Horizontal inverse mapping may skip the literal alpha transition by up
     // to half the user's disparity budget. Scale that reach into the matte's
     // own pixels so full- and half-resolution mattes behave identically.
     float reach_px = max(
         wide_px,
-        (matte_mode >= 2 ? 0.60 : 0.53) * max_disp /
+        0.60 * max_disp /
             max(matte_texel.x, 1e-6));
     float fractional = 4.0 * a * (1.0 - a);
     float proximity = 1.0 - smoothstep(
         max(0.0, 0.72 * reach_px), reach_px + 1.5, distance_px);
-    return saturate(max(fractional, 0.86 * proximity));
+    return saturate(proximity * max(fractional, 0.86));
 }
 
 float effective_nearness(float2 geometry) {
@@ -241,7 +263,7 @@ float guided_nearness(float2 uv) {
             // Alpha is an explicit layer-ownership observation. It therefore
             // rejects opposite-side depth taps more strongly than luma, whose
             // contrast may be weak or misleading at hair and fuzzy clothing.
-            float matte_reject = matte_mode >= 2 ? 13.0 : 8.0;
+            const float matte_reject = 10.5;
             float w = spatial * exp2(
                 -edge_strength * dl - 16.0 * dd - matte_reject * dm);
             sum += w * nq;
@@ -254,7 +276,7 @@ float guided_nearness(float2 uv) {
             // surface tie break prevents the background from cutting a bright
             // hole into a foreground hair/hand. A real luma match (>~1 code
             // value) still dominates this deliberately small bias.
-            float score = dl + (matte_mode >= 2 ? 0.16 : 0.10) * dm -
+            float score = dl + 0.13 * dm -
                           0.010 * nq +
                           0.0015 * (ox * ox + oy * oy);
             if (score < best_score) {
@@ -335,6 +357,82 @@ float plate_trust(float2 source_uv) {
     return smoothstep(0.30, 0.80, plate_sample(source_uv).a);
 }
 
+// Confidence alone says how often a plate texel was observed, not whether it
+// was really background.  A late/missed matte can permanently memorize a
+// face or a hair edge with confidence=1.  Validate remembered colour against
+// CURRENT visible background beside the hole before using it.  The horizontal
+// +/-8 px bracket deliberately accepts legitimate alternating texture (the
+// striped-background acceptance test) while rejecting an old dark silhouette
+// against a uniform sky.  All deltas are canonical normalized video values so
+// the same thresholds apply to R8, hardware P010 and software 10-bit planes.
+float validated_plate_trust(float2 plate_uv, float2 donor_uv,
+                            float background_dir,
+                            out float4 remembered) {
+    remembered = plate_sample(plate_uv);
+    float trust = plate_trust(plate_uv);
+    if (trust <= 0.001) return 0.0;
+
+    // Walk only DEEPER into the selected background layer.  A symmetric
+    // bracket straddles the foreground at a silhouette, widens the accepted
+    // range with subject colour, and can re-authorize the exact ghost we are
+    // trying to reject.  Two steps still span both phases of an 8 px stripe.
+    float2 dx = float2(background_dir * 8.0 * inv_w, 0.0);
+    float2 uv0 = saturate(donor_uv);
+    float2 uv1 = saturate(donor_uv + dx);
+    float2 uv2 = saturate(donor_uv + 2.0 * dx);
+    float3 c0 = float3(SrcY.SampleLevel(linSmp, uv0, 0),
+                       SrcU.SampleLevel(linSmp, uv0, 0),
+                       SrcV.SampleLevel(linSmp, uv0, 0)) * plane_scale;
+    float3 c1 = float3(SrcY.SampleLevel(linSmp, uv1, 0),
+                       SrcU.SampleLevel(linSmp, uv1, 0),
+                       SrcV.SampleLevel(linSmp, uv1, 0)) * plane_scale;
+    float3 c2 = float3(SrcY.SampleLevel(linSmp, uv2, 0),
+                       SrcU.SampleLevel(linSmp, uv2, 0),
+                       SrcV.SampleLevel(linSmp, uv2, 0)) * plane_scale;
+    float3 prior = remembered.rgb * plane_scale;
+    float y_lo = min(c0.x, min(c1.x, c2.x));
+    float y_hi = max(c0.x, max(c1.x, c2.x));
+    float luma_outside = max(0.0, max(y_lo - prior.x, prior.x - y_hi));
+    float chroma_delta = min(length(prior.yz - c0.yz),
+                         min(length(prior.yz - c1.yz),
+                             length(prior.yz - c2.yz)));
+    // Outside the observed local range, allow only compression-scale noise.
+    // Fourteen 8-bit codes is the hard rejection point: larger residuals are
+    // much more plausibly a remembered subject than unseen background.
+    float luma_agreement = 1.0 - smoothstep(3.0 / 255.0,
+                                           14.0 / 255.0, luma_outside);
+    float chroma_agreement = 1.0 - smoothstep(0.04, 0.14, chroma_delta);
+    // 2026-08-10 — straddle guard (Oblivion 1080p 30:00 motion fringe).
+    // Under depth-edge temporal lag the reveal band can sit a dozen pixels
+    // INSIDE visible foreground: the donor then reads the motion-blurred
+    // fg/bg transition while the deeper rungs read true background, so a
+    // remembered colour "validates" against a bracket that spans two layers
+    // and bright sky is repainted over dark hair at full plate amplitude.
+    // A monotonic ramp across the walk with the remembered colour far from
+    // the donor is that two-layer signature; legitimate alternating texture
+    // reverses direction between the rungs and stays accepted (the striped-
+    // background acceptance is untouched), and a correctly registered hole
+    // has all three samples in one family anyway.  Suppression falls back to
+    // the current-frame stretch donor: strictly stronger use-time
+    // validation, same 14-code hard rule.  temporal_fill mode 2 arms it;
+    // SYLC_SYNTH3D_PLATE_STRADDLE_GUARD=0 keeps legacy mode 1.
+    float straddle_guard = 1.0;
+    if (temporal_fill >= 2) {
+        float rise1 = c1.x - c0.x;
+        float rise2 = c2.x - c1.x;
+        float reversal = rise1 * rise2 < 0.0
+            ? min(abs(rise1), abs(rise2)) : 0.0;
+        float straddle = smoothstep(14.0 / 255.0, 28.0 / 255.0,
+                                    abs(c2.x - c0.x)) *
+                         (1.0 - smoothstep(3.0 / 255.0, 8.0 / 255.0,
+                                           reversal));
+        float remembered_off_donor = smoothstep(
+            3.0 / 255.0, 14.0 / 255.0, abs(prior.x - c0.x));
+        straddle_guard = 1.0 - straddle * remembered_off_donor;
+    }
+    return trust * luma_agreement * chroma_agreement * straddle_guard;
+}
+
 // PS_PlateAccum — grid-resolution ping-pong accumulation. i.uv IS depth-grid
 // space (the RT is the plate). Refresh where the CURRENT texel shows stable,
 // clearly-background content (nearness under the ceiling, safety high — the
@@ -359,6 +457,18 @@ float4 PS_PlateAccum(VSOut i) : SV_Target {
     float bg = (1.0 - smoothstep(plate_ceiling - 0.06, plate_ceiling + 0.04,
                                  geometry.r))
              * smoothstep(0.45, 0.80, geometry.g);
+    // Geometry and safety can both be confidently wrong on hair.  The matte
+    // is an independent ownership field, so any trusted human support plus a
+    // two-matte-texel fringe vetoes acquisition.  This is intentionally an
+    // acquisition rule, not a later confidence tweak: human RGB must never
+    // enter the background memory in the first place.
+    float human = max(human_alpha(src_uv),
+                  max(human_alpha(saturate(src_uv -
+                          float2(2.0 * matte_texel.x, 0.0))),
+                      human_alpha(saturate(src_uv +
+                          float2(2.0 * matte_texel.x, 0.0)))));
+    float human_veto = smoothstep(1.0 / 255.0, 5.0 / 255.0, human);
+    bg *= 1.0 - human_veto;
 
     float refresh = 0.30 * bg;
     float3 color = (carried <= 0.001) ? current
@@ -435,13 +545,95 @@ float project_comfort_disparity(float disparity) {
     return disparity < 0.0 ? -projected : projected;
 }
 
+float scene_disparity_from_geometry(float2 geometry) {
+    float safe_budget = lerp(
+        0.08, 1.0, smoothstep(0.22, 0.88, geometry.g));
+    float artistic = max_disp * safe_budget *
+                     comfortable_depth_offset(geometry.r);
+    return project_comfort_disparity(artistic);
+}
+
+// CINEMA close-up coherence limiter. A large, reliable human support supplies
+// three interior carrier samples along the epipolar axis. Only an already
+// recognized foreground sample whose disparity has collapsed TOWARD zero on
+// the same signed layer may be raised toward that carrier. This is not depth
+// replacement: background/other-layer pixels, small people, COMFORT-strength
+// disparities and the face interior are exact no-ops.
+float apply_human_closeup_coherence(float2 uv, float disparity) {
+    if (matte_mode == 0 || matte_geometry_policy < 1.5 ||
+        abs(disparity) <= 0.0025)
+        return disparity;
+    float alpha = human_alpha(uv);
+    if (alpha <= 0.40) return disparity;
+    float boundary = human_boundary_score(uv);
+    if (boundary <= 0.04) return disparity;
+
+    // Direction of increasing reliable coverage = toward the human interior.
+    // Fractions are normalized image width: 24/48/72 px on the 1920 reference
+    // and scale with display geometry rather than inference/matte resolution.
+    float direction_probe = 0.003125;
+    float left_alpha = human_alpha(saturate(
+        uv - float2(direction_probe, 0.0)));
+    float right_alpha = human_alpha(saturate(
+        uv + float2(direction_probe, 0.0)));
+    float direction = right_alpha > left_alpha ? 1.0 : -1.0;
+    float2 q1 = saturate(uv + float2(direction * 0.0125, 0.0));
+    float2 q2 = saturate(uv + float2(direction * 0.0250, 0.0));
+    float2 q3 = saturate(uv + float2(direction * 0.0375, 0.0));
+    float support = min(human_alpha(q2), human_alpha(q3));
+    float closeup = smoothstep(0.74, 0.92, support);
+    if (closeup <= 0.001) return disparity;
+
+    float2 g1 = Geometry.SampleLevel(
+        linSmp, saturate(source_to_depth_uv(q1)), 0);
+    float2 g2 = Geometry.SampleLevel(
+        linSmp, saturate(source_to_depth_uv(q2)), 0);
+    float2 g3 = Geometry.SampleLevel(
+        linSmp, saturate(source_to_depth_uv(q3)), 0);
+    float carrier = median3(scene_disparity_from_geometry(g1),
+                            scene_disparity_from_geometry(g2),
+                            scene_disparity_from_geometry(g3));
+    float carrier_magnitude = abs(carrier);
+    float strength_gate = smoothstep(0.0025, 0.0040, carrier_magnitude);
+    if (strength_gate <= 0.001 || disparity * carrier <= 0.0 ||
+        abs(disparity) >= carrier_magnitude)
+        return disparity;
+
+    // Do not promote an unrelated/background solution merely because alpha
+    // overlaps it. The current point must already carry at least 18% of the
+    // interior disparity; full trust is reached at 42%.
+    float ratio = abs(disparity) / max(carrier_magnitude, 1e-6);
+    float same_layer = smoothstep(0.18, 0.42, ratio);
+    float foreground = smoothstep(0.58, 0.88, alpha);
+    float gate = saturate(
+        boundary * foreground * closeup * strength_gate * same_layer);
+    // Maximum local carrier/fringe separation: 0.055% of image width
+    // (~1.06 px at 1920), independent of source resolution.
+    float target_magnitude = max(0.0, carrier_magnitude - 0.00055);
+    float limited = (carrier < 0.0 ? -1.0 : 1.0) *
+                    max(abs(disparity), target_magnitude);
+    return lerp(disparity, limited, gate);
+}
+
+// 2026-08-10 — matte/geometry separation, second ruling after proof on piece.
+// A human matte is a COVERAGE/OWNERSHIP observation, not a depth measurement.
+// Multiplying disparity by its boundary score moved still-valid foreground
+// samples toward zero parallax. On Oblivion 05:25 the measured foreground
+// fringe fell from 8.26 px to 1.22 px while the face core stayed at 10.66 px:
+// a binocular disparity cliff inside the head. Anchoring that collapse to a
+// local rear layer fixed ordering but retained the cliff, so it could not fix
+// accommodation. Production therefore computes disparity exclusively from
+// the stabilized geometry and its independent stereo-safety field. The matte
+// remains active in guided layer ownership, fill veto and alpha-aware
+// reconstruction. `matte_geometry_policy == 0` retains the old crush only
+// for a strict process-isolated A/B; it is never the production default.
 float disp_for_nearness(float2 uv, float nearness) {
     float safety = stereo_safety(uv);
     float boundary = 0.0;
-    if (matte_mode != 0) {
+    if (matte_mode != 0 && matte_geometry_policy < 0.5) {
         boundary = human_boundary_score(uv);
-        // Compute proximity once and reuse it for both the established safety
-        // response and the explicit human-contour disparity budget.
+        // Legacy rollback: mode-dependent screen-plane budget crush. Kept in
+        // one branch so the real-clip proof can reproduce the rejected path.
         float floor_scale = matte_mode >= 2 ? 0.035 : 0.24;
         safety *= lerp(1.0, floor_scale, boundary);
     }
@@ -451,13 +643,14 @@ float disp_for_nearness(float2 uv, float nearness) {
     const float safe_budget = lerp(
         0.08, 1.0, smoothstep(0.22, 0.88, safety));
     float matte_budget = 1.0;
-    if (matte_mode != 0) {
+    if (matte_mode != 0 && matte_geometry_policy < 0.5) {
         matte_budget = lerp(
             1.0, matte_mode >= 2 ? 0.08 : 0.36, boundary);
     }
     float artistic = max_disp * safe_budget * matte_budget *
                      comfortable_depth_offset(nearness);
-    return project_comfort_disparity(artistic);
+    return apply_human_closeup_coherence(
+        uv, project_comfort_disparity(artistic));
 }
 
 float disp_at(float2 uv) {
@@ -473,7 +666,63 @@ struct WarpInfo {
     float nearness;
     float background_dir;
     float matte_boundary;
+    float donor_stretch; // source-px advance per destination px of the donor
+                         // field (0.5 in the wide-occluder mirror, else 1);
+                         // the reconstruction taps scale with it so the deep
+                         // taps stay proportional to the local stretch
 };
+
+// Depth and image silhouettes are not perfectly registered.  In the wide
+// da-Vinci-zone case the depth-derived reveal boundary can therefore be a few
+// source pixels inside visible foreground: stretching that sample vertically
+// copies forehead/cheek/mouth fragments into one eye (Oblivion 1080p 06:09).
+//
+// Validate only against the already-selected side, progressively DEEPER into
+// that rear layer.  A smooth background yields three agreeing samples; an
+// anchor which lies outside their luma/chroma family is then advanced by at
+// most six luma pixels.  Textured/striped backgrounds deliberately disable
+// the move through their large deep-sample spread, preserving phase/detail.
+// A true thin-occluder analytic preimage already samples that same rear family
+// and is therefore an exact no-op; calling this for both donor families also
+// catches a wide skin band misclassified as analytic by depth alone.
+float sanitize_wide_background_x(float source_x, float source_y,
+                                 float background_dir) {
+    float2 step_uv = float2(background_dir * inv_w, 0.0);
+    float2 uv0 = float2(source_x, source_y);
+    float2 uv6 = saturate(uv0 + 6.0 * step_uv);
+    float2 uv10 = saturate(uv0 + 10.0 * step_uv);
+    float2 uv14 = saturate(uv0 + 14.0 * step_uv);
+
+    float y0 = SrcY.SampleLevel(linSmp, uv0, 0) * plane_scale;
+    float y6 = SrcY.SampleLevel(linSmp, uv6, 0) * plane_scale;
+    float y10 = SrcY.SampleLevel(linSmp, uv10, 0) * plane_scale;
+    float y14 = SrcY.SampleLevel(linSmp, uv14, 0) * plane_scale;
+    float y_lo = min(y6, min(y10, y14));
+    float y_hi = max(y6, max(y10, y14));
+    float y_spread = y_hi - y_lo;
+    float y_outside = max(0.0, max(y_lo - y0, y0 - y_hi));
+    float y_gate = (1.0 - smoothstep(6.0 / 255.0, 12.0 / 255.0,
+                                     y_spread)) *
+                   smoothstep(10.0 / 255.0, 24.0 / 255.0, y_outside);
+
+    float2 c0 = float2(SrcU.SampleLevel(linSmp, uv0, 0),
+                       SrcV.SampleLevel(linSmp, uv0, 0)) * plane_scale;
+    float2 c6 = float2(SrcU.SampleLevel(linSmp, uv6, 0),
+                       SrcV.SampleLevel(linSmp, uv6, 0)) * plane_scale;
+    float2 c10 = float2(SrcU.SampleLevel(linSmp, uv10, 0),
+                        SrcV.SampleLevel(linSmp, uv10, 0)) * plane_scale;
+    float2 c14 = float2(SrcU.SampleLevel(linSmp, uv14, 0),
+                        SrcV.SampleLevel(linSmp, uv14, 0)) * plane_scale;
+    float c_spread = max(length(c6 - c10),
+                     max(length(c6 - c14), length(c10 - c14)));
+    float c_outside = min(length(c0 - c6),
+                      min(length(c0 - c10), length(c0 - c14)));
+    float c_gate = (1.0 - smoothstep(0.025, 0.070, c_spread)) *
+                   smoothstep(0.035, 0.100, c_outside);
+
+    float guard = saturate(max(y_gate, c_gate));
+    return saturate(source_x + background_dir * 6.0 * inv_w * guard);
+}
 
 // Backward DIBR: find src x solving x_s = x_d - eyeSign * disp(x_s)/2.
 // eyeSign follows the subtitle convention (VERIFY in Task 5): +1 = left eye.
@@ -574,6 +823,83 @@ WarpInfo warp_info(float2 uvd, float eyeSign) {
         chosen_background_n = right_n;
         layer_evidence = right_evidence;
     }
+    // 2026-08-10 — analytic background preimage, THIN-occluder case. For a
+    // wide occluder the revealed layer's preimage lies UNDER the foreground in
+    // the mono source (a true da Vinci zone: unrecoverable content), so the
+    // nearness guard below rejects it and the boundary-anchored donor takes
+    // over. For a filament thinner than the eye's half-disparity step — hair,
+    // wires, the hardest rivalry cases — the preimage lands on REAL visible
+    // background beyond the occluder: x_s = x_d - eyeSign*disp(rear layer)/2
+    // then feeds the fill with the actual revealed strip instead of a
+    // phase-shifted probe copy, and the guard accepts it.
+    float donor_stretch = 1.0;
+    if (layer_evidence > 0.01) {
+        // 2026-08-10 — boundary-anchored disocclusion donor. Locate the reveal
+        // boundary first; both donor families below anchor against it so
+        // exactly one wins per pixel and they agree where they hand off.
+        //
+        // base_x is NOT a reliable near-side bracket end: inside the band the
+        // fixed-point iteration oscillates between the two layers and its
+        // parity leaves base_x on the far side for destinations short of the
+        // boundary (measured). Bracket from the coarse-probe geometry instead:
+        // the opposite coarse probe is on the occluder for every band
+        // destination, and front_n is the local front layer whichever side
+        // base_x landed on.
+        float near_x = saturate(uvd.x - background_dir * 0.25 * probe);
+        float far_x = background_x;
+        // The upsampled nearness transition is several pixels wide and, under
+        // depth/luma misregistration, its middle can still sit on foreground
+        // LUMA (measured: 0.54 fg leak at 1-cell shift with a midpoint
+        // threshold). Anchor at the far end of the transition instead — 15%
+        // above the background level, plus half a grid texel to clear the
+        // tail — the first column that actually reads as background.
+        float nearness_knee = lerp(chosen_background_n, front_n, 0.15);
+        [unroll] for (int b = 0; b < 5; ++b) {
+            float mid_x = 0.5 * (near_x + far_x);
+            if (guided_nearness(float2(mid_x, uvd.y)) > nearness_knee)
+                near_x = mid_x;
+            else
+                far_x = mid_x;
+        }
+        float reveal_x = saturate(
+            far_x + background_dir * 0.5 * depth_texel.x);
+
+        // THIN-occluder analytic preimage: for a filament thinner than the
+        // eye's half-disparity step the preimage lands on REAL visible
+        // background beyond the occluder and is exact. The boundary check is
+        // what keeps it out of a WIDE band's interior, where the same formula
+        // lands in the nearness transition zone (possibly foreground luma
+        // under misregistration — measured leak) and used to interleave with
+        // the probe donor.
+        bool analytic_preimage = false;
+        float bg_disp = disp_for_nearness(
+            float2(background_x, uvd.y), chosen_background_n);
+        float analytic_x = saturate(uvd.x - eyeSign * 0.5 * bg_disp);
+        float analytic_n = guided_nearness(float2(analytic_x, uvd.y));
+        if (abs(analytic_n - chosen_background_n) < 0.08 &&
+            background_dir * (analytic_x - reveal_x) >= 0.0) {
+            background_x = analytic_x;
+            analytic_preimage = true;
+        }
+
+        // WIDE-occluder case (a true da Vinci zone: the occluded truth is
+        // unrecoverable, so the criterion is ecological validity). Project the
+        // reveal boundary to the destination o where visible background
+        // begins, then mirror the destination's distance to o back into the
+        // visible strip at half scale: donor -> boundary as uvd.x -> o
+        // (no seam), a bounded 2:1 stretch of real adjacent background, and
+        // the donor never crosses toward the foreground.
+        if (!analytic_preimage) {
+            float reveal_dest = reveal_x + eyeSign * 0.5 * disp_for_nearness(
+                float2(reveal_x, uvd.y), chosen_background_n);
+            float into_bg = 0.5 * (reveal_dest - uvd.x) * background_dir;
+            background_x = saturate(
+                reveal_x + background_dir * max(0.0, into_bg));
+            donor_stretch = 0.5;
+        }
+        background_x = sanitize_wide_background_x(
+            background_x, uvd.y, background_dir);
+    }
 
     // Gradient-aware parallax visibility. The forward map is
     // xd(xs)=xs+eyeSign*disp(xs)/2. Its Jacobian expands above 1 in
@@ -613,8 +939,10 @@ WarpInfo warp_info(float2 uvd, float eyeSign) {
         // still allowed behind the moving person.
         float visible_human = max(alpha, boundary) *
             (1.0 - smoothstep(1.5 * inv_w, 5.0 * inv_w, visible_error));
-        float veto = matte_mode >= 2 ? 0.985 : 0.90;
-        fill *= 1.0 - veto * visible_human;
+        // Local reliability is already folded into human_alpha (matte A).
+        // Keep this ownership decision independent of the scalar guard/
+        // contour mode so a confidence threshold cannot toggle either eye.
+        fill *= 1.0 - 0.985 * visible_human;
     }
     // Four-to-eight-pixel feather in disparity space: the Jacobian supplies
     // accurate localization while this soft knee prevents a binary seam.
@@ -631,6 +959,7 @@ WarpInfo warp_info(float2 uvd, float eyeSign) {
     o.nearness = guided_nearness(o.uv);
     o.background_dir = background_dir;
     o.matte_boundary = human_boundary_score(o.base_uv);
+    o.donor_stretch = donor_stretch;
     return o;
 }
 
@@ -730,39 +1059,49 @@ float4 lookahead_candidate(WarpInfo w, float3 donor_yuv) {
 float reconstruct_luma(WarpInfo w) {
     float primary = SrcY.SampleLevel(linSmp, w.base_uv, 0);
     float background = primary;
-    float2 step_uv = float2(w.background_dir * inv_w, 0.0);
+    float2 step_uv = float2(
+        w.background_dir * w.donor_stretch * inv_w, 0.0);
     if (w.fill > 0.001) {
         background =
-            0.58 * SrcY.SampleLevel(linSmp, w.background_uv, 0) +
-            0.28 * SrcY.SampleLevel(linSmp,
-                saturate(w.background_uv + 1.5 * step_uv), 0) +
+            0.80 * SrcY.SampleLevel(linSmp, w.background_uv, 0) +
             0.14 * SrcY.SampleLevel(linSmp,
+                saturate(w.background_uv + 1.5 * step_uv), 0) +
+            0.06 * SrcY.SampleLevel(linSmp,
                 saturate(w.background_uv + 3.5 * step_uv), 0);
-    }
-    // Round 5a: a trusted temporal plate replaces the stretch estimate with
-    // background that was actually SEEN — the fill weight itself and every
-    // veto upstream (fine structures, human contour) remain untouched.
-    if (w.fill > 0.001) {
-        float trust = plate_trust(w.destination_uv);
-        if (trust > 0.001)
-            background = lerp(background,
-                              plate_sample(w.destination_uv).r, trust);
     }
     if (w.fill > 0.001) {
         float3 donor = float3(
             SrcY.SampleLevel(linSmp, w.background_uv, 0),
             SrcU.SampleLevel(linSmp, w.background_uv, 0),
             SrcV.SampleLevel(linSmp, w.background_uv, 0));
+        // A trusted and photometrically compatible temporal plate replaces
+        // stretch with background that was actually seen.  Compatibility is
+        // mandatory because confidence cannot expose late matte failures.
+        float4 remembered;
+        float trust = validated_plate_trust(
+            w.destination_uv, w.background_uv, w.background_dir, remembered);
+        if (trust > 0.001)
+            background = lerp(background, remembered.r, trust);
         float4 reveal = lookahead_candidate(w, donor);
         background = lerp(background, reveal.x, reveal.a);
     }
     float historical = lerp(primary, background, w.fill);
-    if (matte_mode < 2 || w.matte_boundary <= 0.001) return historical;
+    // max_disp=0 is the renderer's transactional shot-boundary gate.  It must
+    // be an exact image no-op even if a recurrent matte from shot A is still
+    // bound while shot B reaches T0.
+    if (max_disp <= 1e-6 || matte_mode < 2 ||
+        w.matte_boundary <= 0.001) return historical;
 
-    float alpha = human_alpha(w.base_uv);
+    float alpha = human_raw_alpha(w.base_uv);
+    float reliability = human_reliability(w.base_uv);
     float fractional = smoothstep(0.015, 0.22, alpha) *
                        (1.0 - smoothstep(0.82, 0.995, alpha));
-    float blend = w.matte_boundary * fractional;
+    // Foreground recovery is ill-conditioned at low alpha.  Also require the
+    // two independently estimated backgrounds to agree before decomposing a
+    // hair pixel; otherwise ordinary matte registration error becomes a dark
+    // or bright binocular outline.
+    float conditioning = smoothstep(0.08, 0.30, alpha);
+    float blend = w.matte_boundary * fractional * reliability * conditioning;
     if (blend <= 0.001) return historical;
 
     float dir = matte_background_direction(w.base_uv, w.background_dir);
@@ -770,12 +1109,25 @@ float reconstruct_luma(WarpInfo w) {
         w.base_uv, dir, background);
     float destination_bg = estimate_matte_background_luma(
         w.destination_uv, dir, background);
+    float bg_delta = abs(source_bg - destination_bg) * plane_scale;
+    float bg_agreement = 1.0 - smoothstep(6.0 / 255.0,
+                                         24.0 / 255.0, bg_delta);
+    blend *= bg_agreement;
+    if (blend <= 0.001) return historical;
     float channel_max = 1.0 / max(plane_scale, 1.0);
     float foreground = clamp(
         (primary - (1.0 - alpha) * source_bg) / max(alpha, 0.06),
         0.0, channel_max);
     float layered = lerp(destination_bg, foreground, alpha);
     layered = lerp(layered, background, w.fill);
+    // Last line of defence: regardless of matte/model failure, alpha-aware
+    // contour work cannot draw more than 2..8 canonical 8-bit luma codes over
+    // the established reconstruction.  Divide by plane_scale so P010 and the
+    // software 10-bit upload obey exactly the same perceptual budget.
+    float halo_limit = (2.0 + 6.0 * smoothstep(0.10, 0.80, alpha)) /
+                       (255.0 * max(plane_scale, 1.0));
+    layered = clamp(layered, historical - halo_limit,
+                    historical + halo_limit);
     return lerp(historical, layered, blend);
 }
 
@@ -786,45 +1138,47 @@ float2 reconstruct_chroma(WarpInfo w) {
     float2 background = primary;
     // One chroma texel spans two luma texels in 4:2:0, but UV coordinates are
     // normalized identically. Move deeper into the chosen background layer.
-    float2 step_uv = float2(w.background_dir * 2.0 * inv_w, 0.0);
+    float2 step_uv = float2(
+        w.background_dir * w.donor_stretch * 2.0 * inv_w, 0.0);
     if (w.fill > 0.001) {
         background =
-            0.58 * float2(
+            0.80 * float2(
                 SrcU.SampleLevel(linSmp, w.background_uv, 0),
                 SrcV.SampleLevel(linSmp, w.background_uv, 0)) +
-            0.28 * float2(
+            0.14 * float2(
                 SrcU.SampleLevel(linSmp,
                     saturate(w.background_uv + 1.0 * step_uv), 0),
                 SrcV.SampleLevel(linSmp,
                     saturate(w.background_uv + 1.0 * step_uv), 0)) +
-            0.14 * float2(
+            0.06 * float2(
                 SrcU.SampleLevel(linSmp,
                     saturate(w.background_uv + 2.0 * step_uv), 0),
                 SrcV.SampleLevel(linSmp,
                     saturate(w.background_uv + 2.0 * step_uv), 0));
-    }
-    // Round 5a: same plate substitution as the luma pass (channels G/B).
-    if (w.fill > 0.001) {
-        float trust = plate_trust(w.destination_uv);
-        if (trust > 0.001)
-            background = lerp(background,
-                              plate_sample(w.destination_uv).gb, trust);
     }
     if (w.fill > 0.001) {
         float3 donor = float3(
             SrcY.SampleLevel(linSmp, w.background_uv, 0),
             SrcU.SampleLevel(linSmp, w.background_uv, 0),
             SrcV.SampleLevel(linSmp, w.background_uv, 0));
+        float4 remembered;
+        float trust = validated_plate_trust(
+            w.destination_uv, w.background_uv, w.background_dir, remembered);
+        if (trust > 0.001)
+            background = lerp(background, remembered.gb, trust);
         float4 reveal = lookahead_candidate(w, donor);
         background = lerp(background, reveal.yz, reveal.a);
     }
     float2 historical = lerp(primary, background, w.fill);
-    if (matte_mode < 2 || w.matte_boundary <= 0.001) return historical;
+    if (max_disp <= 1e-6 || matte_mode < 2 ||
+        w.matte_boundary <= 0.001) return historical;
 
-    float alpha = human_alpha(w.base_uv);
+    float alpha = human_raw_alpha(w.base_uv);
+    float reliability = human_reliability(w.base_uv);
     float fractional = smoothstep(0.015, 0.22, alpha) *
                        (1.0 - smoothstep(0.82, 0.995, alpha));
-    float blend = w.matte_boundary * fractional;
+    float conditioning = smoothstep(0.08, 0.30, alpha);
+    float blend = w.matte_boundary * fractional * reliability * conditioning;
     if (blend <= 0.001) return historical;
 
     float dir = matte_background_direction(w.base_uv, w.background_dir);
@@ -832,12 +1186,21 @@ float2 reconstruct_chroma(WarpInfo w) {
         w.base_uv, dir, background);
     float2 destination_bg = estimate_matte_background_chroma(
         w.destination_uv, dir, background);
+    float bg_delta = length(source_bg - destination_bg) * plane_scale;
+    float bg_agreement = 1.0 - smoothstep(6.0 / 255.0,
+                                         28.0 / 255.0, bg_delta);
+    blend *= bg_agreement;
+    if (blend <= 0.001) return historical;
     float channel_max = 1.0 / max(plane_scale, 1.0);
     float2 foreground = clamp(
         (primary - (1.0 - alpha) * source_bg) / max(alpha, 0.06),
         0.0, channel_max);
     float2 layered = lerp(destination_bg, foreground, alpha);
     layered = lerp(layered, background, w.fill);
+    float halo_limit = (2.0 + 4.0 * smoothstep(0.10, 0.80, alpha)) /
+                       (255.0 * max(plane_scale, 1.0));
+    layered = clamp(layered, historical - halo_limit,
+                    historical + halo_limit);
     return lerp(historical, layered, blend);
 }
 

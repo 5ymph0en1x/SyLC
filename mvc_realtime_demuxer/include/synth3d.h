@@ -59,6 +59,11 @@ struct Synth3DParams {
     bool  comfort_enabled = false;
     float comfort_soft_pct = 0.0f;
     float comfort_hard_pct = 0.0f;
+    // Ruling 2026-08-09: the envelope is CARRIED by the three fields above but
+    // projects disparity only when explicitly requested. Without comfort_apply
+    // the raw v5.2.1c pair stays byte-comparable to the reference and the
+    // status reports comfort=off (the documented "remains bypassed" contract).
+    bool  comfort_apply = false;
     bool  depth_view = false;
     bool  diagnostics = false;    // depth + disocclusion overlay on warped image
     std::wstring model_path, ort_dir;
@@ -87,6 +92,10 @@ public:
     // Attach to (or keep) the process-wide inference service. Session creation is
     // asynchronous; start() never waits for ORT.
     bool start(ID3D11Device* dev, const Synth3DParams& p, std::string& err);
+    // Start-up (lot 4): create the shader objects on `dev` without attaching to
+    // anything, so that the driver has compiled them by the time the conversion
+    // is switched on.  Safe at any time; a live session is left alone.
+    bool prewarm(ID3D11Device* dev, std::string& err);
     void set_params(const Synth3DParams& p);           // strength/convergence/view
     // Per displayed frame, under mtx. src[3] = Y/U/V SRVs of the SOURCE eye,
     // y_w/y_h = luma plane size, c_w/c_h = chroma. Returns false on failure
@@ -145,6 +154,16 @@ public:
                         uint32_t height, size_t count, int mode,
                         const uint8_t* reliability_or_null = nullptr,
                         size_t reliability_count = 0);
+    // The texture layout set_test_matte uploads (4 bytes per texel: alpha,
+    // distance to the human support, local reliability, effective alpha),
+    // computable without a renderer and from any thread.
+    static void pack_human_matte(const uint8_t* alpha, uint32_t width,
+                                 uint32_t height,
+                                 const uint8_t* reliability_or_null,
+                                 uint8_t* out_rgba);
+    // Arm a matte that pack_human_matte already laid out (count = width*height).
+    bool set_packed_matte(const uint8_t* rgba, uint32_t width, uint32_t height,
+                          size_t count, int mode);
     bool read_plane(ID3D11DeviceContext* ctx, int slot,
                     std::vector<uint8_t>& out, uint32_t& w, uint32_t& h,
                     uint32_t& bpp, std::string& err);  // debug staging readback
@@ -191,6 +210,7 @@ private:
     // --- renderer thread only (called under NativeRenderer::Impl::mtx) ----------
     bool ensure_pipeline(std::string& err);            // shaders/sampler/raster/cbuffer
     bool ensure_provenance_shader(std::string& err);   // optional Lab metadata sidecar
+    void prewarm_optional_shaders();                   // the two created late until lot 4
     bool ensure_prep(std::string& err);                // grid prep RT + staging ring
     bool ensure_depth(std::string& err);               // grid RG16_UNORM geometry tex
     bool ensure_matte(std::string& err);               // optional RG8 alpha/distance tex
@@ -212,6 +232,7 @@ private:
                       std::string& err);               // precomputed alpha -> matteTex_
     void set_local_error(const std::string& err);      // renderer-local GPU failure
     void release_depth_grid();                         // drop grid-sized resources only
+    void release_depth_stage();                        // unwind ensure_depth()'s allocations
     void release_gpu();                                // drop every D3D resource
 
     CP<ID3D11Device>          device_;
@@ -307,6 +328,7 @@ private:
     CP<ID3D11ShaderResourceView> provenanceSrv_[2];
     std::unique_ptr<StereoLab>   stereo_lab_;           // additive final pass
     bool                         lab_outputs_valid_ = false;
+    bool                         lab_resources_prepared_ = false;
     ID3D11ShaderResourceView*    out_srv_[kNumOut] = {nullptr, nullptr, nullptr,
                                                       nullptr, nullptr, nullptr};
 
@@ -333,6 +355,7 @@ private:
 
     std::vector<uint16_t> test_geometry_;              // armed packed test bypass (2*grid)
     bool                  test_armed_ = false;
+    std::vector<uint16_t> depth_upload_scratch_;       // RG16 repack, reused per map upload
     std::vector<float>    in_scratch_;                 // readback -> CHW, off-lock
     std::vector<float>    aspect_luma_scratch_;        // full-frame luma from prep alpha
     int                   grid_width_ = SharedDepthService::kDefaultSide;

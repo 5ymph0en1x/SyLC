@@ -97,6 +97,8 @@ public:
             }
             if (it != entries_.end()) {
                 it->second.touch = ++touch_;
+                // A hold has done its job once a renderer owns the service.
+                it->second.held = false;
                 service = it->second.service;
                 std::fprintf(stderr,
                     "[DEPTH-REGISTRY] reuse key=%s client=%llu clients_before=%d\n",
@@ -118,6 +120,83 @@ public:
         }
         if (notify_reaper) cv_.notify_one();
         return service;
+    }
+
+    // Graph hand-over (lot 4): see SharedDepthService::hold_warm().
+    static int warm_state_of(const SharedDepthService& service) {
+        if (service.failed()) return SharedDepthService::kWarmFailed;
+        return service.running() ? SharedDepthService::kWarmRunning
+                                 : SharedDepthService::kWarmLoading;
+    }
+
+    int hold(const std::wstring& key, const Factory& factory) {
+        bool notify_reaper = false;
+        int state = SharedDepthService::kWarmAbsent;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const size_t retired_before = retired_.size();
+            auto it = entries_.find(key);
+            if (it != entries_.end() && it->second.service->failed() &&
+                it->second.service->client_count() == 0) {
+                // Same rule as acquire_attached(): a poisoned idle key is
+                // replaced, never handed out again.
+                std::fprintf(stderr,
+                    "[DEPTH-REGISTRY] retire poisoned key=%s clients=0 "
+                    "entries=%zu (hold)\n",
+                    narrow_key(key).c_str(), entries_.size());
+                retired_.push_back(std::move(it->second.service));
+                entries_.erase(it);
+                it = entries_.end();
+            }
+            if (it == entries_.end()) {
+                std::fprintf(stderr,
+                    "[DEPTH-REGISTRY] CREATE key=%s held entries=%zu\n",
+                    narrow_key(key).c_str(), entries_.size());
+                it = entries_.emplace(key, Entry{factory(), ++touch_}).first;
+            } else {
+                it->second.touch = ++touch_;
+                if (!it->second.held) {
+                    std::fprintf(stderr,
+                        "[DEPTH-REGISTRY] hold key=%s clients=%d\n",
+                        narrow_key(key).c_str(),
+                        it->second.service->client_count());
+                }
+            }
+            // One hold at a time: the bound on what stays loaded is explicit.
+            for (auto& item : entries_)
+                item.second.held = false;
+            it->second.held = true;
+            state = warm_state_of(*it->second.service);
+            trim_idle_locked();
+            notify_reaper = retired_.size() != retired_before;
+        }
+        if (notify_reaper) cv_.notify_one();
+        return state;
+    }
+
+    void release_hold(const std::wstring& key) {
+        bool notify_reaper = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = entries_.find(key);
+            if (it == entries_.end() || !it->second.held) return;
+            it->second.held = false;
+            it->second.touch = ++touch_;
+            std::fprintf(stderr,
+                "[DEPTH-REGISTRY] release hold key=%s clients=%d\n",
+                narrow_key(key).c_str(), it->second.service->client_count());
+            const size_t before = retired_.size();
+            trim_idle_locked();
+            notify_reaper = retired_.size() != before;
+        }
+        if (notify_reaper) cv_.notify_one();
+    }
+
+    int state(const std::wstring& key) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return SharedDepthService::kWarmAbsent;
+        return warm_state_of(*it->second.service);
     }
 
     void client_became_idle(SharedDepthService* service) {
@@ -161,22 +240,33 @@ private:
     struct Entry {
         std::shared_ptr<SharedDepthService> service;
         uint64_t touch = 0;
+        // Kept for a renderer that is about to attach (hold()): never
+        // trimmed, and counted as the warm idle service meanwhile.
+        bool held = false;
     };
 
     void trim_idle_locked() {
         Entry* warmest = nullptr;
         for (auto& item : entries_) {
             Entry& entry = item.second;
-            if (entry.service->client_count() == 0 && !entry.service->failed() &&
+            if (entry.service->client_count() == 0 && !entry.held &&
+                !entry.service->failed() &&
                 (!warmest || entry.touch > warmest->touch)) {
                 warmest = &entry;
             }
         }
 
+        // A held service takes the warm idle slot for as long as nothing is
+        // attached to it: what stays loaded never exceeds the active services
+        // plus one, held or idle, exactly as before holds existed.
         size_t healthy_idle_kept = 0;
+        for (const auto& item : entries_) {
+            if (item.second.held && item.second.service->client_count() == 0)
+                ++healthy_idle_kept;
+        }
         for (auto it = entries_.begin(); it != entries_.end();) {
             Entry& entry = it->second;
-            const bool idle = entry.service->client_count() == 0;
+            const bool idle = entry.service->client_count() == 0 && !entry.held;
             const bool keep_warm = idle && !entry.service->failed() &&
                 &entry == warmest && healthy_idle_kept < kMaxWarmIdleServices;
             if (keep_warm) ++healthy_idle_kept;
@@ -1875,6 +1965,46 @@ void SharedDepthService::detach_and_release(
     service_registry().defer_release(std::move(service));
 }
 
+void SharedDepthService::resolve_grid(int side, int grid_width, int grid_height,
+                                      int& width, int& height) {
+    width = (grid_width > 0 && grid_height > 0)
+        ? grid_width : (side > 0 ? side : kDefaultSide);
+    height = (grid_width > 0 && grid_height > 0) ? grid_height : width;
+}
+
+int SharedDepthService::hold_warm(
+        const std::wstring& model_path, const std::wstring& ort_dir,
+        int width, int height) {
+    if (model_path.empty()) return kWarmAbsent;
+    if (width <= 0) width = kDefaultSide;
+    if (height <= 0) height = width;
+    const std::wstring key = service_key(model_path, ort_dir, width, height);
+    return service_registry().hold(key, [&] {
+        auto service = std::shared_ptr<SharedDepthService>(
+            new SharedDepthService(model_path, ort_dir, width, height));
+        service->start_worker();
+        return service;
+    });
+}
+
+void SharedDepthService::release_warm(
+        const std::wstring& model_path, const std::wstring& ort_dir,
+        int width, int height) {
+    if (width <= 0) width = kDefaultSide;
+    if (height <= 0) height = width;
+    service_registry().release_hold(
+        service_key(model_path, ort_dir, width, height));
+}
+
+int SharedDepthService::warm_state(
+        const std::wstring& model_path, const std::wstring& ort_dir,
+        int width, int height) {
+    if (width <= 0) width = kDefaultSide;
+    if (height <= 0) height = width;
+    return service_registry().state(
+        service_key(model_path, ort_dir, width, height));
+}
+
 void SharedDepthService::debug_registry_stats(
         size_t& services, size_t& active, size_t& idle) {
     service_registry().stats(services, active, idle);
@@ -2435,7 +2565,7 @@ std::string SharedDepthService::status() const {
         for (const MotionHints& hint : hints_)
             if (hint.pts_ms >= 0.0) ++mv_slots;
     }
-    char buf[1536] = {};
+    char buf[1664] = {};   // 1536 + headroom for cut_sup= (2026-08-10)
     // Materialised before the snprintf that consumes it: cut_gap_histogram()
     // takes cut_pts_mtx_, so it must not run inside the argument list where
     // the lock order relative to the other loads would be unspecified.
@@ -2456,7 +2586,7 @@ std::string SharedDepthService::status() const {
         "la_stale=%llu la_seen=%llu gate=%llu "
         "source_ms=%.1f update_ms=%.1f age_ms=%lld clients=%d cuts=%llu "
         "cut_bnd=%llu cut_src=%llu cut_depth=%llu depthres=%.3f "
-        "depthbase=%.3f "
+        "depthbase=%.3f cut_sup=%llu:%llu:%llu "
         "bnd_rec=%llu bnd_mrg=%llu bnd_exp=%llu bnd_late=%llu bnd_carry=%llu "
         "ipipe=%s ipipe_ms=%lld wphase=%s wphase_ms=%lld "
         "taps=%llu busy=%llu rst=%llu:%llu:%llu mrst=%llu mdrop=%llu bnd_twin=%llu bnd_scout=%llu bnd_rs=%llu bnd_rw=%llu bnd_gap=%s mrg_ms=%.0f late_ms=%.0f scene_max=%.3f "
@@ -2521,6 +2651,12 @@ std::string SharedDepthService::status() const {
             cut_depth_.load(std::memory_order_acquire)),
         static_cast<double>(depth_residual_.load(std::memory_order_acquire)),
         static_cast<double>(depth_baseline_.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(
+            cut_suppressed_floor_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            cut_suppressed_conf_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            cut_suppressed_rate_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
             cut_recorded_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
@@ -2603,6 +2739,36 @@ void SharedDepthService::worker_main() {
         std::lock_guard<std::mutex> lk(meta_mtx_);
         provider_ = engine.provider();
         error_.clear();
+    }
+    // Start-up (2D->3D reactivity, lot 4).  The first inference of a freshly
+    // loaded engine is not like the others: 560 to 690 ms measured (TensorRT
+    // and DirectML alike) against 5 to 45 ms from the second one on.  It used
+    // to be spent on the first frame a renderer submitted, after the service
+    // had declared itself running -- which kept the picture in 2D for another
+    // half second after a change of graph.  It is spent here instead, on a
+    // blank frame whose result is discarded: "running" now means that the next
+    // map takes an ordinary inference.  The engine carries nothing from one
+    // call to the next (one session Run each), so the maps that follow are
+    // what they always were.  SYLC_DEPTH_WARMUP=0 restores the previous order.
+    {
+        bool warm_up = true;
+        char* env = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&env, &len, "SYLC_DEPTH_WARMUP") == 0 && env) {
+            if (std::atoi(env) == 0) warm_up = false;
+            std::free(env);
+        }
+        if (warm_up && !stop_.load(std::memory_order_acquire)) {
+            const size_t grid = static_cast<size_t>(width_) * height_;
+            const int views = std::max(1, engine.input_views());
+            std::vector<float> blank(static_cast<size_t>(views) * 3 * grid, 0.0f);
+            std::vector<float> raw(grid, 0.0f);
+            std::vector<float> blank_confidence(grid, 1.0f);
+            // A failure here is met again, and reported, on the first real map.
+            std::string ignored;
+            engine.infer(blank.data(), raw.data(), ignored,
+                         blank_confidence.data());
+        }
     }
     state_.store(State::Running, std::memory_order_release);
 
@@ -2751,6 +2917,20 @@ void SharedDepthService::worker_main() {
         size_t len = 0;
         if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DEPTHCUT_ADAPT") == 0 && env) {
             if (env[0] == '0') stabilizer.cut_baseline_gain = 0.0f;
+            std::free(env);
+        }
+    }
+    {
+        // SYLC_SYNTH3D_DEPTHCUT_STORM=0 restores the pre-2026-08-10 depth-cut
+        // gate exactly (no baseline floor, no confidence qualifier, no
+        // refractory, cut frames excluded from the baseline EMA). Rationale:
+        // measured cut_depth storms -- 277 in 15 min, 40 in 11 s at 02:38:49
+        // on 2026-08-10 -- each one a mid-shot geometry teleport and a matting
+        // epoch reset. See cut_storm_hardening in depth_stabilizer.h.
+        char* env = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DEPTHCUT_STORM") == 0 && env) {
+            if (env[0] == '0') stabilizer.cut_storm_hardening = false;
             std::free(env);
         }
     }
@@ -3063,6 +3243,15 @@ void SharedDepthService::worker_main() {
                               std::memory_order_release);
         depth_residual_.store(detected_depth_residual,
                               std::memory_order_release);
+        // Storm-hardening suppressions (cumulative in the stabilizer, one
+        // relaxed store per map): cut_sup= in the [2D3D] line. A suppressed
+        // depth cut is never silent.
+        cut_suppressed_floor_.store(stabilizer.cut_suppressed_floor(),
+                                    std::memory_order_relaxed);
+        cut_suppressed_conf_.store(stabilizer.cut_suppressed_conf(),
+                                   std::memory_order_relaxed);
+        cut_suppressed_rate_.store(stabilizer.cut_suppressed_rate(),
+                                   std::memory_order_relaxed);
         stab_ms_accum += std::chrono::duration<double, std::milli>(
             Clock::now() - stab_start).count();
         step_ms_accum += std::chrono::duration<double, std::milli>(

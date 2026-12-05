@@ -9,7 +9,7 @@
 
 *Stereoscopic 3D Blu-ray (MVC) playback, decoded from scratch, rendered in native HDR — given to the community, no strings attached.*
 
-![Version](https://img.shields.io/badge/version-5.3.1-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-5.5.0-1f6feb?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-free%20%26%20open--source-2ea44f?style=for-the-badge)
@@ -141,7 +141,7 @@ Months of work hide inside a few one-line fixes. A taste:
 - **The 4K film that converted faster than the 1080p one.** A 4K HEVC master hit 24 depth maps per second; the *same film* in 1080p H.264 managed 19.5. Same inference grid, same engine — and the 1080p file's GPU inference was measured **2.3× faster** (9 ms vs 21 ms). A component that is faster inside a system that is slower is never a throughput problem; it is a *phase* problem. The depth engine turned out to be idle-waiting 45 % of every cycle: the readback copy it needs was being issued but **not submitted** — a 1080p frame carries so little GPU work that the driver never accumulated enough to flush its command buffer on its own, so the copy was still unreadable a whole frame later, no work was handed to the engine at all, and it lost 41.7 ms. On the 4K path the heavy per-frame work flushed it implicitly, which is precisely why the *harder* file never missed. One `Flush()` after the copy: stalled hand-offs went from 436 in 1991 to **1**, and the cycle locked to 41.7 ms.
 - **The cut that tore one frame, every time.** Every shot change produced a single wavy, "gravitational-lensing" frame. The cut *detection* was never at fault — it is reliable — and every piece of temporal state (flow, plate, EMA, history) was correctly re-primed. The culprit was the **advisory** that carries the news: it was refreshed by a **10 Hz** timer while frames present at **24 fps**, so it stayed frozen for up to 100 ms. On the first frame of a new shot it still read "a cut is coming in +δ ms" — so the renderer re-opened up to 55 % of the disparity budget and kept filling disocclusions from a background plate made entirely of *the previous shot's* pixels. Dead-reckoning the advisory against its own age puts the deadline back where it belongs.
 - **The seek that cost a second of depth.** Every seek deliberately bounced the adaptive selection back through the square inference grid so the new position could re-earn its verdict. Sound in principle — a film really can switch between Scope and IMAX reels — but on a natively wide master the selection comes from the **coded frame dimensions**, and those belong to the file, not to the position: no seek can invalidate them. The detour was protecting nothing, and charging ~1-3 s of flat-then-square-then-flat depth and two full temporal re-primes for it. Now only a selection derived from an encoded matte still takes the safe route.
-- **The picture that stopped while everything stayed healthy.** The image froze, the audio played on, both windows froze together — and every diagnostic in the log looked fine. It cost two evenings, most of them spent dissecting the depth engine, which turned out to be the *victim*. The blind spot was a single refusal that moved no counter: when the depth worker has not yet taken the previous frame, the service declines the next one and returns silently. So a stalled worker (renderer locked out) and a stalled renderer (worker starving) wrote **byte-identical logs** — every hypothesis built on those counters was unfalsifiable. Two counters split them apart in one reproduction, and the answer was somewhere else entirely: HEVC delivery is a **one-token credit**. The decoder marks a single presentation pending, emits, and waits for the GUI to acknowledge before emitting again. One acknowledgement out of 361 never came back. Over the following 26 seconds the decoder produced 582 frames and dropped **576** of them, while decode, audio and the cut scout all ran at full cadence. The healthy round-trip peaks at 276 ms; there is no grey zone between that and 26 seconds. A token held past one second is now reclaimed — a permanent freeze becomes a one-second hiccup — and every reclaim is counted and logged, because a guard that hides the defect it works around is worse than the defect.
+- **The picture that stopped while everything stayed healthy.** The image froze, the audio played on, both windows froze together — and every diagnostic in the log looked fine. It cost two evenings, most of them spent dissecting the depth engine, which turned out to be the *victim*. The blind spot was a single refusal that moved no counter: when the depth worker has not yet taken the previous frame, the service declines the next one and returns silently. So a stalled worker (renderer locked out) and a stalled renderer (worker starving) wrote **byte-identical logs** — every hypothesis built on those counters was unfalsifiable. Two counters split them apart in one reproduction, and the answer was somewhere else entirely: HEVC delivery is a **one-token credit**. The decoder marks a single presentation pending, emits, and waits for the GUI to acknowledge before emitting again. One acknowledgement out of 361 never came back. Over the following 26 seconds the decoder produced 582 frames and dropped **576** of them, while decode, audio and the cut scout all ran at full cadence. A token held past one second is now reclaimed — a permanent freeze becomes a one-second hiccup — and every reclaim is counted and logged, because a guard that hides the defect it works around is worse than the defect. One honest footnote on that deadline: the freeze run showed a healthy round-trip peaking at 276 ms, but a later 4K Scope run peaked at **557 ms** with every credit returned, so one second sits 1.8× above the worst legitimate delay observed rather than the comfortable multiple the first figure implied.
 
 This is the kind of work that doesn't show up in a feature list — but it's the difference between "plays MVC" and *plays MVC correctly, every frame, on every disc.*
 
@@ -188,9 +188,28 @@ This is the kind of work that doesn't show up in a feature list — but it's the
   unseen. The same release fixes a rare freeze in which the picture stopped
   while the audio played on (see the war story below).
 - **Frame-packed 3D output** (detached window) + embedded 2D view.
+- **Automatic frame packing** *(5.5)* — with a 3D projector or TV attached,
+  turning 3D on is all there is to do: SyLC recognises the 3D display from its
+  EDID, sends the 3D output there fullscreen, switches it to the
+  **1920×2205** frame-packing mode at the film's rate (23.976 / 24 Hz) and
+  gives the desktop mode back afterwards. On NVIDIA GPUs the mode is created
+  in the driver when it is missing — no custom resolution to enter by hand
+  (once per display; the film pauses a few seconds for it). A display that
+  does not declare 3D is left strictly alone.
+- **Picture format for anamorphic lenses** *(5.5)* — independent horizontal and
+  vertical scaling of the picture, on every output (2D, frame packing, SBS,
+  Top-Bottom, Dual Projector, Glasses). Pick the **film format** (1.85 … 2.55)
+  to stretch the black bars off the panel and the **lens** (1.25x / 1.33x /
+  1.50x) to keep the geometry right; two sliders trim the rest. The lens is
+  remembered for the room, the film format for each title.
+- **Audio passthrough** *(5.5)* — the last row of the audio-track list hands
+  AC-3, E-AC-3, DTS, DTS-HD and TrueHD (Atmos / DTS:X included) to the receiver
+  as an untouched bitstream. A format the output refuses falls back to PCM
+  without stopping the picture.
 - **Broad container support** — **MKV / MP4 / AVI / MOV / FLV / WebM / raw `.h264`** (the native C++ demuxer + a libavformat-backed demuxer), all decoded by edge264.
 - **Raw Blu-ray streams** — plays **SSIF** (3D) and **M2TS** (2D) directly, *no remux*, with frame-accurate seeking.
 - **Open a whole Blu-ray** — point SyLC at a **disc/drive, a BDMV folder, or an `.iso`**; the feature film is auto-detected by **duration-based main-title detection** (3D SSIF preferred, 2D otherwise). ISO images are **auto-mounted without admin rights** and released on exit.
+- **2D Blu-ray → 3D** — flat **H.264, HEVC, VC-1 and MPEG-2** features use the native renderer and can be stereoscopised live; seamless multi-clip playlists keep one continuous movie/audio timeline.
 - **Archive a Blu-ray to ISO** — image the disc you're playing to a **byte-perfect `.iso`** from inside the player (no admin, no external tool); resilient to a flaky drive, with optional **SHA-256** verification.
 - **Non-H.264 compatibility** — VC-1 / MPEG-2 / HEVC… (incl. **2D Blu-rays**) play through libmpv at the correct aspect.
 - **PGS (Blu-ray) subtitles** — streamed in real time, **labelled by language** (from the disc's CLPI), and shown on **both the 3D and the 2D** views.
@@ -215,7 +234,7 @@ This is the kind of work that doesn't show up in a feature list — but it's the
 
 | Flavor | Asset | Notes |
 |---|---|---|
-| **Portable folder** | `SyLC_3D_Player_v5.3.1_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
+| **Portable folder** | `SyLC_3D_Player_v5.5.0_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
 
 Everything needed to play video — decoder, demuxer, audio, codecs, Python
 runtime — is bundled.
@@ -228,11 +247,23 @@ fetched from inside the player, via **Depth models…** in the 2D→3D menu. Two
 quality upgrade. Downloads resume after an interruption, every file is SHA-256
 verified, and **no account is needed**.
 
+The **human matte** is fetched the same way. It is what keeps the outline of
+the people on screen clean in a 2D→3D conversion: MatAnyone 2, running in a
+PyTorch process of its own beside the player. Click **Human matte** in the
+2D→3D menu, right under **Depth models**, and the player assembles that
+runtime itself — its own Python, PyTorch, MatAnyone 2 and its checkpoints,
+3.09 GB to download and 4.84 GB on disk, every file checked against a pinned
+SHA-256 and fetched from its publisher (python.org, pytorch.org, pypi.org,
+github.com). It needs an **NVIDIA graphics card**, and it is optional: without
+it the conversion runs on depth alone. MatAnyone 2 is its authors' work under
+the **S-Lab License 1.0 (non-commercial use)**; the player shows that licence
+before the first byte and never redistributes any of it.
+
 The Windows module requires **AVX2**. edge264 contains baseline, x86-64-v2 and
 x86-64-v3 implementations and dispatches to the best supported one at runtime. Its
 SIMD hot loop therefore runs natively on Zen 2/Z2 A and other supported AVX2 CPUs:
 real silicon, no translation layer.
-*(The ARM64/NEON port lives in the codebase, but **5.3.1 ships Windows x64 only**.)*
+*(The ARM64/NEON port lives in the codebase, but **5.5.0 ships Windows x64 only**.)*
 
 ---
 
@@ -244,20 +275,22 @@ Ryzen Z2 A / low-power Zen 2 qualification and tuning:
 - **Windows 10/11 (x64)**.
 - A **Direct3D 11**-capable GPU (an HDR display to enjoy HDR).
 - A CPU with **AVX2** (standard since ~2013).
-- Input: a **3D MKV** (MVC track), a **raw Blu-ray stream** (`.ssif` / `.m2ts`), a **BDMV disc/folder**, or a **Blu-ray `.iso`**. Rip with **MakeMKV**, or just point SyLC at the disc. (2D files of any codec play through libmpv.)
+- Input: a **3D MKV** (MVC track), a **raw Blu-ray stream** (`.ssif` / `.m2ts`), a **BDMV disc/folder**, or a **Blu-ray `.iso`**. Rip with **MakeMKV**, or just point SyLC at the disc. (Other 2D files fall back to libmpv when no native path applies.)
 
-> **No remux required for Blu-rays.** Open the **disc/drive**, the **BDMV folder**, or the **`.iso` directly** — SyLC mounts the image (no admin), finds the 3D feature by duration, and streams the **SSIF** straight off it. `.iso` opens via *Open file* or drag-and-drop; a disc/folder via the **disc** button or drag-and-drop.
+> **No remux required for Blu-rays.** Open the **disc/drive**, the **BDMV folder**, or the **`.iso` directly** — SyLC mounts the image (no admin), finds the feature by duration, and streams its **SSIF (3D) or M2TS (2D)** straight off it. `.iso` opens via *Open file* or drag-and-drop; a disc/folder via the **disc** button or drag-and-drop.
 
 ---
 
 ## Get started
 
 1. Download the asset for your platform from **Releases**.
-2. Unzip `SyLC_3D_Player_v5.3.1_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
+2. Unzip `SyLC_3D_Player_v5.5.0_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
 3. For **2D→3D AI conversion**: open the **2D→3D menu → Depth models…** and pick
    a pack. Start with **Small** (960 MB) — every preset works on it. Skip this
-   if you only play 3D content; nothing else needs it.
-4. Open your 3D content — a **MKV**, a raw **`.ssif` / `.m2ts`**, a **BDMV folder**, or a Blu-ray **`.iso`** (drag-and-drop, the **Open file** button, or the **disc** button). Send the frame-packed window to your 3D display and enjoy.
+   if you only play 3D content; nothing else needs it. On an NVIDIA card, the
+   row below it — **Human matte** — installs the optional contour matte in one
+   click (3.09 GB, non-commercial licence).
+4. Open a video or Blu-ray — **MKV**, raw **`.ssif` / `.m2ts`**, **BDMV folder**, or **`.iso`** — via drag-and-drop, **Open file**, or the **disc** button. For a flat Blu-ray, enable **2D→3D** after the native decoder starts.
 
 Nothing to install. Everything — decoder, demuxer, audio, codecs, Python runtime — is bundled.
 
@@ -280,14 +313,15 @@ cd ..
 scripts\build\build_exe_v530.bat
 ```
 
-`scripts/build/build_exe_v530.bat` is the current release script for **v5.3.1** —
-the `v530` in its name is historical, the script stamps `--file-version=5.3.1`
+`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.0** —
+the `v530` in its name is historical, the script stamps `--file-version=5.5.0`
 and is the only script kept in step with the release. It produces a one-folder
 standalone build that bundles `onnxruntime.dll`,
-`DirectML.dll` and `models/MANIFEST.json` — the inference runtime and the
-download manifest, but no model weights.
+`DirectML.dll`, `models/MANIFEST.json` and `models/MATTE_MANIFEST.json` — the
+inference runtime and the two download manifests, but no model weights and no
+human-matte runtime.
 
-The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.3.1 release**. It is
+The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.0 release**. It is
 still stamped 5.0.0 and bundles none of the three files above, so a binary built
 from it reports `models/MANIFEST.json is missing from this install` and cannot
 do AI conversion at all. That is why the release ships one asset, the portable

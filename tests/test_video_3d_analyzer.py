@@ -1,5 +1,7 @@
+import json
 import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sylc import video_3d_analyzer as analyzer
@@ -42,6 +44,28 @@ def test_permission_failure_never_invents_an_mvc_stream():
     assert result['is_3d'] is False
     assert result['stereo_mode'] == 'none'
     assert result['has_mvc_track'] is False
+
+
+def test_ffprobe_field_order_is_exposed_for_interlaced_decoder_routing():
+    probe = SimpleNamespace(stdout=json.dumps({
+        'streams': [{
+            'codec_type': 'video', 'codec_name': 'h264',
+            'width': 1920, 'height': 1080,
+            'avg_frame_rate': '25/1', 'field_order': 'tt',
+        }],
+        'format': {'duration': '5014.04'},
+    }))
+    with (
+        patch.object(analyzer, '_resolve_external_tool', return_value='ffprobe'),
+        patch.object(analyzer, '_check_ffmpeg_runtime', return_value=None),
+        patch.object(analyzer, '_probe_mvc_extension', return_value=False),
+        patch.object(analyzer.subprocess, 'run', return_value=probe),
+    ):
+        result = analyzer.Video3DAnalyzer.analyze_file('00000.m2ts')
+
+    assert result['codec_name'] == 'h264'
+    assert result['field_order'] == 'tt'
+    assert result['fps'] == 25.0
 
 
 def test_fractional_frame_rate_parser_is_bounded_and_exact():

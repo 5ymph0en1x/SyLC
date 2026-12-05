@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Source HEVC = demux (avformat) + decode (avcodec) combines, en ctypes sur les
-DLLs ffmpeg 8 bundlees. Spec: docs/superpowers/specs/2026-07-21-hevc-avcodec-d3d11va-design.md
-Contrairement au chemin H.264 (lavf -> NALs Annex-B -> edge264), avformat alimente
-avcodec DIRECTEMENT. Perimetre v1: HEVC 4:2:0 8/10-bit; tout le reste -> open()=None."""
+"""Source video native = demux (avformat) + decode (avcodec) combines, en ctypes.
+
+Le chemin historique reste HEVC par defaut. L'appelant peut aussi autoriser les
+codecs 2D Blu-ray que le bundle FFmpeg sait decoder (H.264 entrelace, VC-1 et
+MPEG-2) afin de les faire passer par le renderer natif et donc par la
+stereoscopisation 2D->3D. Le H.264 progressif reste confie a edge264 ; ici,
+avformat alimente avcodec DIRECTEMENT. Le contrat de sortie reste YUV 4:2:0
+8/10-bit ; tout format hors perimetre est refuse au profit du fallback mpv.
+"""
 import os
 import ctypes
 import logging
@@ -242,6 +247,9 @@ class MediaInfo:
     # (0 ou 1, PAS un index de position) mappee sur l'oeil gauche — cf. LavfHevcSource._probe_multiview.
     multiview: bool = False
     left_view_id: int | None = None
+    # Nom avcodec verifie au runtime. ``hevc`` reste la valeur par defaut pour
+    # preserver les constructeurs/tests historiques qui ne renseignent pas ce champ.
+    codec_name: str = "hevc"
 
 
 def _copy_plane(ptr, linesize, h, w, bps):
@@ -256,7 +264,15 @@ def _copy_plane(ptr, linesize, h, w, bps):
 
 
 class LavfHevcSource:
-    def __init__(self):
+    def __init__(self, accepted_codecs=None):
+        accepted = accepted_codecs or ("hevc",)
+        self._accepted_codecs = frozenset(
+            (bytes(name).strip().lower() if isinstance(name, (bytes, bytearray))
+             else str(name).strip().lower().encode("ascii"))
+            for name in accepted if name is not None and str(name).strip())
+        if not self._accepted_codecs:
+            self._accepted_codecs = frozenset((b"hevc",))
+        self.codec_name = None
         self._ctx = ctypes.c_void_p()
         self._dec = None            # AVCodecContext*
         self._pkt = None
@@ -264,6 +280,11 @@ class LavfHevcSource:
         self._swframe = None        # AVFrame* SW temp pour le copy-back HW (Task 10)
         self._vidx = -1
         self._tb_num, self._tb_den = 1, 1000
+        # Zero-based player time -> container timestamp offset. Raw Blu-ray
+        # transport streams commonly begin around PTS=600 s; av_seek_frame with
+        # stream_index=-1 expects that absolute container timestamp, not the
+        # normalized movie position exposed by LavfVideoSequenceSource.
+        self._timeline_origin_ms = 0.0
         self._opened = False
         self._sent_pts = set()      # verif runtime de l'offset pts d'AVFrame
         self._pts_verified = False
@@ -321,7 +342,8 @@ class LavfHevcSource:
         # (contexte separe, cf. _probe_multiview) — seulement sur l'open "normal" (ni
         # re-open multiview deja en cours, ni repli mono-vue final), sinon on
         # rebouclerait indefiniment sur une tentative deja tranchee.
-        if _view_ids is None and not _no_views:
+        if (_view_ids is None and not _no_views
+                and b"hevc" in self._accepted_codecs):
             ids, mv_left_id, mv_eye = self._probe_multiview(path)
             if len(ids) >= 2:
                 # Fix-4 (MV-5 final review): use the REAL probed ids (was a hardcoded
@@ -350,11 +372,19 @@ class LavfHevcSource:
             if not cp_addr:
                 raise RuntimeError("codecpar NULL")
             cp = AVCodecParameters.from_address(cp_addr)
-            # codec_id lu par offset, CONTRE-VERIFIE par nom (ABI-proof)
+            # codec_id lu par offset, CONTRE-VERIFIE par nom (ABI-proof). HEVC
+            # reste le seul codec accepte par defaut ; le player elargit cette
+            # liste a H.264 entrelace/VC-1/MPEG-2 pour une source Blu-ray 2D.
+            codec_name = AC.avcodec_get_name(cp.codec_id)
             if (cp.codec_type != _AVMEDIA_TYPE_VIDEO
-                    or AC.avcodec_get_name(cp.codec_id) != b"hevc"):
-                logger.info(f"[HEVC] pas du HEVC (id={cp.codec_id}) -> refus")
-                raise RuntimeError("not hevc")
+                    or codec_name not in self._accepted_codecs):
+                logger.info(
+                    "[AVCODEC] codec refuse: name=%r id=%s accepted=%s",
+                    codec_name, cp.codec_id,
+                    sorted(name.decode("ascii", "replace")
+                           for name in self._accepted_codecs))
+                raise RuntimeError("video codec outside native scope")
+            self.codec_name = codec_name.decode("ascii", "replace")
             tb = AVRational.from_address(sptr + _lavf._OFF_TIME_BASE)
             if 0 < tb.den <= 1_000_000_000 and 0 < tb.num <= 1_000_000_000:
                 self._tb_num, self._tb_den = tb.num, tb.den
@@ -386,9 +416,9 @@ class LavfHevcSource:
             if self._sub_tracks:
                 logger.info(f"[HEVC] flux PGS detectes: "
                             f"{[t['trackNumber'] for t in self._sub_tracks]}")
-            codec = AC.avcodec_find_decoder_by_name(b"hevc")
+            codec = AC.avcodec_find_decoder_by_name(codec_name)
             if not codec:
-                raise RuntimeError("decoder hevc absent")
+                raise RuntimeError(f"decoder {self.codec_name} absent")
             self._dec = AC.avcodec_alloc_context3(codec)
             if not self._dec:
                 raise RuntimeError("alloc failed: avcodec_alloc_context3")
@@ -495,11 +525,18 @@ class LavfHevcSource:
             cs_name, trc_name = self._read_color_metadata(cp_addr, fr.width)
             multiview = _view_ids is not None
             left_view_id = _left_view_id if multiview else None
-            self.info = MediaInfo(fr.width, fr.height, bd, name, 0, hint, inv, cs_name, trc_name,
-                                  multiview=multiview, left_view_id=left_view_id)
+            self.info = MediaInfo(
+                fr.width, fr.height, bd, name, 0, hint, inv, cs_name, trc_name,
+                multiview=multiview, left_view_id=left_view_id,
+                codec_name=self.codec_name)
+            if fr.pts != _AV_NOPTS:
+                self._timeline_origin_ms = max(
+                    0.0, float(fr.pts) * 1000.0 * self._tb_num / self._tb_den)
+            else:
+                self._timeline_origin_ms = 0.0
             if not self.seek(0):  # revient au debut apres la frame de probe
                 logger.warning("[HEVC] seek(0) post-probe refuse")
-            logger.info(f"[HEVC] open OK: {os.path.basename(str(path))} "
+            logger.info(f"[AVCODEC] open OK ({self.codec_name}): {os.path.basename(str(path))} "
                         f"{fr.width}x{fr.height} {name} stereo={hint} "
                         f"color={cs_name}/{trc_name} tb={self._tb_num}/{self._tb_den} "
                         f"multiview={multiview} left_view_id={left_view_id} "
@@ -591,6 +628,13 @@ class LavfHevcSource:
         cours). False = chemin SW (kill-switch, allow_hw=False, ou HW indispo)."""
         return bool(getattr(self, '_hw_on', False))
 
+    @property
+    def timeline_origin_ms(self):
+        """Container time (ms) of the first decoded picture, measured at open():
+        what seek(0) goes back to and what read_frame()'s pts are relative to
+        once this value is subtracted. None before open()."""
+        return self._timeline_origin_ms if self._opened else None
+
     def _probe_hw_bit_depth(self):
         """Transfert one-shot de la frame d3d11 courante vers une frame SW temp pour
         lire son format de download -> profondeur (nv12=8, p010le=10). La temp est
@@ -647,7 +691,12 @@ class LavfHevcSource:
         if not self._opened:
             return False
         AF, AC = _lavf._AVFORMAT, _lavf._AVCODEC
-        ts = int(max(0.0, float(timestamp_ms)) * 1000.0)   # AV_TIME_BASE us, stream -1
+        # The public contract is a zero-based movie position. With stream=-1,
+        # libavformat instead consumes an absolute AV_TIME_BASE timestamp. Add
+        # the first decoded PTS so a Blu-ray whose clock starts at 600 s seeks
+        # to 600 s + requested position instead of snapping back to its start.
+        target_ms = max(0.0, float(timestamp_ms))
+        ts = int((self._timeline_origin_ms + target_ms) * 1000.0)
         ok = AF.av_seek_frame(self._ctx, -1, ts, _AVSEEK_FLAG_BACKWARD) >= 0
         if ok:
             AC.avcodec_flush_buffers(self._dec)
@@ -698,6 +747,8 @@ class LavfHevcSource:
         self._err_streak = 0
         self.failed = False
         self.info = None
+        self.codec_name = None
+        self._timeline_origin_ms = 0.0
         self._hw_wanted = False
         self._hw_on = False
         self._hw_ref = None
@@ -1112,6 +1163,259 @@ class LavfHevcSource:
                 self._mv_pending = None
                 return None
             self._mv_pending = nxt        # nxt devient le nouveau candidat en attente
+
+
+class LavfVideoSequenceSource:
+    """Expose une playlist Blu-ray multi-segments comme une source avcodec unique.
+
+    Chaque clip est ouvert par une ``LavfHevcSource`` neuve. Le wrapper est
+    volontairement codec-agnostique : HEVC, H.264, VC-1 et MPEG-2 partagent exactement
+    le meme contrat de plans YUV apres ouverture.
+
+    Timeline. Segment i starts at the sum of the authored durations before it,
+    the timeline mpv's EDL plays the audio on. A picture of segment i at
+    container time p is stamped offset[i] + p - anchor[i], where anchor[i] is
+    the container time that timeline point stands for: the PlayItem's IN when
+    the PlayItem starts inside its clip, else the clip's first picture
+    (``LavfHevcSource.timeline_origin_ms``, measured at open). The anchor is
+    fixed for the segment: a seek no longer re-stamps its landing as the
+    requested position. libavformat lands a Blu-ray transport-stream seek on
+    the next decodable keyframe, 140 to 540 ms AFTER the target on a real disc,
+    and the old "first frame after a seek = the target" rule then showed every
+    picture that much early against the sound until the next seek. With true
+    stamps the decode thread holds the landing until the audio reaches it.
+
+    A PlayItem that plays only PART of its clip (bluray_disc 'trim_head_s' /
+    'trim_tail_s', absolute 'in_s' / 'out_s'): pictures before IN are decoded
+    and dropped, the first picture at or past OUT ends the segment. Entering
+    such a segment goes to JUNCTION_PREROLL_MS before IN, so the keyframe the
+    decoder needs lies before IN (a Blu-ray GOP is at most one second) and no
+    picture after IN is lost. A segment that plays its whole clip is read from
+    its first to its last picture, as before.
+    """
+
+    # Blu-ray video GOPs are at most one second long.
+    JUNCTION_PREROLL_MS = 1100.0
+    # A picture this close to a PlayItem bound belongs to it (45 kHz IN/OUT
+    # against millisecond pts).
+    BOUND_TOLERANCE_MS = 2.0
+
+    def __init__(self, segments, accepted_codecs=None, source_factory=None):
+        self._segments = [dict(seg) for seg in (segments or []) if seg.get("path")]
+        self._accepted_codecs = tuple(accepted_codecs or ("hevc",))
+        self._source_factory = source_factory
+        self._offsets_ms = []
+        self._in_abs_ms = []    # PlayItem IN (container ms) when it cuts the clip's head
+        self._out_abs_ms = []   # PlayItem OUT (container ms) when it cuts the clip's tail
+        total = 0.0
+        for segment in self._segments:
+            self._offsets_ms.append(total)
+            total += max(0.0, float(segment.get("duration_s") or 0.0) * 1000.0)
+            self._in_abs_ms.append(self._bound_ms(segment, "trim_head_s", "in_s"))
+            self._out_abs_ms.append(self._bound_ms(segment, "trim_tail_s", "out_s"))
+        self._total_ms = total
+        self._index = -1
+        self._source = None
+        self._allow_hw = False
+        self._anchor_ms = None          # container ms standing for offset[index]
+        self._pts_origin_ms = None      # fallback: a source that cannot tell its origin
+        self._output_base_ms = 0.0
+        self._subtitle_track = 0
+        self.info = None
+        self.codec_name = None
+        self._uses_hw = None
+        self.failed = False
+
+    @staticmethod
+    def _bound_ms(segment, trim_key, time_key):
+        try:
+            if float(segment.get(trim_key) or 0.0) > 0.0 and segment.get(time_key) is not None:
+                return float(segment[time_key]) * 1000.0
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _make_source(self):
+        if self._source_factory is not None:
+            return self._source_factory()
+        return LavfHevcSource(accepted_codecs=self._accepted_codecs)
+
+    def _open_segment(self, index, *, output_base_ms=None, at_in=False):
+        if not (0 <= index < len(self._segments)):
+            return False
+        candidate = self._make_source()
+        info = candidate.open(
+            self._segments[index]["path"], allow_hw=self._allow_hw)
+        if info is None:
+            candidate.close()
+            self.failed = True
+            return False
+        if self.info is not None:
+            same_format = (
+                getattr(info, "codec_name", "hevc") == self.codec_name
+                and info.width == self.info.width
+                and info.height == self.info.height
+                and info.bit_depth == self.info.bit_depth
+                and candidate.hw_active() == self._uses_hw)
+            if not same_format:
+                logger.error(
+                    "[AVCODEC-SEQ] format change at segment %d: %s %dx%d %d-bit",
+                    index + 1, getattr(info, "codec_name", "?"),
+                    info.width, info.height, info.bit_depth)
+                candidate.close()
+                self.failed = True
+                return False
+        old = self._source
+        self._source = candidate
+        self._index = index
+        self.info = self.info or info
+        self.codec_name = getattr(self.info, "codec_name", "hevc")
+        if self._uses_hw is None:
+            self._uses_hw = bool(candidate.hw_active())
+        origin = getattr(candidate, "timeline_origin_ms", None)
+        in_abs = self._in_abs_ms[index]
+        self._anchor_ms = in_abs if in_abs is not None else origin
+        self._pts_origin_ms = None
+        self._output_base_ms = (
+            self._offsets_ms[index] if output_base_ms is None
+            else float(output_base_ms))
+        if at_in and in_abs is not None and origin is not None:
+            # Enter the PlayItem a little before its IN (see JUNCTION_PREROLL_MS).
+            candidate.seek(max(0.0, in_abs - origin - self.JUNCTION_PREROLL_MS))
+        if self._subtitle_track:
+            candidate.set_subtitle_track(self._subtitle_track)
+        if old is not None:
+            old.close()
+        logger.info(
+            "[AVCODEC-SEQ] segment %d/%d: %s @ %.3fs%s",
+            index + 1, len(self._segments),
+            os.path.basename(self._segments[index]["path"]),
+            self._offsets_ms[index] / 1000.0,
+            "" if (in_abs is None and self._out_abs_ms[index] is None) else
+            " (part of its clip: %s..%s)" % (
+                "%.3fs" % (in_abs / 1000.0) if in_abs is not None else "start",
+                "%.3fs" % (self._out_abs_ms[index] / 1000.0)
+                if self._out_abs_ms[index] is not None else "end"))
+        return True
+
+    def open(self, _path=None, allow_hw=False):
+        if not self._segments:
+            return None
+        self._allow_hw = bool(allow_hw)
+        self.failed = False
+        if self._source is not None:
+            return self.info
+        return self.info if self._open_segment(0, at_in=True) else None
+
+    def _stamp(self, pts):
+        """Feature time of container time ``pts`` in the current segment."""
+        if self._anchor_ms is not None:
+            return self._offsets_ms[self._index] + pts - self._anchor_ms
+        # A source that cannot report its origin: the first picture decoded
+        # stands for the segment start (or for the seek target).
+        if self._pts_origin_ms is None:
+            self._pts_origin_ms = pts
+        return self._output_base_ms + pts - self._pts_origin_ms
+
+    def _read(self, method):
+        while self._source is not None:
+            output = getattr(self._source, method)()
+            if output is not None:
+                payload = list(output)
+                pts = payload[-1]
+                if pts is None or float(pts) < 0.0:
+                    return tuple(payload)
+                pts = float(pts)
+                in_abs = self._in_abs_ms[self._index]
+                if in_abs is not None and pts < in_abs - self.BOUND_TOLERANCE_MS:
+                    continue                      # before the PlayItem's IN
+                out_abs = self._out_abs_ms[self._index]
+                if out_abs is None or pts < out_abs - self.BOUND_TOLERANCE_MS:
+                    payload[-1] = self._stamp(pts)
+                    return tuple(payload)
+                logger.info("[AVCODEC-SEQ] segment %d reached its OUT", self._index + 1)
+            elif getattr(self._source, "failed", False):
+                self.failed = True
+                return None
+            if not self._open_segment(self._index + 1, at_in=True):
+                # Reaching the end is a clean EOF, not a decode failure.
+                if self._index + 1 >= len(self._segments):
+                    self.failed = False
+                return None
+        return None
+
+    def read_frame(self):
+        return self._read("read_frame")
+
+    def read_view_pair(self):
+        return self._read("read_view_pair")
+
+    def seek(self, timestamp_ms):
+        if not self._segments:
+            return False
+        target = max(0.0, float(timestamp_ms))
+        index = 0
+        for candidate, offset in enumerate(self._offsets_ms):
+            if offset <= target:
+                index = candidate
+            else:
+                break
+        local = target - self._offsets_ms[index]
+        if index != self._index:
+            if not self._open_segment(index, output_base_ms=target):
+                return False
+        else:
+            self._pts_origin_ms = None
+            self._output_base_ms = target
+        origin = getattr(self._source, "timeline_origin_ms", None)
+        if self._anchor_ms is not None and origin is not None:
+            # Container position of the target, relative to the source's origin.
+            return bool(self._source.seek(max(0.0, self._anchor_ms - origin + local)))
+        return bool(self._source.seek(local))
+
+    def hw_active(self):
+        return bool(self._uses_hw)
+
+    def get_subtitle_tracks(self):
+        if self._source is None:
+            return []
+        return self._source.get_subtitle_tracks()
+
+    def set_subtitle_track(self, track_number):
+        self._subtitle_track = int(track_number or 0)
+        if self._source is not None:
+            self._source.set_subtitle_track(self._subtitle_track)
+
+    def has_subtitle_data(self):
+        return bool(self._source is not None
+                    and self._source.has_subtitle_data())
+
+    def read_subtitle_block(self):
+        if self._source is None:
+            return False, None
+        ok, block = self._source.read_subtitle_block()
+        if ok and block is not None:
+            block = dict(block)
+            ts = float(block.get("timestampMs") or 0.0)
+            if self._anchor_ms is not None:
+                block["timestampMs"] = self._offsets_ms[self._index] + ts - self._anchor_ms
+            else:
+                block["timestampMs"] = (
+                    self._output_base_ms + ts - float(self._pts_origin_ms or 0.0))
+        return ok, block
+
+    def close(self):
+        if self._source is not None:
+            self._source.close()
+        self._source = None
+        self._index = -1
+        self._anchor_ms = None
+        self._pts_origin_ms = None
+        self._output_base_ms = 0.0
+        self._uses_hw = None
+        self.info = None
+        self.codec_name = None
+        self.failed = False
 
 
 # ---------------------------------------------------------------------------

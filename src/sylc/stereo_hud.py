@@ -429,7 +429,20 @@ class StereoHudController(QObject):
             rect_y = 1.0 - safe_bottom - rect_h
 
         rect_h = min(0.90, max(0.04, rect_h))
-        return (safe_x, rect_y, rect_w, rect_h)
+        rect = (safe_x, rect_y, rect_w, rect_h)
+        # Picture format (anamorphic lens): the rect above is laid out for the
+        # whole picture. When a scale crops the picture, lay it out inside the
+        # part that is actually on screen, so the bar keeps its place and size.
+        window = getattr(target, "picture_visible_window", None)
+        if window is not None:
+            try:
+                visible = window()
+                if tuple(visible) != (0.0, 0.0, 1.0, 1.0):
+                    from sylc.picture_format import map_rect_into
+                    rect = map_rect_into(rect, visible)
+            except Exception:
+                pass
+        return rect
 
     def _eye_aspect(self, target):
         mode = str(getattr(self.host, "current_stereo_mode", "")).lower()

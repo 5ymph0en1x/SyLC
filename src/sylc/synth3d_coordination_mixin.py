@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """PlayerWindow coordination for SyLC's real-time 2D-to-3D pipeline."""
 
+import contextlib
 import glob
 import logging
 import math
 import os
 import sys
+import threading
 import time
 
 from PySide6.QtCore import QSettings, QTimer
@@ -17,6 +19,7 @@ from sylc.synth3d_policy import (
     SYNTH3D_ADVISORY_PTS_CLOCK, SYNTH3D_DEPTH_PRESETS,
     SYNTH3D_DEPTH_PRESET_KEY, SYNTH3D_SETTINGS_APP, SYNTH3D_SETTINGS_ORG,
     _SOURCE_ROOT, _synth3d_models_dirs, _synth3d_seek_keeps_aspect,
+    sylc_matte_dirs, sylc_matte_install_dir,
     sylc_models_download_dir, synth3d_depth_preset_available,
     synth3d_depth_preset_entry, synth3d_depth_preset_stored,
     synth3d_find_model, synth3d_marker_attests,
@@ -26,11 +29,47 @@ from sylc.synth3d_policy import (
 logger = logging.getLogger(__name__)
 NATIVE_RENDER_AVAILABLE = False
 
+# Start-up (2D->3D reactivity, lot 4): decoded frames of a media on which the
+# outputs are asked to prepare the conversion's shaders (the request is made on
+# the first of them where the conversion is known to apply).
+SYNTH3D_PREWARM_FRAMES = (2, 48, 240)
+
+# Graph hand-over (lot 4).  States of a depth service as the native registry
+# reports them (SharedDepthService::WarmState).
+SYNTH3D_SERVICE_ABSENT = 0
+SYNTH3D_SERVICE_LOADING = 1
+SYNTH3D_SERVICE_RUNNING = 2
+SYNTH3D_SERVICE_FAILED = 3
+# While the graph the player is moving to loads, its state is read this often
+# (a registry lookup, no renderer involved) ...
+SYNTH3D_HANDOVER_POLL_MS = 200
+# ... and past this the move is made anyway, as it always was: an engine that
+# takes this long to come up is not one the picture should wait for in silence.
+SYNTH3D_HANDOVER_TIMEOUT_S = 45.0
+
 
 def configure_synth3d_support(native_render_available):
     """Mirror the optional native-renderer capability detected at startup."""
     global NATIVE_RENDER_AVAILABLE
     NATIVE_RENDER_AVAILABLE = bool(native_render_available)
+
+
+# The pending-cut queue has three writers since the matte bridge left the
+# interface thread (2026-12-04): the decoder thread (a cut confirmed one frame
+# before its own frame is prepared), the interface thread (the queued signal
+# and the 100 ms advisory pump) and the preparation thread, which consumes it.
+# Held for a few list operations only -- never across a service or widget call.
+_MATTE_CUT_LOCK = threading.Lock()
+
+
+def _matte_prep_quiesced(host):
+    """Exclusive access to the state the matte bridge reads (seek, shot epoch,
+    start/stop). A no-op when the bridge runs on the calling thread, i.e. when
+    there is no preparation stage -- see sylc.synth3d_matte_prep."""
+    stage = getattr(host, '_synth3d_matte_stage', None)
+    if stage is None:
+        return contextlib.nullcontext()
+    return stage.quiesced()
 
 
 class Synth3DCoordinationMixin:
@@ -199,7 +238,16 @@ class Synth3DCoordinationMixin:
                         getattr(self, '_la_bias_max', -1e9), bias)
                     break
         except Exception:
-            pass
+            # 09/08: this pump is the sole driver of scout arming and cut
+            # advisories; the bare `pass` it replaced made any regression in
+            # it silently invisible. It runs on a ~100 ms poll, so log like
+            # _forward_lookahead_cut_boundary does but rate-limited to one
+            # traceback per 30 s -- the poll cadence must not flood the log.
+            now = time.monotonic()
+            last = getattr(self, '_la_pump_error_at', None)
+            if last is None or now - last >= 30.0:
+                self._la_pump_error_at = now
+                logger.exception("[LOOKAHEAD] advisory pump failed")
 
     def _forward_motion_hints(self, hints):
         """Indices de mouvement du décodeur -> renderers (04/08). Best-effort:
@@ -215,17 +263,32 @@ class Synth3DCoordinationMixin:
             # matte — l'alpha MatAnyone2 est transporté au pts de la frame dans
             # une bande de contour source, avec rejet local intégré à l'alpha.
             # SYLC_SYNTH3D_MATTE_ADVECT=0 = rollback.
-            adv = getattr(self, '_synth3d_matte_advector', None)
-            matte_live = (getattr(self, '_synth3d_active', False) and
-                          getattr(self, '_synth3d_matte_service', None) is not None)
-            if (adv is None and matte_live and os.environ.get(
-                    'SYLC_SYNTH3D_MATTE_ADVECT', '1') != '0'):
-                from sylc.synth3d_matting_service import MatteAdvector
-                adv = self._synth3d_matte_advector = MatteAdvector()
-            if adv is not None and matte_live:
-                adv.note_hints(hints)
+            stage = getattr(self, '_synth3d_matte_stage', None)
+            if isinstance(hints, dict) and hints.get('matte_step_noted'):
+                # Already handed to the preparation stage by the decoder
+                # thread, ahead of its frame (_synth3d_prefeed_matte): feeding
+                # the same step twice would double the transported motion.
+                pass
+            elif stage is not None and stage.alive:
+                # The advector belongs to the preparation thread: the step is
+                # applied there, in order with the frames.
+                stage.post(lambda: Synth3DCoordinationMixin
+                           ._synth3d_matte_note_hints(self, hints))
+            else:
+                Synth3DCoordinationMixin._synth3d_matte_note_hints(self, hints)
         except Exception:
             pass
+
+    def _synth3d_matte_note_hints(self, hints):
+        adv = getattr(self, '_synth3d_matte_advector', None)
+        matte_live = (getattr(self, '_synth3d_active', False) and
+                      getattr(self, '_synth3d_matte_service', None) is not None)
+        if (adv is None and matte_live and os.environ.get(
+                'SYLC_SYNTH3D_MATTE_ADVECT', '1') != '0'):
+            from sylc.synth3d_matting_service import MatteAdvector
+            adv = self._synth3d_matte_advector = MatteAdvector()
+        if adv is not None and matte_live:
+            adv.note_hints(hints)
 
     def _synth3d_supported(self):
         # Expressed through the reason helper rather than beside it: two copies
@@ -275,6 +338,9 @@ class Synth3DCoordinationMixin:
             return
         self._synth3d_aspect_override = None
         self._synth3d_aspect_unavailable_key = None
+        cancel_handover = getattr(self, '_synth3d_handover_cancel', None)
+        if cancel_handover is not None:
+            cancel_handover()
         try:
             settings = QSettings(SYNTH3D_SETTINGS_ORG, SYNTH3D_SETTINGS_APP)
             settings.setValue(SYNTH3D_DEPTH_PRESET_KEY, name)
@@ -449,6 +515,257 @@ class Synth3DCoordinationMixin:
                  or getattr(self, '_hevc_mode_active', False))
                 and not self._content_is_3d() and bool(self.has_media))
 
+    def _synth3d_note_frame(self, left_planes):
+        """Frame path, after the frame is on its way.
+
+        Keeps what the start of a conversion wants to know before it is asked
+        for -- the dimensions of this media's decoded frame -- and has the
+        outputs prepare its shaders (once per media).
+        """
+        try:
+            height, width = left_planes[0].shape[:2]
+            dims = (getattr(self, '_media_session_id', None),
+                    int(width), int(height))
+        except Exception:
+            dims = None
+        if dims != getattr(self, '_synth3d_frame_dims', None):
+            self._synth3d_frame_dims = dims
+        self._synth3d_prewarm_for_media()
+
+    def _synth3d_preselect_aspect(self):
+        """Start a natively wide source directly on its rectangular graph.
+
+        _maybe_apply_synth3d_aspect promotes such a source (coded ratio of
+        MIN_NATIVE_WIDE_RATIO and more, no matte needed: its dimensions are
+        evidence enough) on the first status poll that finds the depth engine
+        running.  By then the square graph had been loaded and had produced a
+        second of depth; the promotion dropped it, and the picture went back to
+        2D for the 2.6 to 2.8 s the rectangular engine took to load (measured,
+        TensorRT, 3840x1600).  The dimensions are known before the conversion
+        is asked for, so the same choice, by the same selector, is made here:
+        one engine load instead of two, and no return to 2D.
+
+        The status poll remains the authority: it confirms this selection or
+        moves away from it exactly as it would from one it made itself.
+        SYLC_SYNTH3D_ASPECT_PRESELECT=0 restores the promotion at the first poll.
+        """
+        if os.environ.get('SYLC_SYNTH3D_ASPECT_PRESELECT', '1') == '0':
+            return False
+        if getattr(self, '_synth3d_aspect_override', None) is not None:
+            return False
+        dims = getattr(self, '_synth3d_frame_dims', None)
+        if (not dims or dims[0] != getattr(self, '_media_session_id', None)):
+            return False               # no frame of this media seen yet
+        _session, source_width, source_height = dims
+        if (source_width <= 0 or source_height <= 0 or
+                source_width / float(source_height) < MIN_NATIVE_WIDE_RATIO):
+            return False
+        square_model, side = self._synth3d_model_path()
+        selection = select_installed_aspect_model(
+            square_model, side, source_width, source_height, 0, 0)
+        if selection is None:
+            return False
+        # Same rule as the promotion: never leave an attested TensorRT square
+        # for a rectangle the TensorRT marker does not attest.
+        def runtime_name(model):
+            return os.path.basename(os.path.normpath(
+                self._synth3d_ort_dir(model))).lower()
+        if (runtime_name(square_model) == 'ort_tensorrt'
+                and runtime_name(selection.model_path) != 'ort_tensorrt'):
+            return False
+        self._synth3d_aspect_override = (
+            os.path.normcase(os.path.abspath(square_model)), side, selection)
+        self._synth3d_aspect_unavailable_key = None
+        logger.info(
+            "[2D3D] native wide frame %dx%d (%.3f:1) -> %s grid=%dx%d "
+            "(%d%% fewer depth pixels) [chosen at start]",
+            source_width, source_height, source_width / float(source_height),
+            os.path.basename(selection.model_path),
+            selection.grid_width, selection.grid_height,
+            round(100 * (1.0 - selection.grid_height / float(side))))
+        return True
+
+    # --- graph hand-over (2D->3D reactivity, lot 4) -------------------------
+    #
+    # Moving the renderers to another graph (square -> rectangle once a matte is
+    # certified, rectangle -> rectangle on a ratio change, back to the square)
+    # used to be immediate: they left a running depth service for one that did
+    # not exist yet, and the picture was 2D for as long as its engine took to
+    # load -- 2.6 to 2.8 s measured.  The move now waits for the new service:
+    # the native registry loads it and keeps it ("hold") while the renderers
+    # stay where they are, and they are switched once it runs.
+    #
+    # SYLC_SYNTH3D_GRAPH_HANDOVER=0 restores the immediate move, which is also
+    # what happens with a native module from before lot 4, when the new engine
+    # fails to load, or when it is not ready after SYNTH3D_HANDOVER_TIMEOUT_S.
+
+    @staticmethod
+    def _synth3d_native_module():
+        try:
+            import mvc_demuxer_cpp as native
+        except Exception:
+            return None
+        return native
+
+    def _synth3d_handover_ready(self, model_path, ort_dir, side,
+                                grid_width=0, grid_height=0):
+        """May the renderers be moved to this graph now?
+
+        False while its depth service is loading: the caller leaves everything
+        as it is and is asked again (the hand-over timer runs the status poll
+        as soon as the service answers).
+        """
+        if os.environ.get('SYLC_SYNTH3D_GRAPH_HANDOVER', '1') == '0':
+            return True
+        native = self._synth3d_native_module()
+        hold = getattr(native, 'synth3d_service_hold', None)
+        if not callable(hold):
+            return True
+        args = (str(model_path), str(ort_dir), int(side),
+                int(grid_width), int(grid_height))
+        pending = getattr(self, '_synth3d_handover', None)
+        if pending is not None and pending['args'] != args:
+            self._synth3d_handover_cancel()        # another destination
+            pending = None
+        elif pending is not None and pending['committed']:
+            # The same destination again, after a move that was made (a seek
+            # took the renderers off it since): a new hand-over, timed afresh.
+            pending = self._synth3d_handover = None
+        try:
+            state = int(hold(*args))
+        except Exception:
+            logger.debug("[2D3D] depth service hold failed", exc_info=True)
+            self._synth3d_handover = None
+            return True
+        now = time.monotonic()
+        if pending is None:
+            pending = self._synth3d_handover = {
+                'args': args, 'since': now, 'committed': False}
+            if state == SYNTH3D_SERVICE_LOADING:
+                logger.info(
+                    "[2D3D] loading %s before leaving the current graph",
+                    os.path.basename(args[0]))
+        waited = now - pending['since']
+        if (state == SYNTH3D_SERVICE_LOADING
+                and waited < SYNTH3D_HANDOVER_TIMEOUT_S):
+            self._synth3d_handover_arm_timer()
+            return False
+        if state == SYNTH3D_SERVICE_RUNNING:
+            if waited > 0.0:
+                logger.info(
+                    "[2D3D] %s ready after %.1f s: moving to it without "
+                    "leaving 3D", os.path.basename(args[0]), waited)
+        else:
+            logger.info(
+                "[2D3D] %s not ready (state %d after %.1f s): moving to it "
+                "the direct way", os.path.basename(args[0]), state, waited)
+        # The hold ends by itself when a renderer attaches; the record is kept
+        # so that switching the conversion off before that releases it.
+        pending['committed'] = True
+        return True
+
+    def _synth3d_handover_cancel(self):
+        """Forget the graph being prepared and let the registry have it back."""
+        pending = getattr(self, '_synth3d_handover', None)
+        self._synth3d_handover = None
+        timer = getattr(self, '_synth3d_handover_timer', None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        if pending is None:
+            return
+        release = getattr(self._synth3d_native_module(),
+                          'synth3d_service_release', None)
+        if callable(release):
+            try:
+                release(*pending['args'])
+            except Exception:
+                logger.debug("[2D3D] depth service release failed",
+                             exc_info=True)
+
+    def _synth3d_handover_arm_timer(self):
+        timer = getattr(self, '_synth3d_handover_timer', None)
+        if timer is None:
+            try:
+                timer = QTimer(self)
+            except TypeError:
+                timer = QTimer()       # non-QObject host (test stub)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._synth3d_handover_tick)
+            self._synth3d_handover_timer = timer
+        if not timer.isActive():
+            timer.start(SYNTH3D_HANDOVER_POLL_MS)
+
+    def _synth3d_handover_tick(self):
+        pending = getattr(self, '_synth3d_handover', None)
+        if (pending is None or pending.get('committed')
+                or not getattr(self, '_synth3d_active', False)):
+            return
+        read_state = getattr(self._synth3d_native_module(),
+                             'synth3d_service_state', None)
+        try:
+            state = int(read_state(*pending['args']))
+        except Exception:
+            state = SYNTH3D_SERVICE_ABSENT
+        if (state == SYNTH3D_SERVICE_LOADING and
+                time.monotonic() - pending['since'] < SYNTH3D_HANDOVER_TIMEOUT_S):
+            self._synth3d_handover_arm_timer()
+            return
+        # The ordinary poll re-reads the evidence and makes the move itself.
+        self._synth3d_poll_status()
+
+    def _synth3d_request_prewarm(self):
+        """Ask every output to prepare the conversion's shaders ahead of the switch.
+
+        True when the request was made: the conversion can be asked for on this
+        media.  Idempotent and cheap (see NativeFramepackWidget.request_synth3d_prewarm);
+        SYLC_SYNTH3D_PREWARM=0 is the exact rollback -- the shaders are then
+        created when the conversion is switched on, as before.
+        """
+        if os.environ.get('SYLC_SYNTH3D_PREWARM', '1') == '0':
+            return False
+        try:
+            if not (self._synth3d_supported() and self._synth3d_eligible()):
+                return False
+            widgets = list(self._display_widgets())
+        except Exception:
+            return False
+        for widget in widgets:
+            request = getattr(widget, 'request_synth3d_prewarm', None)
+            if not callable(request):
+                continue
+            try:
+                request()
+            except Exception:
+                logger.debug("[2D3D] shader preparation request failed",
+                             exc_info=True)
+        return True
+
+    def _synth3d_prewarm_for_media(self):
+        """Frame path: make the request once per media, as soon as it can be made.
+
+        The first frames of a media can come before the player knows what it is
+        playing, so the request is tried on a few of them and then left alone;
+        a media the conversion does not apply to costs three cheap checks.
+        """
+        session = getattr(self, '_media_session_id', None)
+        state = getattr(self, '_synth3d_prewarm_state', None)
+        if state is None or state[0] != session:
+            state = self._synth3d_prewarm_state = [session, 0, 0]
+        attempt = state[2]
+        if attempt < 0:
+            return
+        state[1] += 1
+        if state[1] < SYNTH3D_PREWARM_FRAMES[attempt]:
+            return
+        if (self._synth3d_request_prewarm()
+                or attempt + 1 >= len(SYNTH3D_PREWARM_FRAMES)):
+            state[2] = -1
+        else:
+            state[2] = attempt + 1
+
     def toggle_synth3d(self, enabled, remember=True):
         if enabled and not (self._synth3d_supported() and self._synth3d_eligible()):
             self._synth3d_active = False
@@ -456,10 +773,12 @@ class Synth3DCoordinationMixin:
                 "2D->3D AI needs a 2D video on the native decoder", success=False)
             self._update_synth3d_menu_state()
             return
-        self._synth3d_active = bool(enabled)
-        self._synth3d_pending_cuts = []
-        self._synth3d_matte_cut_seen_ms = -math.inf
-        self._synth3d_matte_floor_pts_ms = -math.inf
+        with _matte_prep_quiesced(self):
+            self._synth3d_active = bool(enabled)
+            with _MATTE_CUT_LOCK:
+                self._synth3d_pending_cuts = []
+                self._synth3d_matte_cut_seen_ms = -math.inf
+                self._synth3d_matte_floor_pts_ms = -math.inf
         # Arm synchronously. Waiting for the 100 ms timeline pump leaves a
         # reachable first-cut window immediately after the user enables 2D->3D.
         owner = getattr(self, '_synth3d_lookahead_thread', None)
@@ -493,6 +812,10 @@ class Synth3DCoordinationMixin:
         # Without it, change_stereo_mode/_set_dual_projector_enabled's `is_3d_enabled`
         # gate left every stereo-mode combo pick a silent no-op during synth3d.
         self.is_3d_enabled = bool(enabled)
+        if enabled:
+            preselect = getattr(self, '_synth3d_preselect_aspect', None)
+            if preselect is not None:
+                preselect()
         self._push_synth3d_to_widgets()
         if enabled:
             self._synth3d_restore_mono_source()
@@ -519,13 +842,18 @@ class Synth3DCoordinationMixin:
             # so detach every live surface synchronously (the native registry
             # hands teardown to its reaper and returns without joining ORT).
             self._synth3d_disable_renderers_now()
+            cancel_handover = getattr(self, '_synth3d_handover_cancel', None)
+            if cancel_handover is not None:
+                cancel_handover()
             if getattr(self, '_synth3d_rearming', False):
-                service = getattr(self, '_synth3d_matte_service', None)
-                if service is not None:
-                    service.reset("depth preset re-arm")
-                clear_matte = getattr(self, '_synth3d_clear_human_matte', None)
-                if clear_matte is not None:
-                    clear_matte()
+                with _matte_prep_quiesced(self):
+                    service = getattr(self, '_synth3d_matte_service', None)
+                    if service is not None:
+                        service.reset("depth preset re-arm")
+                    clear_matte = getattr(
+                        self, '_synth3d_clear_human_matte', None)
+                    if clear_matte is not None:
+                        clear_matte()
             else:
                 stop_matting = getattr(self, '_synth3d_stop_human_matting', None)
                 if stop_matting is not None:
@@ -554,9 +882,25 @@ class Synth3DCoordinationMixin:
             return False
 
         service = getattr(self, '_synth3d_matte_service', None)
-        if service is not None and service.running:
-            service.reset("2D->3D enabled")
-            return True
+        if service is not None:
+            if service.running:
+                with _matte_prep_quiesced(self):
+                    service.reset("2D->3D enabled")
+                self._synth3d_start_matte_prep()
+                return True
+            # 09/08: running is now protocol-thread aware. False with the
+            # process possibly still alive means the service is wedged -- a
+            # framing error killed both stdio threads, so reset() would only
+            # append to a controls queue nobody reads and toggling 2D->3D
+            # off/on never recovered. Detach and stop it (asynchronous; its
+            # threads are bound to their own process, so the in-flight
+            # teardown cannot cross into the fresh one) and fall through to
+            # build a new subprocess below.
+            self._synth3d_matte_service = None
+            try:
+                service.stop()
+            except Exception:
+                logger.exception("[MATANYONE2] wedged worker teardown failed")
         try:
             from sylc.synth3d_matting_service import MatAnyone2Runtime, MatAnyone2Service
             runtime = MatAnyone2Runtime.discover(_SOURCE_ROOT)
@@ -586,11 +930,74 @@ class Synth3DCoordinationMixin:
                 return False
             logger.info("[MATANYONE2] async worker starting at %.1f fps, short-side=%d",
                         target_fps, short_side)
+            self._synth3d_start_matte_prep()
             return True
         except Exception:
             logger.exception("[MATANYONE2] optional worker initialization failed")
             self._synth3d_matte_service = None
             return False
+
+    def _synth3d_start_matte_prep(self):
+        """Run the per-frame matte bridge ahead of presentation, off this
+        thread (see sylc.synth3d_matte_prep for the measurement behind it).
+
+        SYLC_SYNTH3D_MATTE_PREP=0 is an exact rollback: the bridge then runs
+        inside the frame slot, as it did before 2026-12-04.
+        """
+        if os.environ.get('SYLC_SYNTH3D_MATTE_PREP', '1') == '0':
+            return None
+        stage = getattr(self, '_synth3d_matte_stage', None)
+        if stage is not None and stage.alive:
+            return stage
+        try:
+            from sylc.synth3d_matte_prep import MattePrepStage
+            stage = MattePrepStage(
+                lambda planes, pts: Synth3DCoordinationMixin
+                ._synth3d_matte_bridge(self, planes, pts))
+        except Exception:
+            logger.exception("[MATTE-PREP] unavailable; the matte bridge "
+                             "stays on the interface thread")
+            stage = None
+        self._synth3d_matte_stage = stage
+        return stage
+
+    def _synth3d_prefeed_matte(self, thread, left_planes, pts_ms, hints=None):
+        """DECODER THREAD: this frame is about to be offered for presentation.
+
+        Hands it to the preparation stage so its matte is ready when the frame
+        slot asks. Never blocks; a frame from a decoder that no longer owns the
+        session is ignored. `hints` is the frame's own motion step (H.264): it
+        is applied just before the frame, as the queued signals used to
+        guarantee when the bridge ran in the frame slot.
+        """
+        if not getattr(self, '_synth3d_active', False):
+            return
+        stage = getattr(self, '_synth3d_matte_stage', None)
+        if stage is None:
+            return
+        if thread is not Synth3DCoordinationMixin._synth3d_lookahead_thread(self):
+            return
+        if isinstance(hints, dict):
+            if stage.post(lambda: Synth3DCoordinationMixin
+                          ._synth3d_matte_note_hints(self, hints)):
+                hints['matte_step_noted'] = True
+        stage.submit(left_planes, pts_ms)
+
+    def _synth3d_prefeed_cut(self, thread, cut_pts_ms):
+        """DECODER THREAD: a shot boundary, confirmed before its own frame is
+        handed to the preparation stage.
+
+        The queued signal carrying the same boundary reaches the interface
+        thread too late for a bridge that now runs ahead of presentation; the
+        0.5 ms de-duplication makes the two reports one epoch change.
+        """
+        if not getattr(self, '_synth3d_active', False):
+            return
+        if getattr(self, '_synth3d_matte_stage', None) is None:
+            return
+        if thread is not Synth3DCoordinationMixin._synth3d_lookahead_thread(self):
+            return
+        Synth3DCoordinationMixin._synth3d_note_cut_boundary(self, cut_pts_ms)
 
     def _synth3d_note_cut_boundary(self, cut_pts_ms):
         """Remember a decoded-future shot boundary for the matte pipeline.
@@ -605,6 +1012,10 @@ class Synth3DCoordinationMixin:
             return False
         if not math.isfinite(cut) or cut < 0.0:
             return False
+        with _MATTE_CUT_LOCK:
+            return Synth3DCoordinationMixin._synth3d_queue_cut_locked(self, cut)
+
+    def _synth3d_queue_cut_locked(self, cut):
         seen = float(getattr(self, '_synth3d_matte_cut_seen_ms', -math.inf))
         if cut <= seen + 0.5:
             return False
@@ -646,35 +1057,40 @@ class Synth3DCoordinationMixin:
 
     def _synth3d_apply_matte_cut_if_due(self, video_time_ms, service):
         """Advance the matte shot epoch exactly on the first T0 presentation."""
-        pending = getattr(self, '_synth3d_pending_cuts', None)
-        if not pending:
-            return False
-        try:
-            pts = float(video_time_ms)
-        except (TypeError, ValueError):
-            return False
-        if not math.isfinite(pts):
-            return False
-        due = [c for c in pending if pts >= c - 0.5]
-        if not due:
-            return False
-        # Normally exactly one is due and the queue drains one cut per
-        # presentation.  Several at once means their shots went by faster than
-        # this pump ran: one reset is all that can still be done, so advance to
-        # the LAST of them and count the rest -- a coalesce is not a drop, but
-        # it is not a clean reset either and must not be invisible.
-        cut = due[-1]
-        if len(due) > 1:
-            self._synth3d_cuts_coalesced = getattr(
-                self, '_synth3d_cuts_coalesced', 0) + len(due) - 1
-        self._synth3d_pending_cuts = [c for c in pending if c > cut + 0.5]
+        with _MATTE_CUT_LOCK:
+            pending = getattr(self, '_synth3d_pending_cuts', None)
+            if not pending:
+                return False
+            try:
+                pts = float(video_time_ms)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(pts):
+                return False
+            due = [c for c in pending if pts >= c - 0.5]
+            if not due:
+                return False
+            # Normally exactly one is due and the queue drains one cut per
+            # presentation.  Several at once means their shots went by faster
+            # than this pump ran: one reset is all that can still be done, so
+            # advance to the LAST of them and count the rest -- a coalesce is
+            # not a drop, but it is not a clean reset either and must not be
+            # invisible.
+            cut = due[-1]
+            if len(due) > 1:
+                self._synth3d_cuts_coalesced = getattr(
+                    self, '_synth3d_cuts_coalesced', 0) + len(due) - 1
+            self._synth3d_pending_cuts = [c for c in pending if c > cut + 0.5]
+            # The identity leaves the queue and becomes "seen" in one step: a
+            # second informer reporting the same cut from another thread in
+            # between would queue it again, and reset the epoch twice.
+            self._synth3d_matte_cut_seen_ms = cut
+            self._synth3d_matte_floor_pts_ms = cut
 
         # Generation changes first.  A result already being inferred by the
         # CUDA worker may arrive before it reads the reset control, but the
         # service receiver rejects that old generation unconditionally.
         service.reset(f"shot boundary @{cut:.3f} ms")
-        self._synth3d_matte_cut_seen_ms = cut
-        self._synth3d_matte_floor_pts_ms = cut
         clear_matte = getattr(self, '_synth3d_clear_human_matte', None)
         if clear_matte is not None:
             clear_matte()
@@ -688,8 +1104,23 @@ class Synth3DCoordinationMixin:
 
     def _synth3d_clear_human_matte(self):
         adv = getattr(self, '_synth3d_matte_advector', None)
-        if adv is not None:
-            adv.reset()
+        stage = getattr(self, '_synth3d_matte_stage', None)
+        if stage is not None and stage.on_worker_thread():
+            # The bridge itself advancing the shot epoch, ahead of
+            # presentation. The transport is reset here, in frame order; the
+            # surfaces belong to the interface thread, which clears them when
+            # it collects this frame (_synth3d_human_matte_for_frame).
+            if adv is not None:
+                adv.reset()
+            self._synth3d_matte_surfaces_stale = True
+            return
+        with _matte_prep_quiesced(self):
+            if adv is not None:
+                adv.reset()
+        Synth3DCoordinationMixin._synth3d_clear_matte_surfaces(self)
+
+    def _synth3d_clear_matte_surfaces(self):
+        self._synth3d_matte_surfaces_stale = False
         for widget in self._display_widgets():
             try:
                 widget.set_synth3d_human_matte(None)
@@ -697,9 +1128,17 @@ class Synth3DCoordinationMixin:
                 pass
 
     def _synth3d_stop_human_matting(self, timeout=0.0):
-        self._synth3d_clear_human_matte()
-        service = getattr(self, '_synth3d_matte_service', None)
-        self._synth3d_matte_service = None
+        stage = getattr(self, '_synth3d_matte_stage', None)
+        # Detached first: the decoder thread stops handing frames in, and the
+        # clear below runs on this thread like any other.
+        self._synth3d_matte_stage = None
+        with (stage.quiesced() if stage is not None
+              else contextlib.nullcontext()):
+            self._synth3d_clear_human_matte()
+            service = getattr(self, '_synth3d_matte_service', None)
+            self._synth3d_matte_service = None
+        if stage is not None:
+            stage.stop()
         if service is not None:
             try:
                 service.stop(timeout=timeout)
@@ -756,49 +1195,195 @@ class Synth3DCoordinationMixin:
             fps = None
         return fps, short
 
+    def _synth3d_matte_bridge(self, left_planes, video_time_ms):
+        """One frame through the matte pipeline; frames come in presentation
+        order, from ONE thread.
+
+        That thread is the preparation stage's (sylc.synth3d_matte_prep), which
+        runs this ahead of the frame's presentation, or the frame slot's own
+        when there is no stage. Raises; `_synth3d_human_matte_for_frame` owns
+        the fail-safe.
+        """
+        if not getattr(self, '_synth3d_active', False):
+            return None
+        service = getattr(self, '_synth3d_matte_service', None)
+        if service is None or not service.running:
+            return None
+        self._synth3d_apply_matte_cut_if_due(video_time_ms, service)
+        # Contour lock (05/08): retain the luma of the exact frame being
+        # displayed before the asynchronous submit.  The returned matte
+        # can then be registered from its own source PTS to this PTS on
+        # both H.264 and H.265, independently of codec motion metadata.
+        adv = getattr(self, '_synth3d_matte_advector', None)
+        if adv is None and os.environ.get(
+                'SYLC_SYNTH3D_MATTE_ADVECT', '1') != '0':
+            from sylc.synth3d_matting_service import MatteAdvector
+            adv = self._synth3d_matte_advector = MatteAdvector()
+        if adv is not None:
+            adv.note_frame(left_planes[0], float(video_time_ms))
+        # Procédural (04/08) : asservir cadence/définition au média AVANT
+        # la soumission (no-op quand rien ne change, env épinglés
+        # intouchés). Le fps vient du thread décodeur quand il l'expose ;
+        # le côté court, des plans eux-mêmes.
+        cfg = getattr(service, 'configure_media', None)
+        if cfg is not None:
+            fps, short = self._synth3d_media_pacing(left_planes)
+            cfg(fps=fps, short_side=short)
+        if (getattr(self, '_hevc_mode_active', False)
+                and getattr(service, 'accepts_borrowed_planes', False)
+                and os.environ.get('SYLC_SYNTH3D_MATTE_PACING', '1') != '0'):
+            # The HEVC source copies every plane out of the decoder and
+            # nothing writes to them afterwards: no second copy is needed.
+            service.submit_yuv(left_planes, float(video_time_ms), borrow=True)
+        else:
+            service.submit_yuv(left_planes, float(video_time_ms))
+        matte = service.latest_for_pts(float(video_time_ms))
+        # Second line of defence: even a compatibility/fake service which
+        # does not implement generation invalidation cannot return a mask
+        # captured before the current shot epoch.
+        floor = float(getattr(
+            self, '_synth3d_matte_floor_pts_ms', -math.inf))
+        if (matte is not None and math.isfinite(floor)
+                and float(matte.pts_ms) < floor - 0.5):
+            matte = None
+        # Phase 3 (04/08) : l'alpha 5 Hz est transporté au pts de CETTE
+        # frame par les pas MV accumulés — les gardes de contour suivent
+        # la personne au lieu de sa position d'il y a 200 ms.
+        if adv is not None and matte is not None:
+            matte = adv.advect(matte, float(video_time_ms))
+        return Synth3DCoordinationMixin._synth3d_prepack_matte(self, matte)
+
+    @staticmethod
+    def _synth3d_matte_packer():
+        """The native layout function, when the loaded module has one."""
+        native = sys.modules.get('mvc_demuxer_cpp')
+        renderer = getattr(native, 'NativeRenderer', None)
+        return getattr(renderer, 'synth3d_pack_human_matte', None)
+
+    def _synth3d_prepack_matte(self, matte):
+        """Lay the matte out for the renderers here, once.
+
+        Each renderer used to derive its texture layout from the alpha when it
+        uploaded it: a per-texel pass of about 4.5 ms for the 1228x512 matte,
+        on the interface thread, and once per renderer (3D output and preview:
+        10 to 11 ms of every frame slot that showed a matte, measured
+        2026-12-04). The same native function now runs here -- on the matte
+        preparation thread when there is one -- and the renderers only copy
+        its result. Same function, same bytes.
+
+        Anything unexpected leaves the matte as it is: the renderers then do
+        what they always did. SYLC_SYNTH3D_MATTE_PREPACK=0 switches this off.
+        """
+        if matte is None or getattr(matte, 'packed', None) is not None:
+            return matte
+        if os.environ.get('SYLC_SYNTH3D_MATTE_PREPACK', '1') == '0':
+            return matte
+        try:
+            key = (int(matte.generation), int(matte.sequence),
+                   int(getattr(matte, 'transport_revision', 0)))
+            import dataclasses
+            cached = getattr(self, '_synth3d_matte_pack_cache', None)
+            if (cached is not None and cached[0] == key
+                    and cached[1] is matte.alpha):
+                # One network matte can serve several frames unchanged.
+                return dataclasses.replace(matte, packed=cached[2])
+            pack = Synth3DCoordinationMixin._synth3d_matte_packer()
+            if pack is None:
+                return matte
+            import numpy as np
+            alpha = matte.alpha
+            reliability = getattr(matte, 'reliability', None)
+            if (not isinstance(alpha, np.ndarray) or alpha.dtype != np.uint8
+                    or alpha.ndim != 2 or alpha.size == 0):
+                return matte
+            if reliability is None:
+                packed = pack(alpha)
+            elif (isinstance(reliability, np.ndarray)
+                  and reliability.dtype == np.uint8
+                  and reliability.shape == alpha.shape):
+                packed = pack(alpha, reliability)
+            else:
+                return matte
+            packed.flags.writeable = False
+            self._synth3d_matte_pack_cache = (key, alpha, packed)
+            return dataclasses.replace(matte, packed=packed)
+        except Exception:
+            logger.debug("[MATANYONE2] matte layout not prepared ahead",
+                         exc_info=True)
+            return matte
+
+    # Share of a frame period the frame slot may spend waiting for a matte
+    # that was handed in ahead of time, and the bounds of that wait.
+    SYNTH3D_MATTE_WAIT_SHARE = 0.30
+    SYNTH3D_MATTE_WAIT_MIN_S = 0.004
+    SYNTH3D_MATTE_WAIT_MAX_S = 0.030
+
+    def _synth3d_matte_wait_budget(self):
+        """How long the frame slot may wait for a matte prepared ahead of time
+        (seconds), or None to wait as long as the stage itself allows.
+
+        Bounded for HEVC only. That decoder delivers one frame at a time and
+        waits for this slot: every millisecond spent here beyond what the
+        frame period leaves is a frame it drops (measured 2026-12-04: a lock
+        at half cadence for as long as a matte was applied). The other
+        decoders queue their frames and were not measured; they keep the wait
+        they had. SYLC_SYNTH3D_MATTE_PACING=0 restores it for HEVC as well.
+        """
+        if not getattr(self, '_hevc_mode_active', False):
+            return None
+        if os.environ.get('SYLC_SYNTH3D_MATTE_PACING', '1') == '0':
+            return None
+        period = None
+        try:
+            tft = getattr(getattr(self, 'hevc_thread', None),
+                          'target_frame_time', None)
+            if tft and 0.004 <= float(tft) <= 0.2:
+                fps = Synth3DCoordinationMixin._snap_media_fps(1.0 / float(tft))
+                period = 1.0 / fps if fps else None
+        except Exception:
+            period = None
+        if period is None:
+            period = 1.0 / 24.0
+        return max(Synth3DCoordinationMixin.SYNTH3D_MATTE_WAIT_MIN_S,
+                   min(Synth3DCoordinationMixin.SYNTH3D_MATTE_WAIT_MAX_S,
+                       Synth3DCoordinationMixin.SYNTH3D_MATTE_WAIT_SHARE * period))
+
     def _synth3d_human_matte_for_frame(self, left_planes, video_time_ms):
+        """FRAME SLOT: the matte registered to the frame being presented.
+
+        With a preparation stage the bridge has normally run already, while
+        the frame was waiting for its presentation time, and this only collects
+        the result (measured 2026-12-04: the bridge cost this thread 19 ms per
+        UHD frame). Without one -- SYLC_SYNTH3D_MATTE_PREP=0, or a host that
+        never started it -- the bridge runs here, as it always did.
+        """
         if not getattr(self, '_synth3d_active', False):
             return None
         service = getattr(self, '_synth3d_matte_service', None)
         if service is None or not service.running:
             return None
         try:
-            self._synth3d_apply_matte_cut_if_due(video_time_ms, service)
-            # Contour lock (05/08): retain the luma of the exact frame being
-            # displayed before the asynchronous submit.  The returned matte
-            # can then be registered from its own source PTS to this PTS on
-            # both H.264 and H.265, independently of codec motion metadata.
-            adv = getattr(self, '_synth3d_matte_advector', None)
-            if adv is None and os.environ.get(
-                    'SYLC_SYNTH3D_MATTE_ADVECT', '1') != '0':
-                from sylc.synth3d_matting_service import MatteAdvector
-                adv = self._synth3d_matte_advector = MatteAdvector()
-            if adv is not None:
-                adv.note_frame(left_planes[0], float(video_time_ms))
-            # Procédural (04/08) : asservir cadence/définition au média AVANT
-            # la soumission (no-op quand rien ne change, env épinglés
-            # intouchés). Le fps vient du thread décodeur quand il l'expose ;
-            # le côté court, des plans eux-mêmes.
-            cfg = getattr(service, 'configure_media', None)
-            if cfg is not None:
-                fps, short = self._synth3d_media_pacing(left_planes)
-                cfg(fps=fps, short_side=short)
-            service.submit_yuv(left_planes, float(video_time_ms))
-            matte = service.latest_for_pts(float(video_time_ms))
-            # Second line of defence: even a compatibility/fake service which
-            # does not implement generation invalidation cannot return a mask
-            # captured before the current shot epoch.
-            floor = float(getattr(
-                self, '_synth3d_matte_floor_pts_ms', -math.inf))
-            if (matte is not None and math.isfinite(floor)
-                    and float(matte.pts_ms) < floor - 0.5):
-                matte = None
-            # Phase 3 (04/08) : l'alpha 5 Hz est transporté au pts de CETTE
-            # frame par les pas MV accumulés — les gardes de contour suivent
-            # la personne au lieu de sa position d'il y a 200 ms.
-            if adv is not None and matte is not None:
-                matte = adv.advect(matte, float(video_time_ms))
-            return matte
+            stage = getattr(self, '_synth3d_matte_stage', None)
+            if stage is not None:
+                budget = Synth3DCoordinationMixin._synth3d_matte_wait_budget(self)
+                if budget is None:
+                    status, value = stage.take(left_planes, video_time_ms)
+                else:
+                    status, value = stage.take(left_planes, video_time_ms,
+                                               ahead_timeout=budget)
+                if status == 'failed':
+                    raise value
+                if status != 'unavailable':
+                    if getattr(self, '_synth3d_matte_surfaces_stale', False):
+                        # The bridge advanced the shot epoch on its own thread.
+                        clear_surfaces = (Synth3DCoordinationMixin
+                                          ._synth3d_clear_matte_surfaces)
+                        clear_surfaces(self)
+                    return value if status == 'ready' else None
+            # Class-qualified: lightweight hosts carry the bridge's inputs,
+            # not the mixin.
+            return Synth3DCoordinationMixin._synth3d_matte_bridge(
+                self, left_planes, video_time_ms)
         except Exception:
             # Matting is guidance, never a dependency of depth synthesis.
             logger.exception("[MATANYONE2] frame bridge failed; disabling matte guidance")
@@ -890,6 +1475,14 @@ class Synth3DCoordinationMixin:
                 w._synth3d_pushed = None
             except Exception:
                 pass
+            # The 3D output's Present may be in hand on a thread of its own
+            # (2D->3D active): the renderer is used here once it is over.
+            settle = getattr(w, 'settle_renderer', None)
+            if settle is not None:
+                try:
+                    settle()
+                except Exception:
+                    pass
             r = getattr(w, '_r', None)
             if r is None:
                 continue
@@ -937,6 +1530,12 @@ class Synth3DCoordinationMixin:
         def clear_override(reason):
             if override is None:
                 return False
+            ready = getattr(self, '_synth3d_handover_ready', None)
+            if ready is not None:
+                back_model, back_side = self._synth3d_model_path()
+                if not ready(back_model, self._synth3d_ort_dir(back_model),
+                             back_side):
+                    return False       # the square service is loading
             logger.info("[2D3D] %s; returning to the square graph", reason)
             self._synth3d_aspect_override = None
             self._synth3d_aspect_unavailable_key = None
@@ -1031,6 +1630,11 @@ class Synth3DCoordinationMixin:
                     "the newly matching rectangle is not TensorRT-attested")
             return False
 
+        ready = getattr(self, '_synth3d_handover_ready', None)
+        if ready is not None and not ready(
+                selection.model_path, candidate_runtime, side,
+                selection.grid_width, selection.grid_height):
+            return False               # its depth service is loading
         self._synth3d_aspect_override = (base_key, side, selection)
         self._synth3d_aspect_unavailable_key = None
         if has_matte:
@@ -1141,6 +1745,9 @@ class Synth3DCoordinationMixin:
                     self, '_synth3d_matte_advector', None)
                 if matte_advector is not None:
                     diag["contour_lock"] = matte_advector.status()
+                matte_stage = getattr(self, '_synth3d_matte_stage', None)
+                if matte_stage is not None:
+                    diag["prep"] = matte_stage.status()
                 logger.info("[MATANYONE2] %s", diag)
             self._synth3d_poll_last_log = now
         if "state=error" in st:
@@ -1288,19 +1895,29 @@ class Synth3DCoordinationMixin:
         # seek can actually invalidate: see SYNTH3D_SEEK_KEEP_ASPECT for why a
         # coded-dimension selection is kept and what the detour costs.
         override = getattr(self, '_synth3d_aspect_override', None)
+        # A graph being prepared was chosen from the evidence of the position
+        # the viewer is leaving: the new one earns its own.
+        pending = getattr(self, '_synth3d_handover', None)
+        if pending is not None and not pending.get('committed'):
+            self._synth3d_handover_cancel()
         if override is not None and not _synth3d_seek_keeps_aspect(override):
             self._synth3d_aspect_override = None
             self._synth3d_aspect_unavailable_key = None
             self._push_synth3d_to_widgets()
-        matte_service = getattr(self, '_synth3d_matte_service', None)
-        if matte_service is not None:
-            matte_service.reset("media seek")
-        self._synth3d_pending_cuts = []
-        self._synth3d_matte_cut_seen_ms = -math.inf
-        self._synth3d_matte_floor_pts_ms = -math.inf
-        clear_matte = getattr(self, '_synth3d_clear_human_matte', None)
-        if clear_matte is not None:
-            clear_matte()
+        # One exclusive step: a bridge call overlapping this reset could
+        # restore a pre-seek shot floor after it, and reject every matte until
+        # playback passed the old position again.
+        with _matte_prep_quiesced(self):
+            matte_service = getattr(self, '_synth3d_matte_service', None)
+            if matte_service is not None:
+                matte_service.reset("media seek")
+            with _MATTE_CUT_LOCK:
+                self._synth3d_pending_cuts = []
+                self._synth3d_matte_cut_seen_ms = -math.inf
+                self._synth3d_matte_floor_pts_ms = -math.inf
+            clear_matte = getattr(self, '_synth3d_clear_human_matte', None)
+            if clear_matte is not None:
+                clear_matte()
         for w in self._display_widgets():
             r = getattr(w, '_r', None)
             try:
@@ -1308,6 +1925,9 @@ class Synth3DCoordinationMixin:
                     w, 'reset_synth3d_lookahead', None)
                 if reset_lookahead is not None:
                     reset_lookahead("media seek")
+                    # The purge waits for a Present in hand on the 3D output's
+                    # own thread and may release a failed renderer: read again.
+                    r = getattr(w, '_r', None)
                 if r is not None:
                     r.synth3d_notify_seek()
             except (AttributeError, TypeError):
@@ -1323,7 +1943,82 @@ class Synth3DCoordinationMixin:
                 return candidate
         return None
 
-    def _open_model_download_dialog(self):
+    def _synth3d_matte_manifest_path(self):
+        """The human matte's manifest, found like the depth one."""
+        from sylc import matte_fetcher
+        for root in dict.fromkeys(
+                (os.path.dirname(os.path.abspath(sys.argv[0])), _SOURCE_ROOT)):
+            candidate = os.path.join(root, 'models',
+                                     matte_fetcher.MANIFEST_NAME)
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def _synth3d_matte_runtime_found(self):
+        """Is there a matte runtime the player can start right now? The same
+        lookup `_synth3d_start_human_matting` makes, so the menu cannot say
+        "installed" about something a conversion would not find."""
+        try:
+            from sylc.synth3d_matting_service import MatAnyone2Runtime
+            return MatAnyone2Runtime.discover(_SOURCE_ROOT) is not None
+        except Exception:
+            logger.exception("[MATANYONE2] runtime lookup failed")
+            return False
+
+    def _synth3d_matte_gpu(self):
+        """The CUDA device the matte would run on, or None. Asked once: the
+        card does not change while the player runs, and this is called every
+        time the menu opens."""
+        if not hasattr(self, '_synth3d_matte_gpu_cached'):
+            try:
+                from sylc import trt_runtime
+                self._synth3d_matte_gpu_cached = trt_runtime.detect_gpu()
+            except Exception:
+                self._synth3d_matte_gpu_cached = None
+        return self._synth3d_matte_gpu_cached
+
+    def _synth3d_matte_menu_state(self):
+        """(text, state) for the menu's "Human matte" row -- see
+        PremiumControlsOverlay.set_synth3d_matte_summary for the three
+        states."""
+        if self._synth3d_matte_runtime_found():
+            return "installed", 'ready'
+        manifest_path = self._synth3d_matte_manifest_path()
+        if manifest_path is None:
+            return "not part of this build", 'unavailable'
+        try:
+            from sylc import matte_fetcher
+            # Read once: the manifest is part of the install and this runs
+            # every time the menu opens.
+            manifest = getattr(self, '_synth3d_matte_manifest_cached', None)
+            if manifest is None:
+                manifest = matte_fetcher.load_manifest(manifest_path)
+                self._synth3d_matte_manifest_cached = manifest
+            gpu = self._synth3d_matte_gpu()
+            if gpu is None or gpu.sm < manifest.min_compute_capability:
+                return "needs an NVIDIA graphics card", 'unavailable'
+            # Directory lookups only -- where a new install would go is the
+            # dialog's question, and answering it probes the disk for write
+            # access.
+            interrupted = any(
+                os.path.isdir(matte_fetcher.staging_dir(directory))
+                for directory in sylc_matte_dirs())
+        except Exception:
+            logger.exception("[MATANYONE2] install state lookup failed")
+            return "", 'missing'
+        if interrupted:
+            return "click to resume the install", 'missing'
+        return "click to install", 'missing'
+
+    def _open_human_matte_dialog(self):
+        """The menu's "Human matte" row. One click: with nothing installed the
+        dialog opens straight on the install's confirmation; otherwise it
+        opens on the state of everything fetched on demand."""
+        _text, state = self._synth3d_matte_menu_state()
+        self._open_model_download_dialog(
+            start_matte_install=(state == 'missing'))
+
+    def _open_model_download_dialog(self, start_matte_install=False):
         manifest = self._synth3d_manifest_path()
         if manifest is None:
             self.show_3d_notification(
@@ -1344,8 +2039,17 @@ class Synth3DCoordinationMixin:
                 # the dialog's modality does not stop a decode. With a file
                 # loaded the TensorRT action is refused outright rather than
                 # competing with playback for the card.
-                playback_active=bool(getattr(self, 'has_media', False)))
+                playback_active=bool(getattr(self, 'has_media', False)),
+                # The human matte is provisioned by the same dialog. It is
+                # told where to look and where to install; what it finds there
+                # is its own business.
+                matte_manifest_path=self._synth3d_matte_manifest_path(),
+                matte_dirs=sylc_matte_dirs(),
+                matte_install_dir=sylc_matte_install_dir(),
+                matte_runtime_found=self._synth3d_matte_runtime_found(),
+                start_matte_install=bool(start_matte_install))
             dialog.exec()
+            matte_installed = bool(getattr(dialog, 'matte_installed', False))
         except Exception:
             logger.exception("[2D3D] model download dialog failed")
             self.show_3d_notification("Could not open the model downloader",
@@ -1358,6 +2062,18 @@ class Synth3DCoordinationMixin:
         # media event happens to recompute it.
         self._update_synth3d_menu_state()
         self._update_3d_button_state()
+        # Models installed while a film plays: its outputs can prepare now.
+        request_prewarm = getattr(self, '_synth3d_request_prewarm', None)
+        if request_prewarm is not None:
+            request_prewarm()
+        if matte_installed:
+            # Installed while a conversion runs: it starts now, as it would
+            # have at the toggle -- the user asked for it a minute ago and
+            # should not have to switch 2D->3D off and on to get it.
+            logger.info("[MATANYONE2] runtime installed on demand")
+            self._synth3d_matte_unavailable_logged = False
+            if getattr(self, '_synth3d_active', False):
+                self._synth3d_start_human_matting()
 
     def _update_synth3d_menu_state(self):
         ov = getattr(self, 'controls_overlay', None)
@@ -1446,6 +2162,8 @@ class Synth3DCoordinationMixin:
             ov.set_synth3d_models_summary(
                 " + ".join(packs) + " installed" if packs else "none installed",
                 bool(packs))
+        if hasattr(ov, 'set_synth3d_matte_summary'):
+            ov.set_synth3d_matte_summary(*self._synth3d_matte_menu_state())
         st = None
         for w in self._display_widgets():
             r = getattr(w, '_r', None)

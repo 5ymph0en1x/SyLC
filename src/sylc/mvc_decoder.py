@@ -686,6 +686,102 @@ def _annexb_has_idr(data):
         pos += 3
 
 
+def _annexb_nal_types(data, limit=64):
+    """NAL unit types of an Annex-B access unit, in order (at most ``limit``)."""
+    buf = bytes(data)
+    types, pos, n = [], 0, len(buf)
+    while len(types) < limit:
+        pos = buf.find(b'\x00\x00\x01', pos)
+        if pos < 0 or pos + 3 >= n:
+            break
+        types.append(buf[pos + 3] & 0x1F)
+        pos += 3
+    return types
+
+
+def _annexb_first_slice_type(data):
+    """slice_type % 5 of the first coded slice (NAL 1 or 5) of an Annex-B
+    access unit: 0 P, 1 B, 2 I, 3 SP, 4 SI. None when there is none or the
+    header cannot be read."""
+    buf = bytes(data)
+    pos, n = 0, len(buf)
+    while True:
+        pos = buf.find(b'\x00\x00\x01', pos)
+        if pos < 0 or pos + 4 >= n:
+            return None
+        if buf[pos + 3] & 0x1F in (1, 5):
+            raw = buf[pos + 4:pos + 20]
+            # Emulation prevention: 00 00 03 -> 00 00 inside the header.
+            rbsp = bytearray()
+            zeros = 0
+            for b in raw:
+                if zeros >= 2 and b == 3:
+                    zeros = 0
+                    continue
+                rbsp.append(b)
+                zeros = zeros + 1 if b == 0 else 0
+            bits = ''.join(f'{b:08b}' for b in rbsp)
+            index = 0
+
+            def ue():
+                nonlocal index
+                leading = 0
+                while index < len(bits) and bits[index] == '0':
+                    leading += 1
+                    index += 1
+                if index >= len(bits) or leading > 31:
+                    raise ValueError('truncated slice header')
+                index += 1
+                value = int(bits[index:index + leading], 2) if leading else 0
+                index += leading
+                return (1 << leading) - 1 + value
+            try:
+                ue()                     # first_mb_in_slice
+                return ue() % 5          # slice_type
+            except ValueError:
+                return None
+        pos += 3
+
+
+def _is_bd_entry_point(base, dep=None):
+    """True for an access unit edge264 can start decoding from although it
+    holds no IDR: an I picture that carries its sequence parameter set (and,
+    for MVC, the subset SPS in the dependent view). A BD3D has such a
+    picture about every second (its entry points) while its IDRs can be ten
+    seconds apart. Measured on three discs (*Dawn of the Planet of the Apes*,
+    *Avatar: Fire and Ash*, *Avatar*): every picture decoded from one is
+    identical, both eyes and every plane, to the same picture decoded from
+    the IDR before it, as long as the open GOP's leading pictures (shown
+    before the entry, referring to the GOP before it) are not fed."""
+    try:
+        if 7 not in _annexb_nal_types(base) or _annexb_first_slice_type(base) != 2:
+            return False
+        if dep is not None and len(dep) and 15 not in _annexb_nal_types(dep):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _entry_points_enabled():
+    """Rollback switch: SYLC_MVC_ENTRY_POINTS=0 restores IDR-only starts."""
+    return os.environ.get('SYLC_MVC_ENTRY_POINTS', '1').strip() != '0'
+
+
+def _native_start_decision(base, dep, is_keyframe, entry_points=True):
+    """Where the native pipeline may start decoding after a seek, a junction
+    restart or at startup: 'flagged' (the demuxer's keyframe flag), 'idr'
+    (an IDR the flag missed), 'entry' (a Blu-ray entry point, see
+    _is_bd_entry_point), or None (keep waiting)."""
+    if is_keyframe:
+        return 'flagged'
+    if _annexb_has_idr(base):
+        return 'idr'
+    if entry_points and _is_bd_entry_point(base, dep):
+        return 'entry'
+    return None
+
+
 def create_demuxer(filepath):
     """Demuxer selection shared by MVCDecoderThread and ThumbnailService.
     Returns (unopened_demuxer, effective_path). effective_path differs from
@@ -727,41 +823,125 @@ def convert_avcc_to_annexb(codec_private):
     return out or b''
 
 
+def _segment_trim(segment):
+    """(trim_head_s, trim_tail_s) of a feature segment: how much of its clip the
+    PlayItem leaves out at each end (bluray_disc._segment_bounds). (0.0, 0.0)
+    for a segment that plays its whole clip, or that carries no such fields."""
+    try:
+        return (max(0.0, float((segment or {}).get('trim_head_s') or 0.0)),
+                max(0.0, float((segment or {}).get('trim_tail_s') or 0.0)))
+    except (TypeError, ValueError, AttributeError):
+        return (0.0, 0.0)
+
+
 class SequenceDemuxer:
     """Plays a Blu-ray feature split into several seamless-branching segments
-    (e.g. 00016->00020->00022->00026->00028) as ONE continuous MVC stream, so the
-    decoder/player can treat a multi-clip feature exactly like a single clip.
+    (e.g. 00016->00020->00022->00026->00028) as ONE continuous H.264/MVC stream,
+    so the decoder/player can treat a multi-clip 2D or 3D feature like one clip.
 
-    Wraps one MVCSSIFDemuxer at a time (the 'current' segment) and:
-      - read_next_frame_pair() delegates to the current segment; at that segment's EOS
-        it transparently opens the NEXT segment and continues, returning success=False
-        only after the LAST segment. Every returned timestamp is shifted by the
-        segment's global start so the decoder sees one global timeline (matching the
-        mpv EDL audio clock).
-      - seek(global_ms) maps the global time to (segment, local) and switches segments.
-      - get_external_duration / cues are made sequence-safe; any other attribute is
-        delegated to the current segment's demuxer.
+    Wraps one MVCSSIFDemuxer (3D) or MVCM2TSDemuxer (2D) at a time.
+
+    Global timeline. Segment i starts at the sum of the durations before it,
+    the timeline mpv's EDL plays the audio on. A frame of segment i at clip time
+    t (the inner demuxer's clock: 0 = the clip's first picture) is at
+    offset[i] + t - in[i], where in[i] is the PlayItem's IN inside its clip
+    (0 when the PlayItem plays the clip from its start).
+
+    Two ways the decoder thread reads it:
+      - read_next_frame_pair() (ctypes pipeline): delegates to the current
+        segment; at its end (EOS, or the PlayItem's OUT) it opens the NEXT
+        segment and continues, returning success=False only after the LAST one.
+        Timestamps come back on the global timeline.
+      - read_next_into_ring(ring) (native pipeline): the inner demuxer pushes
+        straight into the C++ ring, so neither the junction nor the timestamp
+        can be handled on the way in. The wrapper continues into the next
+        segment itself and keeps, in ring order, how many entries each segment
+        pushed; the pipeline hands every popped entry to map_ring_entry(),
+        which puts its timestamp on the global timeline and says whether to
+        decode it. Before this existed the native pipeline delegated the read
+        to the first segment's demuxer and ended the film at its last frame
+        (a five-clip BD3D stopped at 14:24).
+
+    A PlayItem that plays only PART of its clip (bluray_disc 'trim_head_s' /
+    'trim_tail_s'):
+      - head: at the junction the clip is entered at its IN, through the same
+        frame-accurate seek tables as a user seek; the pipeline decodes from
+        the keyframe before IN and presents from IN (map_ring_entry asks for
+        that pre-roll, see 'junction').
+      - tail: the first access unit at or past OUT ends the segment; nothing
+        after it in that clip is decoded (a B-frame that would follow it in
+        decode order and display before OUT is the one picture this can cost,
+        at a junction the playlist itself marks as non-seamless).
+    A segment that plays its whole clip keeps exactly the behaviour it had.
+
+    seek(global_ms) maps the global time to (segment, local) and switches
+    segments. Setters the pipeline applies to the demuxer (subtitle PID,
+    stream tap) are replayed on every segment demuxer opened afterwards, and
+    subtitle blocks come back on the global timeline. Any other attribute is
+    delegated to the current segment's demuxer.
     Each segment gets its own CLPI EP_map / SSIF exact seek table and its own clip
     duration, so frame-accurate seeking keeps working per clip.
     """
 
+    # Applied once by the pipeline; a demuxer opened later must get them too.
+    _REPLAYED_SETTERS = ('set_subtitle_pid', 'set_subtitle_track',
+                         'enable_stream_tap', 'disable_stream_tap')
+    # Entering a PlayItem at its IN: the clip is entered this long before IN
+    # and pre-rolled up to it, so that the picture decoding starts from lies
+    # before IN. The native pipeline starts at a Blu-ray entry point (an I
+    # picture with its parameter sets, about one a second); with entry points
+    # switched off it waits for an IDR, and IDRs can be ten seconds apart on a
+    # BD3D (measured: 602.9 s, 612.9 s on one disc).
+    JUNCTION_PREROLL_ENTRY_MS = 1_500
+    JUNCTION_PREROLL_IDR_MS = 10_500
+
+    @property
+    def JUNCTION_PREROLL_MS(self):
+        return (self.JUNCTION_PREROLL_ENTRY_MS if _entry_points_enabled()
+                else self.JUNCTION_PREROLL_IDR_MS)
+    # A frame within this of a PlayItem bound belongs to it (rounding of the
+    # 45 kHz IN/OUT and of the demuxer's millisecond clock).
+    _BOUND_TOLERANCE_MS = 2
+
     def __init__(self, segments, make_demuxer):
-        # segments: ordered [{'path': ssif, 'duration_s': float, ...}]
+        # segments: ordered [{'path': ssif|m2ts, 'duration_s': float, ...}]
         self._segments = list(segments)
-        self._make = make_demuxer                 # callable () -> a fresh MVCSSIFDemuxer
+        self._make = make_demuxer                 # callable () -> a fresh clip demuxer
         self._offsets_ms = []                     # cumulative global start (ms) per segment
+        self._in_ms = []                          # PlayItem IN, clip time (ms)
+        self._out_ms = []                         # PlayItem OUT, clip time (ms); None = clip end
         acc = 0
         for s in self._segments:
             self._offsets_ms.append(acc)
-            acc += int(round(float(s.get('duration_s', 0.0)) * 1000))
+            duration_ms = int(round(float(s.get('duration_s', 0.0)) * 1000))
+            head_s, tail_s = _segment_trim(s)
+            in_ms = int(round(head_s * 1000))
+            self._in_ms.append(in_ms)
+            self._out_ms.append(in_ms + duration_ms if tail_s > 0.0 else None)
+            acc += duration_ms
         self._total_ms = acc
         self._idx = 0
         self._inner = None
         self._offset_ms = 0
         self._primed = False                      # current inner has read >=1 frame (seek-ready)
         self.clip_changed = False                 # True right after an auto-advance (junction hook)
+        self._replay = []                         # [(setter, args, kwargs)] in call order
+        # Ring bookkeeping (native pipeline): segment of every entry pushed and
+        # not yet popped, as runs [segment, count] in ring (FIFO) order.
+        self._runs = deque()
+        self._last_seq = None
+        self._tail_done = set()                   # segments whose OUT was reached
+        self._mapped_segment = None               # segment of the last mapped entry
+        self.junctions = 0
 
-    def _open_segment(self, i):
+    # ---- helpers -------------------------------------------------------------
+    def _is_trimmed(self, i):
+        return self._in_ms[i] > 0 or self._out_ms[i] is not None
+
+    def _to_global(self, i, ts_ms):
+        return ts_ms + self._offsets_ms[i] - self._in_ms[i]
+
+    def _open_segment(self, i, *, at_in=False):
         seg = self._segments[i]
         inner = self._make()
         if not inner.open(seg['path']):
@@ -769,20 +949,64 @@ class SequenceDemuxer:
             return False
         try:
             if hasattr(inner, 'set_external_duration_ms') and seg.get('duration_s'):
-                inner.set_external_duration_ms(int(round(float(seg['duration_s']) * 1000)))
+                duration_s = float(seg['duration_s'])
+                if self._is_trimmed(i) and seg.get('clip_end_s') and seg.get('clip_start_s'):
+                    # The demuxer's position maths runs over the whole clip file.
+                    duration_s = float(seg['clip_end_s']) - float(seg['clip_start_s'])
+                inner.set_external_duration_ms(int(round(duration_s * 1000)))
         except Exception:
             pass
         _apply_bd_seek_tables(inner, seg['path'])
+        for name, args, kwargs in self._replay:
+            try:
+                getattr(inner, name)(*args, **kwargs)
+            except Exception as exc:
+                logger.warning(f"[SEQ-DEMUX] {name} not re-applied to segment {i+1}: {exc}")
         if self._inner is not None and self._inner is not inner:
             try: self._inner.close()
             except Exception: pass
         self._inner = inner
         self._idx = i
+        self._tail_done.discard(i)
         self._offset_ms = self._offsets_ms[i]
         self._primed = False                      # fresh demuxer: must read >=1 frame before seek
+        if at_in and self._in_ms[i] > 0:
+            # Entering a PlayItem that starts inside its clip: go to the IDR
+            # before its IN (see JUNCTION_PREROLL_MS); the pipeline pre-rolls.
+            self._prime()
+            try:
+                inner.seek(int(max(0, self._in_ms[i] - self.JUNCTION_PREROLL_MS)))
+            except Exception as exc:
+                logger.warning(f"[SEQ-DEMUX] segment {i+1}: seek to IN failed: {exc}")
         logger.info(f"[SEQ-DEMUX] Segment {i+1}/{len(self._segments)}: {os.path.basename(seg['path'])} "
-                    f"@ global {self._offset_ms/1000.0:.1f}s")
+                    f"@ global {self._offset_ms/1000.0:.1f}s"
+                    + (f" (clip {self._in_ms[i]/1000.0:.3f}s.."
+                       + (f"{self._out_ms[i]/1000.0:.3f}s" if self._out_ms[i] is not None else "end")
+                       + ")" if self._is_trimmed(i) else ""))
         return True
+
+    def _advance(self):
+        """Open the next segment at its IN. False after the last one."""
+        if self._idx + 1 >= len(self._segments):
+            return False
+        logger.info(f"[SEQ-DEMUX] junction: segment {self._idx+1} -> {self._idx+2}")
+        if not self._open_segment(self._idx + 1, at_in=True):
+            return False
+        self.clip_changed = True
+        self.junctions += 1
+        return True
+
+    def _prime(self):
+        # A freshly-(re)opened Blu-ray demuxer only seeks correctly after reading >=1 frame
+        # (the first read initialises its stream / PTS state); otherwise seek() can snap
+        # back to the clip start. Prime it once — the frame is discarded since we seek away
+        # immediately. (Plain junctions don't hit this: they read from the start.)
+        if not self._primed:
+            try:
+                self._inner.read_next_frame_pair()
+            except Exception:
+                pass
+            self._primed = True
 
     def _shift(self, d):
         """Shift a frame dict's timestamp into the global timeline."""
@@ -790,27 +1014,127 @@ class SequenceDemuxer:
             try:
                 ts = d.get('timestamp')
                 if ts is not None:
-                    d['timestamp'] = ts + self._offset_ms
+                    d['timestamp'] = self._to_global(self._idx, ts)
             except Exception:
                 pass
         return d
 
+    @staticmethod
+    def _pair_ts(base, dep):
+        for d in (base, dep):
+            try:
+                if d and d.get('timestamp') is not None:
+                    return float(d['timestamp'])
+            except Exception:
+                pass
+        return None
+
+    def _past_out(self, i, ts_ms):
+        out = self._out_ms[i]
+        return out is not None and ts_ms is not None and ts_ms >= out - self._BOUND_TOLERANCE_MS
+
     # ---- demuxer interface the decoder thread relies on ----
     def open(self, _path=None):
-        return self._open_segment(0)
+        self._runs.clear()
+        self._last_seq = None
+        self._tail_done.clear()
+        self._mapped_segment = None
+        if not self._open_segment(0, at_in=True):
+            return False
+        self._runs.append([0, 0])
+        return True
 
     def read_next_frame_pair(self):
         while True:
-            success, base, dep = self._inner.read_next_frame_pair()
-            if success:
-                self._primed = True               # this inner is now seek-ready
-                return True, self._shift(base), self._shift(dep)
-            if self._idx + 1 < len(self._segments):
-                logger.info(f"[SEQ-DEMUX] junction: segment {self._idx+1} EOS -> next")
-                if self._open_segment(self._idx + 1):
-                    self.clip_changed = True
-                    continue
+            if self._idx not in self._tail_done:
+                success, base, dep = self._inner.read_next_frame_pair()
+                if success:
+                    self._primed = True               # this inner is now seek-ready
+                    if not self._past_out(self._idx, self._pair_ts(base, dep)):
+                        return True, self._shift(base), self._shift(dep)
+                    logger.info(f"[SEQ-DEMUX] segment {self._idx+1} reached its OUT")
+                    self._tail_done.add(self._idx)
+            if self._advance():
+                continue
             return False, None, None  # true end-of-feature
+
+    def read_next_into_ring(self, ring):
+        while True:
+            if self._idx not in self._tail_done:
+                ok = bool(self._inner.read_next_into_ring(ring))
+                if ok:
+                    self._primed = True
+                    if not self._runs or self._runs[-1][0] != self._idx:
+                        self._runs.append([self._idx, 0])
+                    self._runs[-1][1] += 1
+                    return True
+                at_eof = getattr(self._inner, 'at_eof', None)
+                if at_eof is not None and not at_eof():
+                    return False              # a bounded no-pair scan, not the clip's end
+            if not self._advance():
+                return False
+            self._runs.append([self._idx, 0])
+
+    def map_ring_entry(self, seq, ts_ms):
+        """Place one entry popped from the ring (native pipeline) on the feature.
+
+        Returns (global_ts_ms, action, junction):
+          action   'decode', or 'skip' for an entry past its PlayItem's OUT;
+          junction None, or {'segment': i, 'global_start_ms': ms,
+                   'reset': bool} on the first decoded entry of a segment
+                   after another one. 'reset' asks the pipeline to present
+                   what the decoder holds, then restart decoding here as a
+                   seek does (pre-rolling up to global_start_ms): needed when
+                   either side of the junction is only part of its clip.
+        Entries are attributed to segments in push order. A gap in the
+        ring's sequence numbers (an entry the ring dropped) is skipped over.
+        """
+        if self._last_seq is not None and seq is not None and seq > self._last_seq + 1:
+            self._consume(seq - self._last_seq - 1)
+        if seq is not None:
+            self._last_seq = seq
+        segment = self._consume(1)
+        if segment is None:
+            segment = self._idx
+        local = float(ts_ms) if ts_ms is not None else None
+        if segment in self._tail_done or self._past_out(segment, local):
+            if segment not in self._tail_done:
+                logger.info(f"[SEQ-DEMUX] segment {segment+1} reached its OUT")
+                self._tail_done.add(segment)
+            return (self._to_global(segment, local) if local is not None else None,
+                    'skip', None)
+        junction = None
+        previous = self._mapped_segment
+        if previous is not None and segment != previous:
+            junction = {'segment': segment,
+                        'global_start_ms': float(self._offsets_ms[segment]),
+                        'reset': self._is_trimmed(segment) or self._is_trimmed(previous)}
+        self._mapped_segment = segment
+        return (self._to_global(segment, local) if local is not None else None,
+                'decode', junction)
+
+    def _consume(self, n):
+        segment = None
+        while n > 0 and self._runs:
+            head = self._runs[0]
+            segment = head[0]
+            take = min(n, head[1])
+            head[1] -= take
+            n -= take
+            if head[1] <= 0 and len(self._runs) > 1:
+                self._runs.popleft()
+            elif head[1] <= 0:
+                break
+        return segment
+
+    def at_eof(self):
+        # The feature ends with its last segment, not with whichever clip is open.
+        if self._idx + 1 < len(self._segments):
+            return False
+        if self._idx in self._tail_done:
+            return True
+        at_eof = getattr(self._inner, 'at_eof', None)
+        return bool(at_eof()) if at_eof is not None else True
 
     def seek(self, global_ms):
         global_ms = max(0, int(global_ms))
@@ -820,25 +1144,35 @@ class SequenceDemuxer:
                 i = k
             else:
                 break
-        local_ms = global_ms - self._offsets_ms[i]
+        local_ms = global_ms - self._offsets_ms[i] + self._in_ms[i]
         if i != self._idx or self._inner is None:
             if not self._open_segment(i):
                 return False
-        # A freshly-(re)opened SSIF demuxer only seeks correctly after reading >=1 frame
-        # (the first read initialises its interleaved-stream / PTS state); otherwise seek()
-        # snaps back to the clip start. Prime it once — the frame is discarded since we seek
-        # away immediately. (Junctions don't hit this: they read from the start sequentially.)
-        if not self._primed:
-            try:
-                self._inner.read_next_frame_pair()
-            except Exception:
-                pass
-            self._primed = True
+        # The ring was cleared by the pipeline before this call: everything
+        # read from here on belongs to segment i.
+        self._runs.clear()
+        self._runs.append([i, 0])
+        self._last_seq = None
+        self._tail_done.discard(i)
+        self._mapped_segment = None
+        self._prime()
         try:
             return bool(self._inner.seek(int(local_ms))) if hasattr(self._inner, 'seek') else True
         except Exception as e:
             logger.warning(f"[SEQ-DEMUX] inner seek error: {e}")
             return False
+
+    def read_subtitle_block(self):
+        ok, block = self._inner.read_subtitle_block()
+        if ok and isinstance(block, dict):
+            block = dict(block)
+            for key in ('timestampMs', 'timestamp', 'pts_ms'):
+                if block.get(key) is not None:
+                    try:
+                        block[key] = self._to_global(self._idx, float(block[key]))
+                    except (TypeError, ValueError):
+                        pass
+        return ok, block
 
     def set_external_duration_ms(self, _ms):
         # per-clip durations are applied when each segment opens; ignore the global value
@@ -865,8 +1199,16 @@ class SequenceDemuxer:
         inner = self.__dict__.get('_inner')
         if inner is None:
             raise AttributeError(name)
-        return getattr(inner, name)
-
+        attr = getattr(inner, name)
+        if name in SequenceDemuxer._REPLAYED_SETTERS and callable(attr):
+            def _recorded(*args, **kwargs):
+                self._replay = [r for r in self._replay
+                                if not (r[0] == name or {r[0], name} == {
+                                    'enable_stream_tap', 'disable_stream_tap'})]
+                self._replay.append((name, args, kwargs))
+                return getattr(self._inner, name)(*args, **kwargs)
+            return _recorded
+        return attr
 
 # MVC Decoding Thread
 # -----------------------------------------------------------------------------
@@ -878,6 +1220,10 @@ class MVCDecoderThread(QThread):
     # consumers/tests, but never make the renderer reconstruct video time from
     # GUI arrival or inference cadence.
     frameYUVTimedReady = Signal(object, object, object)  # (left, right, pts_ms)
+    last_emitted_pts_ms = -1.0  # media time of the newest frame emitted above
+    # Installed by the player: callable(left_planes, pts_ms, motion_hints),
+    # called on this thread just before a frame is emitted. Never blocks.
+    matte_prefeed = None
     # Export MV (04/08) : indices de mouvement du décodeur pour LA frame
     # émise juste avant (dict prêt pour synth3d_set_motion_hints, pts
     # estampillé à l'émission = la même horloge que frameYUVTimedReady).
@@ -915,8 +1261,14 @@ class MVCDecoderThread(QThread):
         self.filepath = filepath
         self.demuxer = None  # Lazy init in run()
         # Multi-segment (seamless-branching) Blu-ray feature: ordered
-        # [{'path','m2ts','duration_s'}]. None or a single segment => normal single clip.
-        self._feature_segments = feature_segments if (feature_segments and len(feature_segments) > 1) else None
+        # [{'path','m2ts','duration_s', 'in_s', 'trim_head_s', ...}]. None, or one
+        # segment that plays its whole clip => normal single clip. One segment that
+        # plays only PART of its clip still goes through SequenceDemuxer, which is
+        # what starts and stops it at the playlist's IN/OUT.
+        self._feature_segments = feature_segments if (
+            feature_segments and (
+                len(feature_segments) > 1
+                or any(_segment_trim(s) != (0.0, 0.0) for s in feature_segments))) else None
         # BD3D backup WITHOUT SSIF interleave (MakeMKV: base + dependent views in
         # SEPARATE .m2ts files). (base_path, dep_path) -> _init_demuxer opens an
         # MVCSSIFDemuxer via open_dual() instead of open(); the demuxer then delivers
@@ -1175,10 +1527,13 @@ class MVCDecoderThread(QThread):
         self._seek_target = time_pos
         self._first_frame_after_seek = True
         self._valid_frames_received = 0  # V39: Reset cold start counter on seek
+        self.mutex.unlock()
+        self._arm_audio_seek_gate()
+        return
 
+    def _arm_audio_seek_gate(self):
         # V7b STRATEGY CHANGE: Fire on Sight + HOLD.
         # Show first frame, then wait for audio to catch up.
-        self.mutex.unlock()
         self._audio_mutex.lock()
         self._audio_gate_locked = False
         self._waiting_for_audio_edge = True # Enable "Show & Hold"
@@ -1186,7 +1541,36 @@ class MVCDecoderThread(QThread):
         self._audio_gate_near_since = None  # V61: settle tracker for the release test
         self._sync_pending = True
         self._audio_mutex.unlock()
-        return
+
+    def _release_or_chain_seek(self, was_paused_before_seek):
+        """End-of-seek handoff: adopt the queued (coalesced) seek target and
+        return True so the caller restarts its decode iteration, or release
+        seek mode and return False."""
+        self.mutex.lock()
+        if self._pending_seek_target is None:
+            self._seek_in_progress = False
+            self.mutex.unlock()
+            return False
+        # Another seek was queued: adopt it with the FULL fresh-seek arming.
+        # Until 2026-08-09 only request/target were re-set here, so a chained
+        # seek inherited the previous seek's partially burned 5 s audio-gate
+        # budget (sustained scrubbing force-released into catch-up) and, when
+        # the presenter had emitted during the stabilization sleep, resumed
+        # without the immediate first-frame feedback.
+        self._seek_target = self._pending_seek_target
+        self._pending_seek_target = None
+        self._seek_requested = True
+        self._first_frame_after_seek = True
+        self._valid_frames_received = 0  # V39, exactly as a fresh seek()
+        # V8 PAUSE FIX: Preserve the original pause state for chained seeks
+        # The GUI may have called resume() via seekFinished signal, corrupting _is_paused
+        # We restore it here so the next seek iteration captures the correct state
+        self._is_paused = was_paused_before_seek
+        self.mutex.unlock()
+        self._arm_audio_seek_gate()
+        # V8 FIX: Still emit seekFinished so GUI can resume rendering
+        self.seekFinished.emit()
+        return True
 
     def set_display_widget(self, widget):
         self._display_widget = widget
@@ -1486,13 +1870,19 @@ class MVCDecoderThread(QThread):
                 logger.info(f"[MVC] dual-file: base={os.path.basename(base_p)} dep={os.path.basename(dep_p)}")
                 self.demuxer = mvc_demuxer_cpp.MVCSSIFDemuxer()
                 self.filepath = base_p  # base clip = seek-table / logging anchor
-            elif self._feature_segments and ext == '.ssif':
-                # Seamless-branching feature: play the ordered SSIF segments as one
-                # continuous stream (timestamps shifted to a global timeline matching
-                # the mpv EDL). The decoder loop sees a normal demuxer.
-                logger.info(f"[MVC-THREAD] Multi-segment feature: {len(self._feature_segments)} SSIF "
-                            f"segments -> SequenceDemuxer (seamless branching)")
-                self.demuxer = SequenceDemuxer(self._feature_segments, mvc_demuxer_cpp.MVCSSIFDemuxer)
+            elif self._feature_segments and ext in ('.ssif', '.m2ts', '.mts', '.ts'):
+                # Seamless-branching feature: SSIF is real MVC; M2TS is a plain H.264
+                # Blu-ray 2D title headed for Synth3D. Both use the same global timeline
+                # as mpv's EDL and the same edge264 frame contract downstream.
+                make_demuxer = (mvc_demuxer_cpp.MVCSSIFDemuxer
+                                if ext == '.ssif'
+                                else mvc_demuxer_cpp.MVCM2TSDemuxer)
+                logger.info(
+                    f"[MVC-THREAD] Multi-segment feature: "
+                    f"{len(self._feature_segments)} {ext[1:].upper()} segments "
+                    f"-> SequenceDemuxer (seamless branching)")
+                self.demuxer = SequenceDemuxer(
+                    self._feature_segments, make_demuxer)
             else:
                 # Selection factored into create_demuxer() — shared with the
                 # ThumbnailService (spec 2026-07-14). Same demuxers as before.
@@ -1515,8 +1905,12 @@ class MVCDecoderThread(QThread):
                 try:
                     if self._dual_pair:
                         self.demuxer = mvc_demuxer_cpp.MVCSSIFDemuxer()
-                    elif self._feature_segments and ext == '.ssif':
-                        self.demuxer = SequenceDemuxer(self._feature_segments, mvc_demuxer_cpp.MVCSSIFDemuxer)
+                    elif self._feature_segments and ext in ('.ssif', '.m2ts', '.mts', '.ts'):
+                        make_demuxer = (mvc_demuxer_cpp.MVCSSIFDemuxer
+                                        if ext == '.ssif'
+                                        else mvc_demuxer_cpp.MVCM2TSDemuxer)
+                        self.demuxer = SequenceDemuxer(
+                            self._feature_segments, make_demuxer)
                     else:
                         self.demuxer, _eff_r = create_demuxer(self.filepath)
                         self.filepath = _eff_r
@@ -2648,25 +3042,10 @@ class MVCDecoderThread(QThread):
                         pass  # Windows exception caught
 
                     # Release seek mode to allow normal decoding (check pending seek first)
-                    self.mutex.lock()
-                    if self._pending_seek_target is not None:
-                        # Another seek was queued
-                        self._seek_target = self._pending_seek_target
-                        self._pending_seek_target = None
-                        self._seek_requested = True
-                        # V8 PAUSE FIX: Preserve the original pause state for chained seeks
-                        # The GUI may have called resume() via seekFinished signal, corrupting _is_paused
-                        # We restore it here so the next seek iteration captures the correct state
-                        self._is_paused = was_paused_before_seek
-                        self.mutex.unlock()
-                        # V8 FIX: Still emit seekFinished so GUI can resume rendering
-                        self.seekFinished.emit()
+                    if self._release_or_chain_seek(was_paused_before_seek):
                         # V8 CRASH FIX: Reset frame_struct even for chained seeks
                         frame_struct = Edge264Frame()
                         continue
-                    else:
-                        self._seek_in_progress = False
-                    self.mutex.unlock()
 
                     # V8 PAUSE FIX: Set pause state BEFORE emitting signals
                     # This allows the GUI to check _is_paused and decide whether to resume MPV
@@ -4382,12 +4761,30 @@ class MVCDecoderThread(QThread):
             hints = frame_data.get('motion_hints')
             if hints is not None and pts_ms >= 0.0:
                 # Même horloge que la frame émise : le worker du service
-                # apparie par pts (±21 ms). Emit before the pixels: queued Qt
-                # delivery preserves sender order, so the compatibility MV
-                # fallback sees the current step rather than remaining one
-                # presentation late.
+                # apparie par pts (±21 ms).
                 hints['pts_ms'] = pts_ms
+            else:
+                hints = None
+            # 2D->3D matte preparation (sylc.synth3d_matte_prep): the bridge
+            # starts on its own thread now, in parallel with the queued hop to
+            # the interface, instead of inside the frame slot. Before the
+            # signals: the stage marks the motion step it has taken, and the
+            # interface must find that mark when the step reaches it.
+            prefeed = getattr(self, 'matte_prefeed', None)
+            if prefeed is not None and pts_ms >= 0.0:
+                try:
+                    prefeed(left_planes, pts_ms, hints)
+                except Exception:
+                    logger.exception("[MVC] matte prefeed failed; disabled")
+                    self.matte_prefeed = None
+            if hints is not None:
+                # Emit before the pixels: queued Qt delivery preserves sender
+                # order, so the compatibility MV fallback sees the current
+                # step rather than remaining one presentation late.
                 self.motionHintsReady.emit(hints)
+            # Read by the player's frame slot: how far behind this emission the
+            # frame it is handling is (a plain float, written before the emit).
+            self.last_emitted_pts_ms = pts_ms
             self.frameYUVTimedReady.emit(left_planes, right_planes, pts_ms)
 
             # Legacy signal for backward compatibility (not used in V7b)
@@ -4601,10 +4998,16 @@ class MVCDecoderThread(QThread):
             if scout is not None and left:
                 try:
                     before = scout.cuts_published
-                    cut_pts_ms = float(data['timestamp']) * 1000.0
-                    scout.push(left[0], cut_pts_ms)
+                    push_pts_ms = float(data['timestamp']) * 1000.0
+                    scout.push(left[0], push_pts_ms)
+                    # The shape discriminator confirms one frame AFTER the cut
+                    # while keeping the event dated at T0: emit the scout-dated
+                    # pts, not this push's pts (T0 + 1 frame), so the direct
+                    # boundary and the advisory pump agree within the
+                    # consumer's 0.5 ms dedup window.
                     if scout.cuts_published != before:
-                        self.lookaheadCutReady.emit(cut_pts_ms)
+                        self.lookaheadCutReady.emit(
+                            float(scout.last_published_cut_pts_ms))
                 except Exception:
                     logger.exception("[LOOKAHEAD] repaired-PTS scout push failed")
                     self._lookahead_enabled = False
@@ -5712,6 +6115,15 @@ class MVCDecoderThread(QThread):
 
             eos = False
             waiting_for_keyframe = True
+            junction_preroll = False
+            skipping_ring_entries = False
+            # Blu-ray entry points (see _is_bd_entry_point), and the time
+            # before which the entry decoding started at hides leading pictures.
+            entry_points_enabled = _entry_points_enabled()
+            leading_before_ms = None
+            # SequenceDemuxer (multi-clip Blu-ray feature) maps every ring entry
+            # onto the feature's timeline; a single-clip demuxer has no mapper.
+            ring_mapper = getattr(self.demuxer, 'map_ring_entry', None)
             pending_seek_signal = False
             # STARTUP UNPAUSE CONTRACT: the player leaves mpv PAUSED after load and
             # waits for seekIDRFound to start the audio (V10 SSIF fix). The V62
@@ -5754,6 +6166,7 @@ class MVCDecoderThread(QThread):
                         continue
                     eos = False
                     waiting_for_keyframe = True
+                    junction_preroll = False
                     pending_seek_signal = True
                     no_pair_reads = 0
 
@@ -5771,7 +6184,8 @@ class MVCDecoderThread(QThread):
                 # headroom guard matters: read_next_into_ring silently DROPS
                 # the pair when the ring is full (the C++ binding ignores the
                 # push result), which would be a lost video frame.
-                if not eos and self._native_ring.size < ring_read_headroom:
+                if (not eos and self._native_ring.size < ring_read_headroom
+                        and not (skipping_ring_entries and self._native_ring.size > 0)):
                     self._dbg_stage = 'demux-read'
                     self._dbg_stage_ts = time.monotonic()
                     read_ok = False
@@ -5837,6 +6251,45 @@ class MVCDecoderThread(QThread):
                 self._dbg_stage_ts = time.monotonic()
                 success, base_mv, dep_mv, ts_ms, is_keyframe, seq = (
                     self._native_ring.pop())
+                if success and ring_mapper is not None:
+                    # Multi-clip feature: the clip demuxer pushed this entry on
+                    # its own clip's clock. Put it on the feature's timeline,
+                    # and learn whether a junction begins here.
+                    ts_ms, ring_action, junction = ring_mapper(seq, ts_ms)
+                    if ring_action == 'skip':
+                        # Past its PlayItem's OUT: never shown, never decoded.
+                        # The ring may hold seconds of them (it reads ahead):
+                        # pop them without paying a disc read for each one.
+                        del base_mv, dep_mv
+                        skipping_ring_entries = True
+                        continue
+                    skipping_ring_entries = False
+                    if junction is not None and junction.get('reset'):
+                        # One side of this junction plays only part of its
+                        # clip, so the decoder cannot simply run on: present
+                        # what it holds for the previous PlayItem, then start
+                        # again at this clip's keyframe as a seek does, and
+                        # show pictures from the PlayItem's IN.
+                        self._native_decoder.bump_frames()
+                        drain_frames()
+                        while self.frame_buffer:
+                            self._repair_and_queue(self.frame_buffer.pop(0)['data'])
+                        junction_start_s = float(junction['global_start_ms']) / 1000.0
+                        self._reset_pts_pipeline()
+                        self.base_timestamp = junction_start_s
+                        self.frame_count = 0
+                        self.last_poc_ordered = -100
+                        preroll_target_s = junction_start_s
+                        preroll_source_until_ms = float(junction['global_start_ms'])
+                        junction_preroll = True
+                        waiting_for_keyframe = True
+                        logger.info(
+                            f"[MVC-NATIVE] Junction to segment {junction['segment'] + 1} "
+                            f"at {junction_start_s:.3f}s: decoder restarted "
+                            f"(a PlayItem here plays only part of its clip)")
+                        if not recreate_decoder():
+                            del base_mv, dep_mv
+                            return False
                 if not success:
                     if eos:
                         self._native_decoder.bump_frames()
@@ -5860,19 +6313,46 @@ class MVCDecoderThread(QThread):
                     # The demuxer's is_keyframe flag misses real IDRs after an
                     # SSIF seek (measured: up to 8s of decodable stream skipped
                     # while waiting for a flag) — rescue with a direct NAL scan
-                    # of the base view before discarding the AU.
-                    if not _annexb_has_idr(base_mv):
+                    # of the base view before discarding the AU. A Blu-ray
+                    # entry point (an I picture with its parameter sets) is
+                    # accepted too: on a BD3D whose IDRs are ten seconds apart
+                    # a seek used to land up to ten seconds late.
+                    start_kind = _native_start_decision(
+                        base_mv, dep_mv, False, entry_points_enabled)
+                    if start_kind is None:
                         del base_mv, dep_mv
                         continue
-                    logger.info("[MVC-NATIVE] IDR unflagged by the demuxer — "
-                                "rescued by NAL scan")
+                    if start_kind == 'idr':
+                        leading_before_ms = None
+                        logger.info("[MVC-NATIVE] IDR unflagged by the demuxer — "
+                                    "rescued by NAL scan")
+                    else:
+                        # Its open GOP's leading pictures follow it in decode
+                        # order, are shown before it and refer to the GOP
+                        # before it: they are not fed (see below).
+                        leading_before_ms = float(ts_ms) if ts_ms is not None else None
+                        logger.info(
+                            f"[MVC-NATIVE] Decode starts at a Blu-ray entry point "
+                            f"(I picture, no IDR) at {(ts_ms or 0) / 1000.0:.3f}s")
+                elif (leading_before_ms is not None and not waiting_for_keyframe
+                        and ts_ms is not None and float(ts_ms) < leading_before_ms):
+                    # A leading picture of the entry point decoding started at.
+                    del base_mv, dep_mv
+                    continue
                 if waiting_for_keyframe:
                     waiting_for_keyframe = False
+                    if is_keyframe:
+                        leading_before_ms = None
                     true_kf_s = (ts_ms or 0) / 1000.0
                     logger.info(
                         f"[MVC-NATIVE] Decode starts at keyframe "
                         f"{true_kf_s:.3f}s (anchor {self.base_timestamp:.3f}s)")
-                    if pending_seek_signal and preroll_target_s is not None:
+                    if junction_preroll:
+                        # A junction restart (above): audio plays on across it,
+                        # so there is nothing to signal; the pre-roll up to the
+                        # PlayItem's IN is already set.
+                        junction_preroll = False
+                    elif pending_seek_signal and preroll_target_s is not None:
                         preroll_source_until_ms = (
                             float(ts_ms or 0) +
                             (preroll_target_s - self.base_timestamp) * 1000.0)

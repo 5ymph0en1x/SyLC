@@ -222,7 +222,51 @@ def test_native_capabilities_are_injected_without_importing_main_module():
         native_module.configure_native_decoder_support(*original)
 
 
+def test_bluray_2d_transport_streams_admit_h264_vc1_and_mpeg2_to_native_renderer():
+    candidates = NativeDecoderMixin._native_avcodec_candidates(
+        r'D:\BDMV\STREAM\00042.m2ts', content_is_3d=False,
+        allow_h264=True)
+
+    assert candidates == ('hevc', 'h264', 'vc1', 'mpeg2video')
+    assert NativeDecoderMixin._native_avcodec_candidates(
+        r'D:\BDMV\STREAM\00042.m2ts', content_is_3d=False) == (
+            'hevc', 'vc1', 'mpeg2video')
+    assert NativeDecoderMixin._native_avcodec_candidates(
+        'film.mp4', content_is_3d=False) == ('hevc',)
+    assert NativeDecoderMixin._native_avcodec_candidates(
+        'feature.m2ts', content_is_3d=True) == ('hevc',)
+
+
 if __name__ == '__main__':
     import unittest
 
     unittest.main()
+
+
+def test_hevc_wrapper_acknowledges_the_decoder_when_sender_names_something_else():
+    """2D->3D reactivity, lot 4: served by a nested event loop, sender() names
+    the slot that pumps it (a QTimer).  The decoder must still get its token
+    back, or it withholds every frame until the token expires a second later."""
+    player = _PresentationHarness()
+    decoder = SimpleNamespace(consumed=0)
+    decoder.presentation_consumed = lambda: setattr(
+        decoder, 'consumed', decoder.consumed + 1)
+    player.hevc_thread = decoder
+    player.sender = lambda: SimpleNamespace(timeout=object())
+
+    assert player._on_hevc_frame_yuv_timed_ready('L', 'R', 456.0) == 'presented'
+    assert decoder.consumed == 1
+
+
+def test_hevc_wrapper_acknowledges_a_refused_frame_whatever_sender_says():
+    player = _PresentationHarness()
+    decoder = SimpleNamespace(consumed=0)
+    decoder.presentation_consumed = lambda: setattr(
+        decoder, 'consumed', decoder.consumed + 1)
+    player.hevc_thread = decoder
+    player._native_signal_is_current = lambda: False
+    for sender in (None, SimpleNamespace(timeout=object()), decoder):
+        player.sender = lambda sender=sender: sender
+        assert player._on_hevc_frame_yuv_timed_ready('L', 'R', 456.0) is None
+    assert decoder.consumed == 3
+    assert player.forwarded == []

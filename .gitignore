@@ -36,8 +36,24 @@ exe.err
 Thumbs.db
 .venv/
 
+# The human matte as the player installs it on demand (matte_fetcher): a
+# Python runtime, PyTorch and MatAnyone 2, 5 GiB, non-commercial licence.
+/matanyone2/
+/matanyone2.partial/
+/matanyone2.old/
+
 # Optional non-commercial MatAnyone 2 developer runtime. The integration and
 # notices are tracked; third-party source, weights and the 3+ GiB uv venv are not.
 models_dev_nc/matanyone2_runtime/
 models_dev_nc/matanyone2/*.pth
+models_dev_nc/matanyone2/torch-cache/
 tools_dev/_vendor/MatAnyone2/
+
+# Android signing material and machine-local files of quest_app_native. The
+# release key asserts update identity: it and its passwords are never
+# published (app/build.gradle.kts reads them from keystore.properties).
+*.keystore
+*.jks
+*.lineage
+keystore.properties
+local.properties

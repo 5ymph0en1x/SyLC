@@ -9,6 +9,7 @@ Mode 'mvhevc' (MV-HEVC 2 vues, spec §5) : boucle sur read_view_pair() au lieu
 de read_frame()+split -- la source assigne deja les vues left/right par
 view_id (aucun split geometrique a faire ici), le pacing PTS/EOF/seek/stop
 en aval reste identique (factorise dans _read_next_pair)."""
+import collections
 import os
 import time
 import logging
@@ -39,6 +40,12 @@ def split_packed_stereo(planes, mode):
     hy, hc = y.shape[0] // 2, u.shape[0] // 2
     return ((y[:hy], u[:hc], v[:hc]),
             (y[hy:hy * 2], u[hc:hc * 2], v[hc:hc * 2]))
+
+
+def _late_drop_threshold_ms(last_interval_s):
+    """Lateness on the audio clock beyond which a frame is not presented."""
+    frame_ms = max(1.0, last_interval_s * 1000.0)
+    return max(45.0, min(100.0, frame_ms * 1.25))
 
 
 class HevcDecodeThread(QThread):
@@ -100,6 +107,14 @@ class HevcDecodeThread(QThread):
         self._pump_stuck_seen = False
         self._lookahead_scout = None
         self._lookahead_enabled = False
+        # 2D->3D matte preparation (sylc.synth3d_matte_prep), installed by the
+        # player. Both are called on THIS thread and never block:
+        #   matte_cut_hook(cut_pts_ms)      a boundary, before its frame;
+        #   matte_prefeed(left_planes, pts) a frame entering its pacing wait.
+        # The matte of a frame is then computed while the frame waits for its
+        # presentation time, instead of in the interface's frame slot.
+        self.matte_cut_hook = None
+        self.matte_prefeed = None
         # Public media cadence contract consumed by asynchronous 2D->3D
         # auxiliaries. It is refined from consecutive decoded PTS in run().
         self.target_frame_time = 1.0 / 24.0
@@ -189,7 +204,13 @@ class HevcDecodeThread(QThread):
         Lavf/avcodec returns decoded HEVC frames in presentation order, so this
         path needs no B-frame reorder delay. Keeping the same scout object lets
         the 100 ms GUI pump retain its advisory/diagnostic contract while the
-        direct cut signal closes the first-post-cut-frame race.
+        direct cut signal closes the first-post-cut-frame race.  `run()` keeps
+        one decoded frame prefetched while this is enabled: the shape filter
+        can therefore inspect T0+1 and emit the boundary dated at T0 before
+        T0 itself enters the presentation path.  When the player has installed
+        `matte_prefeed` (2D->3D matte prepared on its own thread) the lead is
+        two decoded frames, so that T is handed to that stage a full frame
+        period before its presentation; without the hook it stays at one.
         """
         enabled = bool(enabled)
         if enabled and self._lookahead_scout is None:
@@ -214,14 +235,59 @@ class HevcDecodeThread(QThread):
         try:
             before = scout.cuts_published
             scout.push(left[0], float(pts_ms))
-            # reorder_depth=0 means any new cut produced by this push is dated
-            # at this exact decoded frame. Emit only the transition, not every
-            # later hold-window observation.
+            # The shape discriminator confirms a cut one frame AFTER it (spike,
+            # then return-to-calm), so the publish fires during the push of
+            # T0 + 1 while the event stays DATED at T0. Emit the scout-dated
+            # pts, never this push's pts: the advisory pump reports the same
+            # dated identity and the boundary consumer dedups within 0.5 ms —
+            # one cut, one matte epoch change. Emit only the transition, not
+            # every later hold-window observation.
             if scout.cuts_published != before:
-                self.lookaheadCutReady.emit(float(pts_ms))
+                cut_pts_ms = float(scout.last_published_cut_pts_ms)
+                # Direct, before the queued signal: the matte of T0 is prepared
+                # on its own thread within this same loop iteration, sooner
+                # than the interface thread can deliver the boundary.
+                cut_hook = getattr(self, 'matte_cut_hook', None)
+                if cut_hook is not None:
+                    try:
+                        cut_hook(cut_pts_ms)
+                    except Exception:
+                        logger.exception("[HEVC-LOOKAHEAD] matte cut hook "
+                                         "failed; disabled")
+                        self.matte_cut_hook = None
+                self.lookaheadCutReady.emit(cut_pts_ms)
         except Exception:
             logger.exception("[HEVC-LOOKAHEAD] scout push failed")
             self._lookahead_enabled = False
+
+    def _prefeed_matte(self, left, pts_ms, last_interval_s=1.0 / 24.0):
+        """Hand a frame about to be presented to the matte preparation stage.
+
+        True when the stage was given the frame.
+        """
+        prefeed = getattr(self, 'matte_prefeed', None)
+        if prefeed is None or pts_ms is None or pts_ms < 0.0 or not left:
+            return False
+        # Same staleness rule as the emission below: a frame decoded before a
+        # seek, a stop or a pause is not going to be presented.
+        if self._seek_req is not None or self._stop or self._paused:
+            return False
+        # Nor is a frame already late beyond the drop threshold: it can only be
+        # later still when run() takes that decision, after the next decode.
+        # (While the player catches up, this keeps the stage for the frames
+        # that will be shown.)
+        master_ms = self._master_clock_ms()
+        if (master_ms is not None
+                and float(pts_ms) + self._av_sync_offset_ms - master_ms
+                < -_late_drop_threshold_ms(last_interval_s)):
+            return False
+        try:
+            prefeed(left, float(pts_ms))
+        except Exception:
+            logger.exception("[HEVC] matte prefeed failed; disabled")
+            self.matte_prefeed = None
+            return False
+        return True
 
     def sync_stats(self):
         held = self._pending_since
@@ -246,9 +312,17 @@ class HevcDecodeThread(QThread):
     # acknowledgement is lost.  Measured 2026-08-09 on No Time To Die: one
     # emission out of 361 never came back, and every one of the 576 frames
     # decoded over the following 26 s was dropped in back-pressure while decode,
-    # audio and the look-ahead tap all ran at full cadence.  The healthy hold
-    # peaked at 276 ms in that same run, so a token older than a second is not
-    # back-pressure -- it is an acknowledgement that will never arrive.
+    # audio and the look-ahead tap all ran at full cadence.
+    #
+    # The margin is thinner than the first measurement suggested, and that is
+    # worth knowing before anyone lowers this. The freeze run peaked at 276 ms
+    # of healthy hold; a later 4K Scope run on the same machine (3840x1608,
+    # TensorRT, 1859 sent and 1859 acknowledged, zero expiries) peaked at
+    # 557 ms. So 1.0 s sits 1.8x above the worst legitimate delay observed, not
+    # the comfortable multiple 276 ms implied. Still unambiguous against 26 s,
+    # and a spurious reclaim costs one extra frame in flight rather than
+    # anything visible -- but a title that legitimately crosses 1 s will say so
+    # through `expired=`, which is exactly why that counter is in the census.
     TOKEN_EXPIRY_S = 1.0
     # The census alarm now guards the guard: a token still held at twice the
     # expiry means the expiry never ran, which is the only remaining way for
@@ -425,6 +499,59 @@ class HevcDecodeThread(QThread):
         _m_master_changes = 0    # how many times the cache actually changed in window
         _m_master_lo = None
         _m_master_hi = None
+        # HEVC receive_frame is in presentation order, but the cut filter needs
+        # one following frame to distinguish a hard cut from a flash.  Without
+        # an explicit decoded lead, T0 was already emitted before the T0+1
+        # confirmation arrived: live analysis then painted the previous shot's
+        # Geometry over the first frame of the new shot.  Keep exactly one
+        # ingested pair ahead whenever the scout is active.  This adds no media
+        # delay -- decoding T0+1 happens while T0 is waiting for its authored
+        # presentation time -- and preserves the flash discriminator.
+        # With the 2D->3D matte prepared on its own thread (matte_prefeed, see
+        # sylc.synth3d_matte_prep) the lead is TWO pairs: T+1 is then already
+        # tapped when T's turn comes, so T is handed to the stage at once and
+        # its matte is computed during the whole frame period T waits -- T+2
+        # is decoded meanwhile. With one pair the stage only got what was left
+        # of the period after decoding T+1; measured 2026-12-04 at UHD, that
+        # was less than the bridge takes and the frame slot still waited for
+        # the result two frames out of three.
+        # Since 2026-12-04 (matte stutter) T+1 is handed in as well, as soon as
+        # T+2 is tapped: nearly two frame periods ahead of its presentation.
+        # Measured at UHD, the bridge of a frame whose matte is really applied
+        # takes 39 ms on average and 51 ms at p95 -- a whole 41.7 ms period.
+        # With one period of lead, any frame over it made the frame slot wait,
+        # the decoder dropped the next frame, and that frame had already been
+        # handed in: two bridges per frame shown, a lock at half cadence for
+        # as long as the matte was applied. SYLC_SYNTH3D_MATTE_PACING=0
+        # restores the one-period lead.
+        matte_two_ahead = os.environ.get(
+            'SYLC_SYNTH3D_MATTE_PACING', '1') != '0'
+        # PTS of the newest frame the stage accepted: a frame is handed once.
+        matte_handed_pts = None
+        prefetched = collections.deque()
+        source_exhausted = False
+        source_failed = False
+
+        def prefetch_one():
+            nonlocal source_exhausted, source_failed
+            ahead = self._read_next_pair()
+            if ahead is None:
+                source_exhausted = True
+                source_failed = bool(getattr(self._src, 'failed', False))
+            else:
+                prefetched.append(ingest_decoded(ahead))
+
+        def ingest_decoded(decoded):
+            self._pump_decoded += 1
+            # Once per decoded frame, whatever stage that frame later dies at.
+            self._pump_census()
+            self._tap_lookahead(decoded[0], decoded[2])
+            try:
+                self._poll_subtitles()
+            except Exception as exc:
+                logger.warning(f"[HEVC] poll sous-titres en echec: {exc}")
+            return decoded
+
         while not self._stop:
             try:
                 # M2: handle a pending seek INSIDE the try so a native seek that raises
@@ -437,6 +564,10 @@ class HevcDecodeThread(QThread):
                         logger.warning(f"[HEVC] seek({target}) refuse")
                     anchor_wall, anchor_pts = None, target
                     last_pts_ms = None
+                    prefetched.clear()
+                    matte_handed_pts = None
+                    source_exhausted = False
+                    source_failed = False
                     if self._lookahead_scout is not None:
                         self._lookahead_scout.reset()
                 if self._paused:
@@ -458,32 +589,57 @@ class HevcDecodeThread(QThread):
                     anchor_wall = None
                     time.sleep(0.005)
                     continue
-                out = self._read_next_pair()
-                if out is None:
-                    if getattr(self._src, 'failed', False):
+                if prefetched:
+                    out = prefetched.popleft()
+                elif source_exhausted:
+                    if source_failed:
                         self.decodeFailed.emit("streak d'erreurs decode")
                     else:
                         self.endOfStream.emit()
                     return
+                else:
+                    out = self._read_next_pair()
+                    if out is None:
+                        if getattr(self._src, 'failed', False):
+                            self.decodeFailed.emit("streak d'erreurs decode")
+                        else:
+                            self.endOfStream.emit()
+                        return
+                    out = ingest_decoded(out)
                 left, right, pts_ms = out
-                self._pump_decoded += 1
-                # Once per decoded frame, whatever stage that frame dies at
-                # further down -- several of them `continue`, so a census
-                # placed at the end of the body would miss exactly the paths
-                # worth reporting.
-                self._pump_census()
-                # The tap belongs immediately after decode, BEFORE pacing and
-                # before any late/backpressure drop. Even a frame not presented
-                # can carry the boundary crossed by the next visible frame.
-                self._tap_lookahead(left, pts_ms)
-                # Sous-titres PGS : drain apres CHAQUE lecture, hors du try de
-                # la video ? Non — dans le try global, mais isole : un pepin de
-                # sous-titre ne doit jamais casser la lecture video (meme regle
-                # que mvc_decoder ligne ~2975).
-                try:
-                    self._poll_subtitles()
-                except Exception as exc:
-                    logger.warning(f"[HEVC] poll sous-titres en echec: {exc}")
+                # Decode and tap T+1 before T is paced/emitted. Signal ordering
+                # on this thread is then boundary(T) followed by frame(T), so
+                # the PlayerWindow's two queued connections preserve the same
+                # order on the GUI thread.  A confirmed flash produces no
+                # boundary and therefore no false depth reset.
+                matte_handed = False
+                if self._lookahead_enabled:
+                    if not prefetched and not source_exhausted:
+                        prefetch_one()
+                    if getattr(self, 'matte_prefeed', None) is not None:
+                        # T+1 is tapped (or will never come): a cut AT this
+                        # frame is known. Hand it in BEFORE decoding further --
+                        # the bridge and the next decode then overlap. (It
+                        # normally was handed in one frame ago, see below.)
+                        if (matte_handed_pts is None or pts_ms is None
+                                or pts_ms > matte_handed_pts):
+                            if self._prefeed_matte(left, pts_ms, last_interval_s):
+                                matte_handed_pts = pts_ms
+                        matte_handed = True
+                        if len(prefetched) < 2 and not source_exhausted:
+                            prefetch_one()
+                        if matte_two_ahead and prefetched and (
+                                len(prefetched) >= 2 or source_exhausted):
+                            # T+2 is tapped (or will never come): a cut AT T+1
+                            # is known too. Its bridge starts now, while T is
+                            # still waiting for its own presentation.
+                            ahead_left, _ahead_right, ahead_pts = prefetched[0]
+                            if (ahead_pts is not None and ahead_pts >= 0
+                                    and (matte_handed_pts is None
+                                         or ahead_pts > matte_handed_pts)):
+                                if self._prefeed_matte(ahead_left, ahead_pts,
+                                                       last_interval_s):
+                                    matte_handed_pts = ahead_pts
                 if pts_ms >= 0:
                     now = time.perf_counter()
                     if anchor_wall is None:
@@ -516,8 +672,7 @@ class HevcDecodeThread(QThread):
                         anchor_wall = None
                         target_ms = float(pts_ms) + self._av_sync_offset_ms
                         error_ms = target_ms - master_ms
-                        frame_ms = max(1.0, last_interval_s * 1000.0)
-                        late_drop_ms = max(45.0, min(100.0, frame_ms * 1.25))
+                        late_drop_ms = _late_drop_threshold_ms(last_interval_s)
                         if error_ms < -late_drop_ms:
                             self._sync_drop_count += 1
                             if _diag:
@@ -543,6 +698,10 @@ class HevcDecodeThread(QThread):
                         logger.warning(f"[HEVC] frame sans pts (#{nopts_count}): "
                                        f"cadence de repli {last_interval_s * 1000:.0f} ms")
                     delay = last_interval_s
+                # Without a scout there is no decoded lead: the matte bridge
+                # gets the wait this frame has left before its presentation.
+                if not matte_handed:
+                    self._prefeed_matte(left, pts_ms, last_interval_s)
                 while (delay > 0 and not self._stop and self._seek_req is None
                        and not self._paused):
                     step = min(delay, 0.01)

@@ -64,6 +64,17 @@ public:
     }
     int64_t getLastCueTimestamp() const { return lastSeekTimestampMs_; }
 
+    // PES timestamps in Blu-ray transport streams use the disc's continuous
+    // 90 kHz clock and commonly start at 54,000,000 (600 seconds). Public
+    // consumers, just like seek(), operate on the title-relative timeline.
+    // Keep the raw timestamp internally for interpolation/IDR selection and
+    // normalize only at the API boundary.
+    int64_t toMediaTimestampMs(int64_t rawTimestampMs) const {
+        if (streamStartPts90k_ < 0) return rawTimestampMs;
+        const int64_t originMs = streamStartPts90k_ / 90;
+        return rawTimestampMs > originMs ? rawTimestampMs - originMs : 0;
+    }
+
     // Cooperatively interrupt an in-flight optical-disc read/probe. This keeps
     // GUI fallback and shutdown bounded even when the source is slow or damaged.
     void requestAbort() { abortRequested_.store(true, std::memory_order_relaxed); }

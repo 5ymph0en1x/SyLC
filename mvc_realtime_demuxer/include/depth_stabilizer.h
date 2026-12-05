@@ -168,6 +168,46 @@ public:
     // blend path for it. 0 disables the gate (pre-2026-08-06 behavior;
     // service maps SYLC_SYNTH3D_DEPTHCUT_ADAPT=0 to it).
     float cut_baseline_gain = 3.0f;
+    // Storm hardening of the depth-residual cut channel (2026-08-10).
+    // Measured failure (sessions 2026-08-09/10): 277 cut_depth in 15 min,
+    // worst 40 "cuts" in 11 s (~3.6/s), each a full mid-shot geometry
+    // teleport (copy raw->ema + clear_history) -- the dominant remaining
+    // binocular-rivalry driver. Four confirmed mechanisms, four fixes, all
+    // behind this one flag (SYLC_SYNTH3D_DEPTHCUT_STORM=0 in the service
+    // restores the pre-2026-08-10 gate exactly):
+    //   (i)  Quiet stretches collapse residual_baseline_ to 0.022-0.065, so
+    //        gain*baseline (0.066-0.195) sits below cut_threshold (0.35) and
+    //        the adaptive suppression protects nothing exactly when action
+    //        arrives. cut_baseline_floor floors the baseline INSIDE the gate
+    //        comparison only (the tracked baseline stays honest): min bar =
+    //        3*0.15 = 0.45, above the absolute threshold, ~2x below the
+    //        ~0.87 residual of a genuine structural cut.
+    //   (ii) Ratchet: cut frames were excluded from the baseline EMA, so a
+    //        storm froze its own suppression term (measured: baseline stuck
+    //        0.03-0.16 across a 90 s storm). Hardened, depth-cut frames feed
+    //        their normalized residual into the same video-time EMA; an
+    //        isolated real cut nudges the baseline by ~alpha_eff*(res-base)
+    //        ~= 0.02 (decays with the 0.05@120ms half-life), while a storm
+    //        drives the bar up until it self-extinguishes.
+    //   (iii) Cuts were certified by garbage maps (conf=0.00-0.07 measured);
+    //        cut_min_confidence=0.20 sits ~3x above every measured storm
+    //        certification and below every legitimate trigger observed
+    //        (conf 0.52-0.78). Applies to the normalized-residual branch;
+    //        confidence=nullptr keeps last_confidence_=1 (no effect).
+    //   (iv) Multiple depth cuts per second inside one shot is physically
+    //        impossible content (real film: ~1 cut/6.7 s measured over 4500
+    //        frames): cut_refractory_ms of VIDEO time must elapse after ANY
+    //        cut before the depth channel may fire again. Scene/histogram
+    //        cuts are never rate-limited. Every suppression is counted
+    //        (cut_suppressed_*), never silent.
+    // All four engage only on frames whose residual already crosses
+    // cut_threshold, so any sequence that fires no cut is bitwise identical
+    // to the pre-hardening gate (pinned by
+    // test_off_storm_sequences_are_bit_identical).
+    bool cut_storm_hardening = true;
+    float cut_baseline_floor = 0.15f;
+    float cut_min_confidence = 0.20f;
+    float cut_refractory_ms = 700.0f;
     float scene_cut_threshold = 0.42f;
     // Auto-convergence: per-shot zero-parallax suggestion. The percentile of
     // the SAME confidence-filtered stabilized sample the tone range uses,
@@ -195,6 +235,12 @@ public:
     float last_depth_residual() const { return last_depth_residual_; }
     float residual_baseline() const { return residual_baseline_; }
     uint64_t cut_count() const { return cut_count_; }
+    // Storm-hardening suppressions (cumulative, like cut_count):
+    // floor = adaptive gate engaged only because of cut_baseline_floor,
+    // conf = refused by cut_min_confidence, rate = refused by the refractory.
+    uint64_t cut_suppressed_floor() const { return cut_suppressed_floor_; }
+    uint64_t cut_suppressed_conf() const { return cut_suppressed_conf_; }
+    uint64_t cut_suppressed_rate() const { return cut_suppressed_rate_; }
     uint64_t snap_count() const { return snap_count_; }
     float last_stability() const { return last_stability_; }
     float last_history_support() const { return last_history_support_; }
@@ -223,6 +269,13 @@ private:
     float last_depth_residual_ = 0.0f;
     float residual_baseline_ = 0.0f;       // ambient level between cuts
     bool residual_baseline_primed_ = false;
+    // Video-time since the last (any-channel) cut, for the depth-channel
+    // refractory. Starts/resets saturated so the first cut after a prime or
+    // seek is never rate-limited.
+    float ms_since_last_cut_ = 1.0e9f;
+    uint64_t cut_suppressed_floor_ = 0;
+    uint64_t cut_suppressed_conf_ = 0;
+    uint64_t cut_suppressed_rate_ = 0;
     uint64_t cut_count_ = 0;
     bool tone_primed_ = false;
     float tone_lo_ = 0.0f;

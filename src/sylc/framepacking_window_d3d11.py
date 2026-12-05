@@ -16,7 +16,7 @@ from ctypes import wintypes, byref
 import logging
 
 from PySide6.QtWidgets import QMainWindow
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent, QMouseEvent
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,70 @@ class _BorderlessOutputWindow(QMainWindow):
         self._is_fake_fullscreen = False
         self._saved_style = None
         self._saved_rect = None
+        # Automatic display mode for the time this window is fullscreen (see
+        # sylc.display_mode). None -- the default, and what the Dual Projector
+        # eye windows keep -- makes every hook below inert.
+        self._display_switch = None
+
+    # ------------------------------------------------ automatic display mode
+    def _display_mode_wanted(self):
+        """Policy hook: does fullscreen on this window need its own display
+        mode right now? Only the frame-packed output says yes."""
+        return False
+
+    def _display_mode_fps(self):
+        """Policy hook: content frame rate, to choose between 23.976 and 24 Hz."""
+        return None
+
+    def _engage_display_mode(self, hwnd):
+        """On the way INTO fullscreen. Returns the display's new rectangle
+        when the mode was changed, else None (measure the monitor as usual)."""
+        switch = self._display_switch
+        if switch is None or not self._display_mode_wanted():
+            return None
+        if switch.engage(hwnd, self._display_mode_fps()):
+            return switch.display_rect()
+        return None
+
+    def _sync_display_mode(self):
+        """Bring the display in line with the one rule: it is in this
+        window's mode exactly while the window is fullscreen, on screen, and
+        its policy asks for it. Idempotent; a no-op without a switch.
+
+        Covers every way of getting there that is not an F-key toggle: the
+        player hiding the output (3D off, SBS/TAB, Dual Projector), showing it
+        again while it is still fullscreen, a minimise, a layout change.
+        """
+        switch = self._display_switch
+        if switch is None:
+            return
+        try:
+            on_screen = self.isVisible() and not self.isMinimized()
+            fullscreen = self._is_fake_fullscreen and on_screen
+            if fullscreen and self._display_mode_wanted():
+                changed = switch.engage(int(self.winId()), self._display_mode_fps())
+            else:
+                changed = switch.release()
+            if changed and fullscreen:
+                # Still covering the screen, whose size has just changed.
+                rect = switch.display_rect()
+                if rect is not None:
+                    SWP_NOZORDER = 0x0004
+                    SWP_NOACTIVATE = 0x0010
+                    SWP_FRAMECHANGED = 0x0020
+                    ctypes.windll.user32.SetWindowPos(
+                        int(self.winId()), 0, rect[0], rect[1], rect[2], rect[3],
+                        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception as e:
+            logger.error(f"[D3D11-WINDOW] display mode sync failed: {e}")
+
+    def _sync_display_mode_later(self):
+        """Queued, not immediate: the player hides and re-shows this window
+        back to back when it re-arms 3D (depth preset change). Deciding once
+        the event loop is idle sees only the final state, so the projector is
+        not sent through two pointless HDMI resyncs."""
+        if self._display_switch is not None:
+            QTimer.singleShot(0, self, self._sync_display_mode)
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_F:
@@ -137,6 +201,10 @@ class _BorderlessOutputWindow(QMainWindow):
                                rect.right - rect.left,
                                rect.bottom - rect.top)
 
+            # Automatic frame packing: switch the display BEFORE measuring it,
+            # so the window is fitted to the mode it will actually be shown in.
+            switched_rect = self._engage_display_mode(hwnd)
+
             # Get monitor info
             class MONITORINFO(ctypes.Structure):
                 _fields_ = [
@@ -155,6 +223,10 @@ class _BorderlessOutputWindow(QMainWindow):
             mon_y = mi.rcMonitor.top
             mon_w = mi.rcMonitor.right - mi.rcMonitor.left
             mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top
+            if switched_rect is not None:
+                # The display this window was on, read back after the switch
+                # (monitor handles do not survive a mode change).
+                mon_x, mon_y, mon_w, mon_h = switched_rect
 
             # Remove window decorations
             new_style = self._saved_style & ~(WS_CAPTION | WS_THICKFRAME |
@@ -204,6 +276,12 @@ class _BorderlessOutputWindow(QMainWindow):
 
             hwnd = int(self.winId())
 
+            # Automatic frame packing: give the display its desktop mode back
+            # FIRST, so the saved rectangle below is restored in the desktop
+            # layout it was captured in.
+            if self._display_switch is not None:
+                self._display_switch.release()
+
             # Restore the DWM border + rounded corners we suppressed on enter
             apply_borderless_dwm(hwnd, False)
 
@@ -235,15 +313,23 @@ class _BorderlessOutputWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self.visibilityChanged.emit(True)
+        if self._is_fake_fullscreen:
+            # Shown again while still fullscreen: its display mode is due back.
+            self._sync_display_mode_later()
 
     def hideEvent(self, event):
         super().hideEvent(event)
         self.visibilityChanged.emit(False)
+        # Off screen, the display goes back to the desktop mode.
+        self._sync_display_mode_later()
 
     def closeEvent(self, event):
         # Exit fullscreen before closing
         if self._is_fake_fullscreen:
             self.exit_fake_fullscreen()
+        # Hidden while fullscreen, the release may still be queued: do it now.
+        if self._display_switch is not None:
+            self._display_switch.release()
         # Release the native renderer's D3D11 resources (no-op if the widget lacks it).
         try:
             if hasattr(self.display_widget, 'shutdown'):
@@ -271,14 +357,36 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
     # signal that covers every way this window's size can actually change.
     geometryChanged = Signal(int, int)
 
+    # A frame-packing mode the display lacked has just been created (or could
+    # not be). Emitted from the creation's worker thread, so it reaches its
+    # listeners queued, on the window's own thread.
+    displayModeReady = Signal()
+
     def __init__(self, parent=None, use_yuv_shader=True, display_widget=None):
         super().__init__(parent)
         self.setWindowTitle("3D Frame-Packed Output (D3D11 HDR)")
+        # Automatic frame packing: while this window is fullscreen in its
+        # frame-packed layout, its display is switched to the 1920x2205 mode
+        # (when the display has one) and handed back afterwards. The player
+        # may turn it off and supplies the content frame rate; see
+        # sylc.display_mode for the rules.
+        self.auto_display_mode = True
+        self.content_fps_provider = None
+        from sylc.display_mode import FramePackDisplaySwitch
+        self._display_switch = FramePackDisplaySwitch(
+            size=(FRAMEPACK_WIDTH, FRAMEPACK_HEIGHT))
+        self.displayModeReady.connect(self._sync_display_mode)
+        self._display_switch.on_mode_ready = self.displayModeReady.emit
         self._last_geometry_mode = 'framepack'
+        # True from the moment the player sends this window to the 3D display
+        # by itself until the user takes it out of fullscreen (see
+        # fullscreen_on_display / on_3d_display).
+        self._sent_to_3d_display = False
         self.apply_output_geometry('framepack')
         self.setStyleSheet("background-color: black;")
         # Fix round 3, Minor: see _reapply_geometry_on_hide below.
         self.visibilityChanged.connect(self._reapply_geometry_on_hide)
+        self.visibilityChanged.connect(self._forget_3d_display_on_exit)
 
         if display_widget:
             self.display_widget = display_widget
@@ -305,7 +413,12 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
         """
         # Remembered so exit_fake_fullscreen can re-apply the SAME mode after
         # restoring windowed geometry (fix round 3, see that override below).
+        wanted_before = self._display_mode_wanted()
         self._last_geometry_mode = str(mode)
+        if self._display_mode_wanted() != wanted_before:
+            # Frame packing <-> Glasses while fullscreen: the display mode
+            # follows the layout (Glasses F-SBS is never frame-packed).
+            self._sync_display_mode_later()
         if str(mode).lower() == 'glasses':
             size = (self.FSBS_WIDTH, self.FSBS_HEIGHT)
         else:
@@ -322,6 +435,72 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
         if not getattr(self, '_is_fake_fullscreen', False) and (self.width(), self.height()) != size:
             self.resize(*size)
         return size
+
+    def _display_mode_wanted(self):
+        return (bool(getattr(self, 'auto_display_mode', False))
+                and str(getattr(self, '_last_geometry_mode', '')).lower() != 'glasses')
+
+    def _display_mode_fps(self):
+        provider = getattr(self, 'content_fps_provider', None)
+        if provider is None:
+            return None
+        try:
+            return provider()
+        except Exception:
+            return None
+
+    # ------------------------------------------- automatic 3D display
+    @property
+    def on_3d_display(self):
+        """Is this window fullscreen on the 3D display because the PLAYER put
+        it there? While it is, its fullscreen is its own business: the main
+        window's F key must not pull the 3D picture off the projector."""
+        return bool(self._sent_to_3d_display and self._is_fake_fullscreen)
+
+    def fullscreen_on_display(self, rect):
+        """Go fullscreen on the display at `rect` (x, y, w, h, physical pixels).
+
+        The zero-setting path of frame packing: the player calls this when it
+        shows the 3D output and a 3D display is attached, so nobody has to
+        drag the window there and press F. Leaving fullscreen brings the
+        window back where it was BEFORE the move -- next to the player, not
+        stranded on the projector. Returns True when it is fullscreen there.
+        """
+        if self._is_fake_fullscreen:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            hwnd = int(self.winId())
+            before = wintypes.RECT()
+            user32.GetWindowRect(hwnd, byref(before))
+            home = (before.left, before.top,
+                    before.right - before.left, before.bottom - before.top)
+            x, y, w, h = (int(v) for v in rect)
+            # Wholly inside the target, so "the display this window is on" has
+            # one answer whatever the desktop layout and the window's size.
+            user32.SetWindowPos(hwnd, 0, x + w // 4, y + h // 4,
+                                max(1, w // 2), max(1, h // 2),
+                                SWP_NOZORDER | SWP_NOACTIVATE)
+            self.enter_fake_fullscreen()
+            if not self._is_fake_fullscreen:
+                user32.SetWindowPos(hwnd, 0, home[0], home[1], home[2], home[3],
+                                    SWP_NOZORDER | SWP_NOACTIVATE)
+                return False
+            self._saved_rect = home
+            self._sent_to_3d_display = True
+            return True
+        except Exception as e:
+            logger.error(f"[D3D11-WINDOW] could not move to the 3D display: {e}")
+            return False
+
+    def _forget_3d_display_on_exit(self, visible):
+        # visibilityChanged(False) with the fullscreen flag already cleared is
+        # a fullscreen EXIT; a plain hide keeps the flag (and the placement:
+        # the window comes back fullscreen on the same display).
+        if not visible and not self._is_fake_fullscreen:
+            self._sent_to_3d_display = False
 
     def _reapply_geometry_on_hide(self, visible):
         """Re-apply this window's own last requested layout whenever it goes

@@ -139,7 +139,7 @@ class PlaybackTimelineMixin:
             try:
                 if self.player:
                     self.player.pause = True
-                    self.player.time_pos = time_pos
+                    self._mpv_seek_time_pos(time_pos)
             except Exception as e:
                 print(f"[MVC] mpv seek failed: {e}")
 
@@ -181,7 +181,7 @@ class PlaybackTimelineMixin:
             # with the MVC fallback above.
             try:
                 if self.player:
-                    self.player.time_pos = time_pos
+                    self._mpv_seek_time_pos(time_pos)
                     # Ensure internal tracker is updated for 2D mode as well
                     self._decoder_start_position = time_pos
             except Exception as e:
@@ -250,7 +250,7 @@ class PlaybackTimelineMixin:
         # ATOMIC STEP 1: MPV audio → T_cues
         if self.player:
             try:
-                self.player.time_pos = cues_timestamp
+                self._mpv_seek_time_pos(cues_timestamp)
                 logger.info(f"[V8-SYNC] MPV audio seeked to {cues_timestamp:.3f}s")
             except Exception as e:
                 logger.warning(f"[V8-SYNC] MPV seek warning: {e}")
@@ -356,7 +356,7 @@ class PlaybackTimelineMixin:
         if not self.player:
             return
         try:
-            self.player.time_pos = target_time
+            self._mpv_seek_time_pos(target_time)
         except Exception as e:
             print(f"[SEEK-QUEUE] MPV seek failed: {e}")
         # HEVC path uses the simple (is_mvc=False) seek route: drive the decode thread's
@@ -887,6 +887,31 @@ class PlaybackTimelineMixin:
     def _safe_mpv_set_pause(self, paused: bool):
         """Safely set MPV pause state."""
         return self._safe_mpv_command('set', 'pause', 'yes' if paused else 'no')
+
+    def _mpv_seek_time_pos(self, value):
+        """Seek mpv by writing its time-pos, exactly as ``player.time_pos = value``
+        does, without leaving a stale copy of the position behind.
+
+        python-mpv keeps a value whose write mpv refused (the property is
+        unavailable while a Blu-ray is still opening: the start-of-playback
+        write fails on every disc, measured) as a plain attribute of the MPV
+        object, and that attribute then answers every later ``player.time_pos``
+        read for the rest of the session: 0.0. The 3D presenter's audio clock
+        is fed from those reads; it saw 0.0, held every seek for its 5 s
+        timeout and released the picture 2 to 5 s off the sound. Returns True
+        when mpv took the seek.
+        """
+        player = self.player
+        if player is None:
+            return False
+        player.__dict__.pop('time_pos', None)    # an older stale copy, if any
+        player.time_pos = value
+        refused = 'time_pos' in player.__dict__
+        player.__dict__.pop('time_pos', None)
+        if refused:
+            logger.info(f"[MPV] time-pos {float(value):.3f}s not taken now "
+                        f"(property unavailable); mpv's own position kept")
+        return not refused
 
     def _safe_mpv_seek(self, time_pos: float):
         """Safely seek MPV to position."""

@@ -30,10 +30,33 @@ class MediaSessionMixin:
             return False
         return True
 
+    @staticmethod
+    def _decoder_sender(sender):
+        """`sender` when it names a decoder, None when it says nothing.
+
+        Qt's sender() is the only clue a slot has about who queued the signal
+        it is serving, and for the slots of this window (defined in mixins)
+        PySide does not always have the answer.  In the ordinary case it says
+        None.  When the signal is delivered by a nested event loop -- the
+        controls bar pumps one as it hides (hide_controls), the loader pumps
+        one while a disc mounts -- it names the sender of the slot that is
+        pumping instead: a QTimer, a button.  Measured: with the stereo HUD up,
+        the bar hiding five seconds after the conversion was switched on had the
+        decoder's frame refused as "not from the current decoder" and never
+        acknowledged, which held the picture for a full second each time.
+
+        Decoders are stamped with their media session as they are created;
+        whatever carries no stamp is not a decoder, so it is no evidence that
+        the signal comes from an older one.
+        """
+        if sender is None or not hasattr(sender, '_sylc_session_id'):
+            return None
+        return sender
+
     def _native_signal_is_current(self):
         """Reject a queued signal emitted by a decoder from an older session."""
-        sender = self.sender()
-        if sender is None:  # direct calls and focused unit tests
+        sender = self._decoder_sender(self.sender())
+        if sender is None:  # direct calls, focused unit tests, sender unknown
             return True
         if getattr(sender, '_sylc_session_id', None) != self._media_session_id:
             return False
@@ -345,6 +368,15 @@ class MediaSessionMixin:
             'blend-subtitles': 'video',
             'gpu-shader-cache': 'yes',
         }
+        # Audio bitstream passthrough: contributes nothing while the option is
+        # off (the default), so the configuration above stays the whole truth.
+        _passthrough_config = getattr(self, '_passthrough_mpv_config', None)
+        if _passthrough_config is not None:
+            mpv_config.update(_passthrough_config())
+        # Picture format (anamorphic lens): likewise empty for a plain picture.
+        _picture_config = getattr(self, '_picture_format_mpv_config', None)
+        if _picture_config is not None:
+            mpv_config.update(_picture_config())
 
         # A core detached by Stop may still be cooling toward its deferred
         # terminate. Two cores must never overlap on the same wid HWND —
@@ -377,6 +409,10 @@ class MediaSessionMixin:
                         # ~10 Hz with real per-channel RMS/peak on a vid=no instance.
                         self._ensure_vu_af()
                         owner.observe_property('af-metadata/vu', self.on_vu_metadata)
+                        _attach_passthrough = getattr(
+                            self, '_passthrough_attach_if_enabled', None)
+                        if _attach_passthrough is not None:
+                            _attach_passthrough(owner)
                         self.controls_overlay.time_slider.set_player(owner)
                         self._mpv_subtext_observer_registered = False
                         self._mpv_subtext_observer = None
@@ -418,6 +454,13 @@ class MediaSessionMixin:
         # delayed EOF event re-triggers stop_playback → _stop_mvc_decoder
         # a second time, leading to the double-cleanup pattern in the log.
         if getattr(self, '_playback_ended', False):
+            return
+        # Switching bitstream passthrough on a playing title re-selects the
+        # audio track; an audio-only core reports eof-reached=True for that
+        # instant (no track selected). Never armed unless the user toggles
+        # that option (see AudioPassthroughMixin._passthrough_reselect_track).
+        if reached and time.monotonic() < getattr(
+                self, '_passthrough_eof_guard_until', 0.0):
             return
         if reached:
             self.stop_playback()

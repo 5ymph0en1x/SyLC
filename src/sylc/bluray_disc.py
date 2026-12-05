@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-Blu-ray 3D disc / folder support: locate the feature ("main title") 3D SSIF.
+Blu-ray disc / folder support: locate the authored main feature (3D SSIF or 2D M2TS).
 
 Point the player at a drive letter (J:\\), a BDMV folder, an index.bdmv, or any
-folder containing a BDMV, and this finds the 3D feature film automatically using
+folder containing a BDMV, and this finds the feature film automatically using
 the proper Blu-ray "main title" heuristic:
 
   1. Parse every BDMV/PLAYLIST/*.mpls and compute its play duration from the
      PlayItems (Sum of OUT-IN, 45 kHz clock) -- robust against the decoy/obfuscated
      playlists some discs ship (dozens of similar-sized files; only DURATION tells
      the real feature apart).
-  2. Keep only the 3D playlists -- those whose clips have a STREAM/SSIF/<clip>.ssif.
-  3. The longest one is the feature; return its main clip's SSIF.
-  4. Fallback: if no playlist resolves, the largest SSIF on the disc.
+  2. Prefer 3D playlists whose clips resolve in STREAM/SSIF.
+  3. Otherwise select the longest 2D playlist resolving in STREAM/*.m2ts.
+  4. Fallback: if no playlist resolves, use the largest SSIF, then M2TS.
 
 No third-party dependencies; safe to import anywhere.
 """
@@ -117,6 +117,7 @@ def _parse_mpls_full(path):
         num_items = struct.unpack(">H", data[p + 6:p + 8])[0]
         q = p + 10
         segments = []
+        stc_ids = []   # ref_to_STC_id of each kept PlayItem, parallel to segments
         for _ in range(num_items):
             item_len = struct.unpack(">H", data[q:q + 2])[0]
             body = data[q + 2:q + 2 + item_len]
@@ -126,14 +127,90 @@ def _parse_mpls_full(path):
                 out_t = struct.unpack(">I", body[16:20])[0]
                 if out_t > in_t:
                     segments.append((clip, in_t, out_t))
+                    stc_ids.append(body[11])
             q += 2 + item_len
         total_45k = sum(o - i for _, i, o in segments)
         return {"duration_s": total_45k / 45000.0,
                 "segments": segments,
+                "stc_ids": stc_ids,
                 "clips": [c for c, _, _ in segments],
                 "eye_order": _mpls_eye_order(data)}
     except Exception:
         return None
+
+
+def _clip_presentation_window(clpi_path, stc_id=0):
+    """(start_45k, end_45k) of one STC sequence of a clip, from its CLPI
+    SequenceInfo, or None when the file is missing, unreadable or malformed.
+
+    A PlayItem's IN_time / OUT_time are on that same 45 kHz clock, so comparing
+    them with this window tells whether the playlist plays the whole clip or
+    only part of it. The file comes from removable media: every offset is
+    checked against the data actually read.
+    """
+    try:
+        with open(clpi_path, "rb") as f:
+            data = f.read(1 << 20)
+        if data[0:4] != b"HDMV" or len(data) < 12:
+            return None
+        p = struct.unpack(">I", data[8:12])[0] + 4 + 1   # length(4), reserved(1)
+        if p >= len(data):
+            return None
+        n_atc = data[p]
+        p += 1
+        index = 0
+        for _ in range(n_atc):
+            p += 4                                         # SPN_ATC_start
+            if p + 2 > len(data):
+                return None
+            n_stc = data[p]
+            p += 2                                         # + offset_STC_id
+            for _ in range(n_stc):
+                p += 6                                     # PCR_PID, SPN_STC_start
+                if p + 8 > len(data):
+                    return None
+                start, end = struct.unpack(">II", data[p:p + 8])
+                p += 8
+                if index == stc_id:
+                    return (start, end) if end > start else None
+                index += 1
+        return None
+    except (OSError, IndexError, struct.error, TypeError):
+        return None
+
+
+# Bounds closer than this to the clip's own edges are the authoring rounding of
+# a PlayItem that plays the whole clip, not a cut.
+_TRIM_TOLERANCE_S = 0.05
+
+
+def _segment_bounds(bdmv, clip, in_t, out_t, stc_id):
+    """Absolute IN/OUT of a PlayItem and how much of its clip it leaves out.
+
+    ``trim_head_s`` / ``trim_tail_s`` are 0.0 for a PlayItem that plays its clip
+    to the edge, and also whenever the clip's window cannot be read: such a
+    segment keeps the whole-clip behaviour every earlier release had.
+    """
+    bounds = {"in_s": in_t / 45000.0, "out_s": out_t / 45000.0,
+              "trim_head_s": 0.0, "trim_tail_s": 0.0}
+    window = _clip_presentation_window(
+        os.path.join(bdmv, "CLIPINF", clip + ".clpi"), stc_id) if bdmv else None
+    if window is None:
+        return bounds
+    start_s, end_s = window[0] / 45000.0, window[1] / 45000.0
+    bounds["clip_start_s"], bounds["clip_end_s"] = start_s, end_s
+    head = bounds["in_s"] - start_s
+    tail = end_s - bounds["out_s"]
+    if head > _TRIM_TOLERANCE_S:
+        bounds["trim_head_s"] = head
+    if tail > _TRIM_TOLERANCE_S:
+        bounds["trim_tail_s"] = tail
+    return bounds
+
+
+def segment_is_trimmed(segment):
+    """True when a feature segment plays only part of its clip."""
+    return bool((segment or {}).get("trim_head_s") or (segment or {}).get("trim_tail_s"))
 
 
 def parse_mpls(path):
@@ -417,6 +494,7 @@ def find_feature(path):
     # "longest playlist" pick mistakes for the feature. Non-decoys are tried first
     # (longest-first); decoys are kept only as a last resort so detection never fails.
     parsed = []  # (duration_s, segments, name)
+    stc_by_name = {}  # name -> ref_to_STC_id of each segment, parallel to segments
     seen_names = set()
     if os.path.isdir(playlist_dir):
         for mpls in glob.glob(os.path.join(playlist_dir, "*.mpls")) + \
@@ -428,6 +506,7 @@ def find_feature(path):
             r = _parse_mpls_full(mpls)
             if r and r["duration_s"] > 0 and r["segments"]:
                 parsed.append((r["duration_s"], r["segments"], os.path.basename(mpls)))
+                stc_by_name[os.path.basename(mpls)] = r.get("stc_ids") or []
     parsed.sort(key=lambda t: t[0], reverse=True)
 
     real = [pl for pl in parsed if not _is_decoy_playlist(pl[1])]
@@ -441,23 +520,32 @@ def find_feature(path):
     decoys = _apply_3d_preference(decoys, playlist_dir, _ext_cache)
     ranked = real + decoys  # prefer non-decoys; both groups stay longest-first
 
-    def _resolvable_sequence(segments, clip_set):
+    def _resolvable_sequence(segments, clip_set, stc_ids=()):
         """The feature's playable segment sequence: the playlist's PlayItems (IN ORDER)
         whose clip resolves in clip_set, as [{'clip','path','m2ts','duration_s'}, ...].
         This is what multi-segment (seamless-branching) playback walks; the base .m2ts
         carries the audio (for an mpv EDL), the resolved path carries the video. Empty
-        if nothing resolves."""
+        if nothing resolves.
+
+        Each segment also carries its PlayItem's absolute IN/OUT ('in_s', 'out_s')
+        and how much of the clip it leaves out ('trim_head_s', 'trim_tail_s',
+        see _segment_bounds): a PlayItem may play only part of a clip, and the
+        players must then start and stop where the playlist says, not at the
+        file's edges."""
         seq = []
-        for clip, in_t, out_t in segments:
+        for n, (clip, in_t, out_t) in enumerate(segments):
             if clip in clip_set:
-                seq.append({"clip": clip, "path": clip_set[clip],
-                            "m2ts": m2ts_set.get(clip),
-                            "duration_s": (out_t - in_t) / 45000.0})
+                segment = {"clip": clip, "path": clip_set[clip],
+                           "m2ts": m2ts_set.get(clip),
+                           "duration_s": (out_t - in_t) / 45000.0}
+                segment.update(_segment_bounds(
+                    bdmv, clip, in_t, out_t, stc_ids[n] if n < len(stc_ids) else 0))
+                seq.append(segment)
         return seq
 
     # Phase 1 (3D): longest non-decoy playlist whose clips resolve to SSIF.
     for dur, segments, name in ranked:
-        seq = _resolvable_sequence(segments, ssif_set)
+        seq = _resolvable_sequence(segments, ssif_set, stc_by_name.get(name, ()))
         if seq:
             parsed_playlist = _parse_mpls_full(os.path.join(playlist_dir, name))
             info.update(method="mpls", duration_s=dur, playlist=name, clip=seq[0]["clip"],
@@ -466,7 +554,7 @@ def find_feature(path):
             return seq[0]["path"], info
     # Phase 2 (2D): longest non-decoy playlist whose clips resolve to M2TS.
     for dur, segments, name in ranked:
-        seq = _resolvable_sequence(segments, m2ts_set)
+        seq = _resolvable_sequence(segments, m2ts_set, stc_by_name.get(name, ()))
         if seq:
             parsed_playlist = _parse_mpls_full(os.path.join(playlist_dir, name))
             info.update(method="mpls", duration_s=dur, playlist=name, clip=seq[0]["clip"],
@@ -582,24 +670,36 @@ def find_feature_3d_ssif(path):
 
 
 def build_feature_edl(segments):
-    """Build an mpv `edl://` URI concatenating the base .m2ts of each feature segment into
-    ONE continuous, SEEKABLE timeline (the whole film's audio + master clock), while
-    edge264 renders the matching .ssif sequence. Returns "" for a single segment (no EDL
-    needed) — the caller then plays the clip directly.
+    """Build an mpv `edl://` URI concatenating each feature segment's base M2TS into
+    ONE continuous, SEEKABLE timeline (the whole film's audio + master clock).
+
+    For 3D playlists edge264 renders the matching SSIF sequence; for 2D playlists the
+    native H.264/avcodec path renders the same M2TS sequence so 2D->3D spans the entire
+    authored title. Returns "" for a single segment (no EDL needed).
 
     Uses the edl:// PROTOCOL, not a `.edl` file: the bundled mpv does not recognise the
     `.edl` extension ("Failed to recognize file format"), but the protocol works. Each
     segment is length-prefixed (`%<bytes>%<path>`, safely quoting any path) with an
     explicit `length=` so the total duration is known up front and seeking is reliable.
     Validated against the bundled mpv: duration = sum of segments, absolute seek lands
-    across segment boundaries."""
+    across segment boundaries.
+
+    A PlayItem that starts INSIDE its clip (trim_head_s) also gets `start=`, its
+    IN time. mpv reads an EDL start in the clip's own stream time, not from the
+    file's beginning (measured with the bundled mpv on a clip whose clock starts
+    at 600 s: start=630 shows the picture `--start=30` shows, start=30 shows
+    nothing), which is exactly the clock IN_time is on. A whole clip keeps the
+    entry it always had, so its audio clock is unchanged. A single segment needs
+    an EDL only when it is such a part of its clip."""
     segs = [s for s in (segments or []) if s.get("m2ts")]
-    if len(segs) < 2:
-        return ""  # single segment (or none): no EDL needed
+    if len(segs) < 2 and not any(segment_is_trimmed(s) for s in segs):
+        return ""  # single whole segment (or none): no EDL needed
     parts = []
     for s in segs:
         p = s["m2ts"].replace("\\", "/")          # mpv accepts forward slashes on Windows
         seg = f"%{len(p.encode('utf-8'))}%{p}"    # %<bytelen>% quotes paths with any char
+        if s.get("trim_head_s") and s.get("in_s") is not None:
+            seg += f",start={float(s['in_s']):.6f}"
         dur = float(s.get("duration_s") or 0.0)
         if dur > 0:
             seg += f",length={dur:.3f}"
