@@ -1479,6 +1479,32 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("matte"), py::arg("mode") = "guard",
              py::arg("reliability") = py::none(),
              "Compatibility alias retained for the offline A/B prototype.")
+        .def("synth3d_set_safety_valve_local",
+             &sylc::NativeRenderer::synth3d_set_safety_valve_local,
+             py::arg("on"),
+             "Local safety valve of the 2D->3D warp: unsafe texels take the "
+             "depth of their neighbourhood instead of being flattened toward "
+             "the screen plane. Remembered across set_synth3d.")
+        .def("synth3d_safety_valve_local",
+             &sylc::NativeRenderer::synth3d_safety_valve_local)
+        .def("synth3d_set_contour_layers",
+             &sylc::NativeRenderer::synth3d_set_contour_layers,
+             py::arg("on"),
+             "Two-layer contours of the 2D->3D warp: at a real depth step, a "
+             "soft near layer over a far layer continued behind it instead "
+             "of one stretched picture. Remembered across set_synth3d.")
+        .def("synth3d_contour_layers",
+             &sylc::NativeRenderer::synth3d_contour_layers)
+        .def_static("synth3d_prep_transfer",
+             [](int display_transfer_sel, int canonical) {
+                 return sylc::NativeRenderer::synth3d_prep_transfer(
+                     display_transfer_sel, canonical);
+             },
+             py::arg("display_transfer_sel"), py::arg("canonical") = -1,
+             "PS_DepthPrep selector for a renderer transfer selector "
+             "(0 SDR, 1 PQ->HDR display, 2 PQ->SDR display): 3 = canonical "
+             "PQ, 1/2 = legacy PQ. canonical=-1 follows "
+             "SYLC_SYNTH3D_PREP_CANONICAL (default on), 0/1 force it.")
         .def_static("synth3d_pack_human_matte",
              [](py::array_t<uint8_t,
                     py::array::c_style | py::array::forcecast> matte,
@@ -1646,6 +1672,12 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                      std::memcpy(out.mutable_data(), buf.data(), buf.size());
                      return std::move(out);
                  }
+                 if (bpp == 16) {
+                     py::array_t<float> out(
+                         {sh, sw, static_cast<py::ssize_t>(4)});
+                     std::memcpy(out.mutable_data(), buf.data(), buf.size());
+                     return std::move(out);
+                 }
                  if (bpp == 8) {
                      py::array_t<uint16_t> out(
                          {sh, sw, static_cast<py::ssize_t>(4)});
@@ -1661,7 +1693,8 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
               "V_R; 6/7 = packed provenance L/R; 8 = packed Geometry RG16; "
               "9 = raw surface RGBA16; 10 = transport RGBA16; 11 = packed "
               "human matte RGBA8 [raw alpha, support-boundary distance, "
-              "local reliability, effective alpha]).")
+              "local reliability, effective alpha]; 12 = depth-model input "
+              "RGBA32F [prepared R, G, B, full-frame luma probe]).")
         .def("synth3d_read_plate",
              [](sylc::NativeRenderer& r) -> py::object {
                  std::vector<uint8_t> buf;
@@ -2849,6 +2882,14 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                        &DepthStabilizer::cut_baseline_floor)
         .def_readwrite("cut_min_confidence",
                        &DepthStabilizer::cut_min_confidence)
+        .def_readwrite("cut_scale_free",
+                       &DepthStabilizer::cut_scale_free)
+        .def_readwrite("cut_sign_guard",
+                       &DepthStabilizer::cut_sign_guard)
+        .def_readwrite("cut_sign_min_correlation",
+                       &DepthStabilizer::cut_sign_min_correlation)
+        .def_property_readonly("cut_sign_count",
+                               &DepthStabilizer::cut_sign_count)
         .def_readwrite("cut_refractory_ms",
                        &DepthStabilizer::cut_refractory_ms)
         .def_readwrite("scene_cut_threshold", &DepthStabilizer::scene_cut_threshold)

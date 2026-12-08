@@ -2560,8 +2560,9 @@ class NativeDecoderMixin:
             if fp_late and target is fp_widget:
                 continue
             try:
-                # While 2D->3D runs, the 3D output presents without waiting for
-                # the refresh: see _framepack_present_vsync for the measurement.
+                # The 3D output presents without waiting for the refresh,
+                # whatever it shows: see _framepack_present_vsync for the
+                # measurement.
                 wait_vsync = bool(use_vsync)
                 present_async = False
                 if target is fp_widget and wait_vsync:
@@ -2570,7 +2571,7 @@ class NativeDecoderMixin:
                         logger.info(
                             "[FRAME-ROUTE] 3D output presents %s",
                             "on the display refresh" if wait_vsync else
-                            "each frame as soon as it is ready (2D->3D active)")
+                            "each frame as soon as it is ready")
                     self._framepack_present_waits = wait_vsync
                     # ... and its Present, which waits for the picture before
                     # it to reach the screen, does that waiting on a thread of

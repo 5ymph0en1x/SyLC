@@ -1736,6 +1736,21 @@ class Synth3DCoordinationMixin:
                         (getattr(self, '_la_bias_sum', 0.0) / _bn) if _bn else 0.0,
                         getattr(self, '_la_bias_min', 0.0),
                         getattr(self, '_la_bias_max', 0.0), _bn)
+                    # Lead at publication (plan 2026-12-06, 0.4): frames
+                    # between a published cut and the last frame handed to
+                    # presentation. late = boundary after its picture.
+                    _lead = getattr(_sc, 'lead_summary', None)
+                    _ls = _lead() if _lead is not None else None
+                    if _ls is not None:
+                        logger.info(
+                            "[LOOKAHEAD] lead late=%d just=%d ahead=%d "
+                            "unknown=%d min=%s median=%s frames",
+                            _ls['late'], _ls['just'], _ls['ahead'],
+                            _ls['unknown'],
+                            ('%.2f' % _ls['min_frames'])
+                            if _ls['min_frames'] is not None else '-',
+                            ('%.2f' % _ls['median_frames'])
+                            if _ls['median_frames'] is not None else '-')
             except Exception:
                 pass
             matte_service = getattr(self, '_synth3d_matte_service', None)

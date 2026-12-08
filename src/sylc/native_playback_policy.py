@@ -157,33 +157,46 @@ def _select_stereo_presentation_targets(embedded, framepacking_window, active,
 def _framepack_present_vsync(use_vsync, conversion_active, environ=None):
     """Does the 3D output's Present wait for the display refresh (interval 1)?
 
-    It does, as ever, for every real 3D source. While the 2D->3D conversion
-    runs it does not: the output then presents with interval 0.
+    It does not: the output presents with interval 0, for a real 3D source as
+    for the 2D->3D conversion.
 
     Measured on an RTX 4090 driving a frame-packed projector (1920x2205,
-    refresh 23.976 Hz, a mode Windows reports as "23 Hz"): as soon as the
-    conversion is at work anywhere in the process, a vsync-locked Present on
-    that output is granted exactly 23.00 frames per second -- one refresh
+    refresh 23.976 Hz, a mode Windows lists as "23 Hz"): a vsync-locked Present
+    on that output is granted exactly 23.00 frames per second -- one refresh
     repeats its picture every 1.024 s, the beat between 23.000 and 23.976 Hz --
-    whatever the GPU load, and each repeat costs the decoder one frame. Where
-    Windows or the driver takes that 23 from was not established; without the
-    conversion the same Present shows 24.00 frames per second.
+    whatever the GPU load and wherever in the refresh cycle Present is called.
 
-    Interval 0 loses nothing here: the swap chain is a flip-model one with a
+    First seen with the conversion at work (2026-12-04), where it never
+    stops. With a real 3D source (2026-12-07) it starts at the first
+    interruption of the presentation -- a seek, a pause, the 3D output
+    opening, 150 ms of a busy interface thread -- restarts in step with each
+    new one, and does not stop: a playback nobody touches shows 23.976 frames
+    per second, and after one seek the output falls one frame behind every
+    second, which the late-frame rule turns into three frames skipped every
+    three seconds. Where Windows or the driver takes that 23 from was not
+    established (it would take an elevated presentation trace); Windows itself
+    holds the mode at 23976/1000 Hz.
+
+    Interval 0 is not subject to it -- same playback, same instant: 15 repeated
+    refreshes in 16 s with interval 1, none with interval 0, none after a new
+    stall -- and loses nothing: the swap chain is a flip-model one with a
     maximum frame latency of 1, so Present still waits when a frame is queued
-    and never discards one, and a flip-model Present cannot tear. Each frame
-    simply reaches the next refresh it is ready for.
+    and never discards one (none in the swap chain's own statistics), and a
+    flip-model Present cannot tear. Each frame simply reaches the next refresh
+    it is ready for.
 
     The frame stays the timing authority for everything else (see
     _select_stereo_presentation_targets); only the Present interval changes.
-    SYLC_SYNTH3D_PRESENT_VSYNC=1 is the exact rollback.
+    Two exact rollbacks, one per case: SYLC_FRAMEPACK_PRESENT_VSYNC=1 puts the
+    real 3D sources back on the vsync-locked Present, SYLC_SYNTH3D_PRESENT_VSYNC=1
+    the conversion.
     """
     if not use_vsync:
         return False
-    if not conversion_active:
-        return True
     env = os.environ if environ is None else environ
-    return env.get('SYLC_SYNTH3D_PRESENT_VSYNC', '0') == '1'
+    if conversion_active:
+        return env.get('SYLC_SYNTH3D_PRESENT_VSYNC', '0') == '1'
+    return env.get('SYLC_FRAMEPACK_PRESENT_VSYNC', '0') == '1'
 
 
 def _framepack_present_async(conversion_active, renderer_shared=False,

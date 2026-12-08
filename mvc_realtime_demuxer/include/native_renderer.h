@@ -221,6 +221,23 @@ public:
                                          uint32_t height,
                                          const uint8_t* reliability_or_null,
                                          uint8_t* out_rgba);
+    // Depth-model input preparation selected for a renderer whose transfer
+    // selector is `display_transfer_sel` (plan 2026-12-06, chantier 1.1).
+    // canonical < 0 follows the process switch SYLC_SYNTH3D_PREP_CANONICAL.
+    static int synth3d_prep_transfer(int display_transfer_sel,
+                                     int canonical = -1);
+    // Local safety valve of the 2D->3D warp (2026-12-06): unsafe texels
+    // take the depth of their neighbourhood instead of being flattened
+    // toward the screen plane. Remembered across set_synth3d; off until
+    // the host asks for it.
+    void synth3d_set_safety_valve_local(bool on);
+    bool synth3d_safety_valve_local() const { return synth3d_valve_local_; }
+    // Two-layer contours of the 2D->3D warp (2026-12-06): at a real depth
+    // step, a soft near layer over a far layer continued behind it instead
+    // of one stretched picture. Remembered across set_synth3d; off until
+    // the host asks for it.
+    void synth3d_set_contour_layers(bool on);
+    bool synth3d_contour_layers() const { return synth3d_contour_layers_; }
     bool synth3d_set_packed_matte(const uint8_t* rgba, uint32_t width,
                                   uint32_t height, size_t count, int mode);
     // Arm the future-frame evidence consumed by the next synth3d present.
@@ -414,6 +431,8 @@ private:
     float       pic_scale_y_ = 1.0f;            // picture format: vertical scale (mtx-guarded)
     std::string backend_info_;
     std::string last_error_;
+    bool synth3d_valve_local_ = false;   // local safety valve (see the setter)
+    bool synth3d_contour_layers_ = false;  // two-layer contours (see the setter)
 };
 
 } // namespace sylc

@@ -107,6 +107,10 @@ class HevcDecodeThread(QThread):
         self._pump_stuck_seen = False
         self._lookahead_scout = None
         self._lookahead_enabled = False
+        # pts (ms) of the last frame handed to presentation, written on this
+        # thread before the emit (same name and contract as MVCDecoderThread);
+        # None after a seek. Read by the scout's publication-lead instrument.
+        self.last_emitted_pts_ms = None
         # 2D->3D matte preparation (sylc.synth3d_matte_prep), installed by the
         # player. Both are called on THIS thread and never block:
         #   matte_cut_hook(cut_pts_ms)      a boundary, before its frame;
@@ -244,6 +248,9 @@ class HevcDecodeThread(QThread):
             # every later hold-window observation.
             if scout.cuts_published != before:
                 cut_pts_ms = float(scout.last_published_cut_pts_ms)
+                note_lead = getattr(scout, 'note_publication_lead', None)
+                if note_lead is not None:
+                    note_lead(getattr(self, 'last_emitted_pts_ms', None))
                 # Direct, before the queued signal: the matte of T0 is prepared
                 # on its own thread within this same loop iteration, sooner
                 # than the interface thread can deliver the boundary.
@@ -566,6 +573,7 @@ class HevcDecodeThread(QThread):
                     last_pts_ms = None
                     prefetched.clear()
                     matte_handed_pts = None
+                    self.last_emitted_pts_ms = None
                     source_exhausted = False
                     source_failed = False
                     if self._lookahead_scout is not None:
@@ -746,6 +754,7 @@ class HevcDecodeThread(QThread):
                         self._presentation_pending = True
                         self._pending_since = time.perf_counter()
                     self._pump_emitted += 1
+                    self.last_emitted_pts_ms = float(pts_ms)
                     self.frameYUVReady.emit(left, right)
                     self.frameYUVTimedReady.emit(left, right, float(pts_ms))
                 # Timeline feed: throttled (250 ms of pts progress, or any

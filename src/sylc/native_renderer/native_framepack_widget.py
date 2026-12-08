@@ -43,6 +43,19 @@ _LOOKAHEAD_FLOW_CACHE = {
 }
 
 
+def _safety_valve_local_requested():
+    """The warp's safety valve: local (default) or the historical one
+    (SYLC_SYNTH3D_SAFETY_VALVE=screen)."""
+    return os.environ.get(
+        "SYLC_SYNTH3D_SAFETY_VALVE", "local").strip().lower() != "screen"
+
+
+def _contour_layers_requested():
+    """The warp's contours at depth steps: two layers (default) or the
+    single stretched picture (SYLC_SYNTH3D_CONTOUR_LAYERS=0)."""
+    return os.environ.get("SYLC_SYNTH3D_CONTOUR_LAYERS", "1").strip() != "0"
+
+
 def _array_pointer(array):
     try:
         return int(array.__array_interface__['data'][0])
@@ -450,6 +463,17 @@ class NativeFramepackWidget(QWidget):
         # without a full-resolution CPU copy.
         self._lookahead_requested = os.environ.get(
             "SYLC_SYNTH3D_LOOKAHEAD") == "1"
+        # Local safety valve of the warp (2026-12-06): an area the depth
+        # engine marks unsafe keeps the depth of its surroundings instead of
+        # being pulled to the screen plane. SYLC_SYNTH3D_SAFETY_VALVE=screen
+        # restores the historical valve.
+        self._safety_valve_local = _safety_valve_local_requested()
+        # Two-layer contours of the warp (2026-12-06): at a real depth step,
+        # a soft near layer over a far layer continued behind it instead of
+        # one stretched picture. Preferred blind in motion on the projector;
+        # SYLC_SYNTH3D_CONTOUR_LAYERS=0 restores the single-picture warp.
+        self._contour_layers = _contour_layers_requested()
+        self._safety_valve_sent_to = None
         self._lookahead_held = None
         self._lookahead_native_supported = True
         self._lookahead_native_armed = False
@@ -1044,6 +1068,7 @@ class NativeFramepackWidget(QWidget):
                                       grid_height=state[9],
                                       crop_top=state[10],
                                       crop_bottom=state[11])
+                    self._send_safety_valve()
                     try:
                         ok = self._r.set_synth3d(*state[:4], **kwargs)
                     except (AttributeError, TypeError) as exc:
@@ -1384,6 +1409,33 @@ class NativeFramepackWidget(QWidget):
             self._apply_deferred_calls()
         return NativeFramepackWidget._send_lookahead_advisory(
             r, cut_in_ms, storm_in_ms, cut_pts_ms)
+
+    def _send_safety_valve(self):
+        """Tell the renderer which safety valve and which contour rendering
+        to use, once per renderer (the native side remembers both across
+        set_synth3d)."""
+        r = getattr(self, '_r', None)
+        if r is None or getattr(self, '_safety_valve_sent_to', None) is r:
+            return
+        local = getattr(self, '_safety_valve_local', None)
+        if local is None:
+            local = _safety_valve_local_requested()
+        setter = getattr(r, 'synth3d_set_safety_valve_local', None)
+        if setter is not None:
+            try:
+                setter(bool(local))
+            except Exception:
+                logger.exception("[2D3D] safety valve selection failed")
+        layers = getattr(self, '_contour_layers', None)
+        if layers is None:
+            layers = _contour_layers_requested()
+        setter = getattr(r, 'synth3d_set_contour_layers', None)
+        if setter is not None:
+            try:
+                setter(bool(layers))
+            except Exception:
+                logger.exception("[2D3D] contour layers selection failed")
+        self._safety_valve_sent_to = r
 
     @staticmethod
     def _send_lookahead_advisory(r, cut_in_ms, storm_in_ms, cut_pts_ms=None,

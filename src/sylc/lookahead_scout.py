@@ -83,6 +83,35 @@ REORDER_DEPTH = 5      # profondeur de réordonnancement B-frames tolérée
 # maintien garde l'aplatissement (et le plancher de mouvement des tempêtes)
 # jusqu'à ce que le relais post-snap soit certain.
 EVENT_HOLD_MS = 120.0
+# Lead instrument: recent samples kept for min/median; a pts step longer than
+# LEAD_MAX_STEP_MS is a gap, not a frame period; a cut further than
+# LEAD_SANE_MS from the handed frame compares across a seek: unknown.
+LEAD_WINDOW = 256
+LEAD_MAX_STEP_MS = 200.0
+LEAD_SANE_MS = 10000.0
+# Relative arm of the cut filter (2026-12-06). The absolute bar CUT_TV is
+# blind on dark films: Prometheus at 30:00 holds 16 isolated peaks in a
+# minute (ambient 0.021) of which three reach 0.42; Avatar at 97:50 has four
+# hard cuts at 0.15-0.38. Surveyed with pictures on five passages
+# (tools_dev/scout_cut_survey.py, about sixty candidates): every isolated
+# peak at 8x the ambient distance or more was a real cut, the false ones
+# (video-screen flicker inside one shot, motion) sat at 4-7x -- the boundary
+# the 2026-08 sweep already found (weakest real cut 9.4x, false at 5.6x).
+# A peak below CUT_TV is therefore also a cut when it is isolated and reaches
+# max(CUT_REL_FLOOR, CUT_REL_RATIO x the median distance of the
+# CUT_REL_WINDOW frames before it). The 2026-08-08 return from 0.28 to 0.42
+# was decided while every publication was recorded several times downstream
+# (47 boundaries/min for 8.6 published); measured 2026-12-06: 9 published,
+# 10 recorded. SYLC_SYNTH3D_CUT_RELATIVE=0 restores the absolute bar alone.
+CUT_REL_RATIO = 8.0
+CUT_REL_FLOOR = 0.15
+CUT_REL_WINDOW = 48
+CUT_REL_MIN_HISTORY = 8
+try:
+    import os as _os_rel
+    CUT_RELATIVE = _os_rel.environ.get("SYLC_SYNTH3D_CUT_RELATIVE", "1") != "0"
+except Exception:      # pragma: no cover
+    CUT_RELATIVE = True
 
 
 def _subsample(luma, side):
@@ -107,9 +136,16 @@ class LookAheadScout:
     """Consomme les frames décodées, publie cut/tempête datés pts."""
 
     def __init__(self, storm_thr_px=STORM_THR_PX, cut_tv=CUT_TV,
-                 flow_threads=4, reorder_depth=REORDER_DEPTH):
+                 flow_threads=4, reorder_depth=REORDER_DEPTH,
+                 cut_relative=None):
         self.storm_thr_px = float(storm_thr_px)
         self.cut_tv = float(cut_tv)
+        self.cut_relative = (CUT_RELATIVE if cut_relative is None
+                             else bool(cut_relative))
+        self._tv_history = []       # distances of the last CUT_REL_WINDOW frames
+        self._prev_tv = 0.0
+        self._rel_pending = None    # (pts, distance) awaiting its calm frame
+        self.cuts_relative = 0      # cuts published by the relative arm
         self.flow_threads = int(flow_threads)
         # edge264 exposes decode-order frames, hence the five-frame reorder
         # guard. FFmpeg's receive_frame path already returns HEVC frames in
@@ -143,6 +179,19 @@ class LookAheadScout:
         # détectent une publication via cuts_published doivent émettre CE pts,
         # jamais celui du push courant (T0 + 1 frame).
         self.last_published_cut_pts_ms = None
+        # Lead at publication (plan 2026-12-06, instrument 0.4). How far ahead
+        # of the picture a cut is published, in frames, against the last frame
+        # the owning decoder handed to presentation: 1 = just in time (T0 is
+        # the next frame handed), <= 0 = late (T0 already handed: its boundary
+        # reaches the consumer after its picture). The docstring's "~12 frames"
+        # holds for MVC; HEVC keeps one or two decoded frames ahead, so the
+        # distribution, not a mean, is what answers "is the notice alive".
+        self.lead_late = 0
+        self.lead_just = 0
+        self.lead_ahead = 0
+        self.lead_unknown = 0
+        self._lead_frames = []      # last LEAD_WINDOW samples, frames
+        self._frame_ms = None       # last positive pts step seen by _analyze
 
     # ------------------------------------------------------------------ push
     def push(self, luma, pts_ms):
@@ -191,6 +240,9 @@ class LookAheadScout:
         self._pending.clear()
         self._prev = None
         self._calm_run = CALM_FRAMES
+        self._tv_history = []
+        self._prev_tv = 0.0
+        self._rel_pending = None
         with self._events_lock:
             self._cut_events.clear()
             self._storm_events.clear()
@@ -203,6 +255,9 @@ class LookAheadScout:
         self.frames_analyzed += 1
         if prev is None or pts <= prev[0]:
             return
+        step = pts - prev[0]
+        if step < LEAD_MAX_STEP_MS:
+            self._frame_ms = step
         # Filtre 1 : cut (64 px, histogrammes)
         tv = _tv_distance(prev[1], mini64)
         is_cut = tv >= self.cut_tv
@@ -232,6 +287,29 @@ class LookAheadScout:
         if is_cut:
             self._cut_pending_pts = pts
         self._cut_previous_exceeded = is_cut
+        # Relative arm (see CUT_REL_RATIO): same shape rule, one frame late,
+        # for the peaks the absolute bar cannot see. It never handles a peak
+        # at or above CUT_TV, so everything above is unchanged.
+        if self.cut_relative:
+            pending = self._rel_pending
+            self._rel_pending = None
+            if pending is not None and tv < 0.5 * pending[1]:
+                with self._events_lock:
+                    self._cut_events.append(pending[0])
+                    self.cuts_published += 1
+                self.cuts_relative += 1
+                self.last_published_cut_pts_ms = pending[0]
+            history = self._tv_history
+            if not is_cut and len(history) >= CUT_REL_MIN_HISTORY:
+                ordered = sorted(history)
+                ambient = ordered[len(ordered) // 2]
+                if (tv >= max(CUT_REL_FLOOR, CUT_REL_RATIO * ambient)
+                        and self._prev_tv < 0.5 * tv):
+                    self._rel_pending = (pts, tv)
+            history.append(tv)
+            if len(history) > CUT_REL_WINDOW:
+                del history[0]
+        self._prev_tv = tv
         # Filtre 2 : tempête (192 px, flot moyen normalisé)
         if _HAVE_FLOW and mini192 is not None and prev[2] is not None:
             fx, fy, q = _m._synth3d_estimate_flow_test(
@@ -253,6 +331,41 @@ class LookAheadScout:
                 self._calm_run = 0
             elif motion < CALM_FACTOR * self.storm_thr_px:
                 self._calm_run += 1
+
+    # ------------------------------------------------------------ lead (0.4)
+    def note_publication_lead(self, handed_pts_ms):
+        """Classify the cut just published against the last frame handed to
+        presentation by the decoder that owns this scout (same thread as the
+        push, so no race). None, or a pts from before a seek, is unknown."""
+        cut = self.last_published_cut_pts_ms
+        frame_ms = self._frame_ms
+        if (cut is None or handed_pts_ms is None or not frame_ms
+                or float(handed_pts_ms) < 0.0
+                or abs(float(cut) - float(handed_pts_ms)) > LEAD_SANE_MS):
+            self.lead_unknown += 1
+            return None
+        frames = (float(cut) - float(handed_pts_ms)) / frame_ms
+        whole = round(frames)
+        if whole <= 0:
+            self.lead_late += 1
+        elif whole == 1:
+            self.lead_just += 1
+        else:
+            self.lead_ahead += 1
+        self._lead_frames.append(frames)
+        if len(self._lead_frames) > LEAD_WINDOW:
+            del self._lead_frames[0]
+        return frames
+
+    def lead_summary(self):
+        """Counters plus min / median of the recent leads, in frames."""
+        recent = sorted(self._lead_frames)
+        return {
+            'late': self.lead_late, 'just': self.lead_just,
+            'ahead': self.lead_ahead, 'unknown': self.lead_unknown,
+            'min_frames': recent[0] if recent else None,
+            'median_frames': recent[len(recent) // 2] if recent else None,
+        }
 
     # ------------------------------------------------------------- advisory
     def next_events(self, presented_pts_ms):

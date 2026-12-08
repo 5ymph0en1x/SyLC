@@ -208,6 +208,42 @@ public:
     float cut_baseline_floor = 0.15f;
     float cut_min_confidence = 0.20f;
     float cut_refractory_ms = 700.0f;
+    // Sign guard (2026-12-06). The affine alignment of a new map on the
+    // history, a * raw + b, did not constrain the sign of a. After a cut that
+    // no detector reported (measured: Avatar 3D at 97:50, four hard cuts in
+    // 8 s reading 0.15-0.38 against the scout's 0.42), a new shot whose
+    // depth is ANTI-correlated with the old history was aligned with a
+    // negative gain: stabilized upside down for the whole shot (raw model
+    // +0.91 against the film's own disparity, published map -0.86), and its
+    // small residual kept this very detector quiet. A correlation between
+    // the new map and the history at or below -cut_sign_min_correlation is
+    // therefore a cut in itself (consecutive maps of one shot correlate above
+    // 0.9; the measured inversions sit near -1). Rate-limited by the same
+    // refractory as the residual channel when the storm hardening is on;
+    // counted (cut_sign_count). A sequence that never meets the condition is
+    // bitwise identical with the guard off (pinned by
+    // test_sequences_without_inversion_are_bit_identical_with_the_guard_off).
+    bool cut_sign_guard = true;
+    float cut_sign_min_correlation = 0.25f;
+    // Scale-free residual (2026-12-06). The normalized residual used to be
+    // mean|a*raw + b - history| / max(sd(history), sd(raw)). The history
+    // keeps the numeric scale of the shot that primed it and the depth
+    // model's raw scale changes from shot to shot; an unrelated new shot
+    // read 0.78 at equal or smaller scale but 0.44 at twice the scale, 0.22
+    // at four times, 0.02 at forty (tools_dev/probe_stabilizer_scale.py) --
+    // under the bar. Measured on Avatar 3D at 41:21: 26 frames of a new shot
+    // with depthres 0.003-0.025 and no cut. With this flag the residual is
+    // divided by sd(history) alone, which is what the aligned map is
+    // commensurate with. Unchanged whenever sd(raw) <= sd(history); the
+    // storm-hardening gates apply as before.
+    // OFF BY DEFAULT, kept as a diagnostic: measured the same day over 16
+    // Avatar excerpts (eval_mvc_reference --trace), the scale-free residual
+    // does not separate cuts from shots. It reads 0.76 (median) after a real
+    // cut but exceeds 0.68 on one in-shot frame in ten and stays high for
+    // seconds inside moving shots; no threshold, jump or persistence rule
+    // caught 60 % of cuts under 8 false cuts a minute, and the adaptive bar
+    // (3 x baseline) becomes unreachable once the baseline passes 0.27.
+    bool cut_scale_free = false;
     float scene_cut_threshold = 0.42f;
     // Auto-convergence: per-shot zero-parallax suggestion. The percentile of
     // the SAME confidence-filtered stabilized sample the tone range uses,
@@ -241,6 +277,8 @@ public:
     uint64_t cut_suppressed_floor() const { return cut_suppressed_floor_; }
     uint64_t cut_suppressed_conf() const { return cut_suppressed_conf_; }
     uint64_t cut_suppressed_rate() const { return cut_suppressed_rate_; }
+    // Cuts raised by the sign guard alone (the residual channel was quiet).
+    uint64_t cut_sign_count() const { return cut_sign_count_; }
     uint64_t snap_count() const { return snap_count_; }
     float last_stability() const { return last_stability_; }
     float last_history_support() const { return last_history_support_; }
@@ -276,6 +314,7 @@ private:
     uint64_t cut_suppressed_floor_ = 0;
     uint64_t cut_suppressed_conf_ = 0;
     uint64_t cut_suppressed_rate_ = 0;
+    uint64_t cut_sign_count_ = 0;
     uint64_t cut_count_ = 0;
     bool tone_primed_ = false;
     float tone_lo_ = 0.0f;

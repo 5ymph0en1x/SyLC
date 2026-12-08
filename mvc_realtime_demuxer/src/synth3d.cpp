@@ -57,8 +57,10 @@ struct SynthCB {
     float matte_geometry_policy; // c6.w: 2 = independent geometry + human
                                  // close-up coherence; 1 = independent only;
                                  // 0 = historical screen-plane crush (A/B)
+    float safety_valve_local;    // c7.x: 1 = local safety valve
+    float c7_reserved[3];
 };
-static_assert(sizeof(SynthCB) == 112, "SynthCB must be 112 bytes");
+static_assert(sizeof(SynthCB) == 128, "SynthCB must be 128 bytes");
 
 // ImageNet normalization — the SAME constants DepthEngine's input contract expects
 // and that python_bindings.cpp's depth_infer_test applies (Task 2).
@@ -169,6 +171,67 @@ bool gpu_ownership_requested() {
     return requested;
 }
 
+// Plan 2026-12-06, chantier 1.1: the depth model's input no longer follows
+// the display. Default ON; set SYLC_SYNTH3D_PREP_CANONICAL=0 before loading
+// the PYD to restore the display-dependent PQ preparation exactly.
+bool prep_canonical_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_PREP_CANONICAL") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
+
+// Plan 2026-12-06, contour layers: chosen by the host through
+// set_contour_layers() (the player turns them on; SYLC_SYNTH3D_CONTOUR_LAYERS=0
+// there keeps the single-picture warp). Off at this level.
+
+// The two layers of a step share a soft edge's mix (default): the far layer
+// is freed from the near colour, the soft tail beyond the step stays in the
+// matte. SYLC_SYNTH3D_LAYERS_BACKGROUND=0 keeps the first port's layers.
+bool layers_background_requested() {
+    static const bool requested = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_LAYERS_BACKGROUND") == 0 &&
+            env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    return requested;
+}
+
+// Mirrors cbuffer LayersCB in synth3d_layers.hlsl (64 bytes).
+struct LayersCB {
+    float   low_size[2];
+    float   low_texel[2];
+    int32_t guide_r, step_r1, step_r3, zone_r;
+    int32_t ref_r;
+    float   zone_radius, min_height, min_sharp;
+    float   guide_eps;
+    float   far_free;
+    float   reserved[2];
+};
+static_assert(sizeof(LayersCB) == 64, "LayersCB layout");
+
+enum LayerShader {
+    kLayBase, kLayGuide, kLayAlign, kLaySpanH, kLaySpanV, kLayNearH,
+    kLayNearV, kLayExtH, kLayExtV, kLayRefH, kLayRefV, kLayLuma, kLayChroma
+};
+enum LayerTexture {
+    kLtBase, kLtGuide, kLtAlign, kLtSpanH, kLtSpanV, kLtNearH, kLtStep,
+    kLtExtH, kLtExt, kLtRefHNear, kLtRefHFar, kLtRefNear, kLtRefFar
+};
+
 void set_viewport(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h) {
     D3D11_VIEWPORT vp = {};
     vp.Width    = static_cast<float>(w);
@@ -182,6 +245,17 @@ void set_viewport(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h) {
 
 Synth3D::Synth3D()
     : client_id_(gSynthClientId.fetch_add(1, std::memory_order_relaxed) + 1) {}
+
+int Synth3D::prep_transfer_for(int display_transfer_sel, bool canonical) {
+    // The renderer's selector says what the SOURCE is only through the display
+    // it targets: 1 = PQ to an HDR display, 2 = PQ to an SDR display. Both are
+    // the same PQ picture; anything else is not PQ and passes through.
+    if (display_transfer_sel == 1 || display_transfer_sel == 2)
+        return canonical ? kPrepTransferPqCanonical : display_transfer_sel;
+    return display_transfer_sel;
+}
+
+bool Synth3D::prep_canonical_enabled() { return prep_canonical_requested(); }
 
 Synth3D::~Synth3D() { stop(); }
 
@@ -560,6 +634,153 @@ bool Synth3D::ensure_matte(std::string& err) {
     return true;
 }
 
+bool Synth3D::ensure_layers(uint32_t low_w, uint32_t low_h, std::string& err) {
+    if (!psLayers_[0]) {
+        static const int ids[kLayerShaders] = {
+            IDR_SYLC_LAYERS_PS_BASE, IDR_SYLC_LAYERS_PS_GUIDE,
+            IDR_SYLC_LAYERS_PS_ALIGN, IDR_SYLC_LAYERS_PS_SPAN_H,
+            IDR_SYLC_LAYERS_PS_SPAN_V, IDR_SYLC_LAYERS_PS_NEAR_H,
+            IDR_SYLC_LAYERS_PS_NEAR_V, IDR_SYLC_LAYERS_PS_EXT_H,
+            IDR_SYLC_LAYERS_PS_EXT_V, IDR_SYLC_LAYERS_PS_REF_H,
+            IDR_SYLC_LAYERS_PS_REF_V, IDR_SYLC_LAYERS_PS_LUMA,
+            IDR_SYLC_LAYERS_PS_CHROMA
+        };
+        ComPtr<ID3D11PixelShader> made[kLayerShaders];
+        for (int i = 0; i < kLayerShaders; ++i) {
+            sylc::ShaderBytecode bytecode;
+            if (!sylc::load_shader_bytecode(ids[i], bytecode, err)) return false;
+            if (FAILED(device_->CreatePixelShader(
+                    bytecode.data, bytecode.size, nullptr, &made[i]))) {
+                err = "synth3d: contour-layers shader creation failed";
+                return false;
+            }
+        }
+        for (int i = 0; i < kLayerShaders; ++i) psLayers_[i] = made[i];
+    }
+    if (!layersCb_) {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = sizeof(LayersCB);
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device_->CreateBuffer(&bd, nullptr, &layersCb_))) {
+            err = "synth3d: contour-layers constant buffer creation failed";
+            return false;
+        }
+    }
+    if (layTex_[0] && lay_w_ == low_w && lay_h_ == low_h) return true;
+    for (int i = 0; i < kLayerTextures; ++i) {
+        laySrv_[i].Reset(); layRtv_[i].Reset(); layTex_[i].Reset();
+    }
+    lay_w_ = lay_h_ = 0;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = low_w;
+    td.Height = low_h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    for (int i = 0; i < kLayerTextures; ++i) {
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &layTex_[i])) ||
+            FAILED(device_->CreateRenderTargetView(
+                layTex_[i].Get(), nullptr, &layRtv_[i])) ||
+            FAILED(device_->CreateShaderResourceView(
+                layTex_[i].Get(), nullptr, &laySrv_[i]))) {
+            for (int k = 0; k < kLayerTextures; ++k) {
+                laySrv_[k].Reset(); layRtv_[k].Reset(); layTex_[k].Reset();
+            }
+            err = "synth3d: contour-layers texture creation failed";
+            return false;
+        }
+    }
+    lay_w_ = low_w;
+    lay_h_ = low_h;
+    return true;
+}
+
+// The low-resolution analysis of the contour-layers path. On success the
+// five textures the final passes read are bound at t12..t16 and LayersCB at
+// b1; the caller draws the two final passes and unbinds t12..t16.
+bool Synth3D::run_layers(ID3D11DeviceContext* ctx, float max_disp,
+                         uint32_t y_w, uint32_t y_h, std::string& err) {
+    if (layers_failed_ || !depthSrv_ || grid_width_ <= 0) return false;
+    const uint32_t k = (std::max)(1u, (y_w + 480u) / 960u);
+    const uint32_t low_w = (std::max)(16u, (y_w + k - 1u) / k);
+    const uint32_t low_h = (std::max)(8u, (y_h + k - 1u) / k);
+    if (!ensure_layers(low_w, low_h, err)) {
+        layers_failed_ = true;      // never retried: the legacy warp serves
+        return false;
+    }
+    // The prototype's scales, in low-resolution texels: two depth-grid
+    // texels for the alignment and the small step window, three times that
+    // for the triple window, one eye's reach plus the transition for a
+    // step's zone.
+    const float grid_low = 2.0f * static_cast<float>(low_w) /
+                           static_cast<float>(grid_width_);
+    const float reach_px = std::ceil(
+        0.5f * std::fabs(max_disp) * static_cast<float>(y_w));
+    LayersCB lc = {};
+    lc.low_size[0] = static_cast<float>(low_w);
+    lc.low_size[1] = static_cast<float>(low_h);
+    lc.low_texel[0] = 1.0f / lc.low_size[0];
+    lc.low_texel[1] = 1.0f / lc.low_size[1];
+    lc.guide_r = (std::max)(1, (std::min)(
+        4, static_cast<int>(std::lround(grid_low - 0.5f))));
+    lc.step_r1 = lc.guide_r;
+    lc.step_r3 = (std::max)(lc.step_r1 + 1, (std::min)(
+        12, static_cast<int>(std::lround(3.0f * grid_low - 0.5f))));
+    lc.zone_radius = (std::min)(
+        16.0f, (reach_px + 8.0f) / static_cast<float>(k));
+    lc.zone_r = static_cast<int>(std::ceil(lc.zone_radius));
+    lc.ref_r = (std::max)(3, (std::min)(12, static_cast<int>(std::ceil(
+        (reach_px + 4.0f) / static_cast<float>(k))) + 1));
+    lc.min_height = 0.06f;
+    lc.min_sharp = 0.60f;
+    lc.guide_eps = 4.0e-4f;
+    lc.far_free = layers_background_requested() ? 1.0f : 0.0f;
+    ctx->UpdateSubresource(layersCb_.Get(), 0, nullptr, &lc, 0, 0);
+    ID3D11Buffer* lcb = layersCb_.Get();
+    ctx->PSSetConstantBuffers(1, 1, &lcb);
+
+    ID3D11ShaderResourceView* const none[5] = {};
+    auto pass = [&](int shader, int in0, int in1, int in2, int out0, int out1) {
+        ctx->PSSetShaderResources(12, 5, none);
+        ID3D11RenderTargetView* rtvs[2] = {
+            layRtv_[out0].Get(), out1 >= 0 ? layRtv_[out1].Get() : nullptr
+        };
+        ctx->OMSetRenderTargets(out1 >= 0 ? 2 : 1, rtvs, nullptr);
+        ID3D11ShaderResourceView* in[3] = {
+            in0 >= 0 ? laySrv_[in0].Get() : nullptr,
+            in1 >= 0 ? laySrv_[in1].Get() : nullptr,
+            in2 >= 0 ? laySrv_[in2].Get() : nullptr
+        };
+        ctx->PSSetShaderResources(12, 3, in);
+        set_viewport(ctx, low_w, low_h);
+        ctx->PSSetShader(psLayers_[shader].Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    };
+    pass(kLayBase, -1, -1, -1, kLtBase, -1);
+    pass(kLayGuide, kLtBase, -1, -1, kLtGuide, -1);
+    pass(kLayAlign, kLtGuide, kLtBase, -1, kLtAlign, -1);
+    pass(kLaySpanH, kLtAlign, -1, -1, kLtSpanH, -1);
+    pass(kLaySpanV, kLtSpanH, kLtAlign, -1, kLtSpanV, -1);
+    pass(kLayNearH, kLtSpanV, -1, -1, kLtNearH, -1);
+    pass(kLayNearV, kLtNearH, kLtSpanV, -1, kLtStep, -1);
+    pass(kLayExtH, kLtSpanV, kLtStep, -1, kLtExtH, -1);
+    pass(kLayExtV, kLtExtH, kLtSpanV, -1, kLtExt, -1);
+    pass(kLayRefH, kLtBase, kLtSpanV, kLtStep, kLtRefHNear, kLtRefHFar);
+    pass(kLayRefV, kLtRefHNear, kLtRefHFar, -1, kLtRefNear, kLtRefFar);
+    ID3D11ShaderResourceView* final_in[5] = {
+        laySrv_[kLtAlign].Get(), laySrv_[kLtStep].Get(),
+        laySrv_[kLtExt].Get(), laySrv_[kLtRefNear].Get(),
+        laySrv_[kLtRefFar].Get()
+    };
+    ctx->PSSetShaderResources(12, 5, final_in);
+    return true;
+}
+
 bool Synth3D::ensure_warp(uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h,
                           DXGI_FORMAT fmt, std::string& err) {
     if (warpTex_[0] && provenanceTex_[0] &&
@@ -659,6 +880,8 @@ void Synth3D::release_depth_stage() {
     // upload_depth()/run_gpu_ownership() failing every frame on the missing
     // piece with no path that ever recreates it.
     depthUav_.Reset(); depthSrv_.Reset(); depthTex_.Reset();
+    depthLowSrv_.Reset(); depthLowTex_.Reset();
+    depth_low_w_ = depth_low_h_ = 0;
     ownerSurfaceSrv_.Reset(); ownerSurfaceTex_.Reset();
     ownerRgbSrv_.Reset(); ownerRgbTex_.Reset();
     for (int i = 0; i < 2; ++i) {
@@ -738,6 +961,14 @@ void Synth3D::release_gpu() {
     csOwnerSafetyTemporal_.Reset();
     csOwnerCompose_.Reset(); csOwnerPropagate_.Reset(); csOwnerLocal_.Reset();
     csOwnerDilate_.Reset(); csOwnerUncertainty_.Reset();
+    for (int i = 0; i < kLayerTextures; ++i) {
+        laySrv_[i].Reset(); layRtv_[i].Reset(); layTex_[i].Reset();
+    }
+    for (int i = 0; i < kLayerShaders; ++i) psLayers_[i].Reset();
+    layersCb_.Reset();
+    lay_w_ = lay_h_ = 0;
+    layers_active_ = false;
+    layers_failed_ = false;
     psProvenance_.Reset();
     psViewChroma_.Reset(); psViewLuma_.Reset();
     psWarpChroma_.Reset(); psWarpLuma_.Reset(); psPrep_.Reset();
@@ -763,6 +994,7 @@ void Synth3D::push_readback(
     stag_video_time_ms_[w] =
         std::isfinite(video_time_ms) && video_time_ms >= 0.0
             ? video_time_ms : -1.0;
+    stag_prep_transfer_[w] = prep_transfer_;
     ctx->CopyResource(stag_[w].Get(), prepTex_.Get());
     stag_seq_[w] = ++seq_ctr_;
     stag_write_  = (w + 1) % kRing;
@@ -854,6 +1086,7 @@ void Synth3D::drain_readback(ID3D11DeviceContext* ctx) {
     const uint64_t used = stag_seq_[best];
     const auto capture_time = stag_capture_time_[best];
     const double video_time_ms = stag_video_time_ms_[best];
+    const int prep_transfer = stag_prep_transfer_[best];
     for (int i = 0; i < kRing; ++i) {
         if (stag_seq_[i] <= used) {
             stag_seq_[i] = 0;
@@ -864,11 +1097,13 @@ void Synth3D::drain_readback(ID3D11DeviceContext* ctx) {
 
     // submit() swaps the vector and its source timestamp into the single shared
     // mailbox. If leadership moved while this GPU copy was in flight, the stale
-    // result is discarded.
-    depth_service_->submit(
-        client_id_, in_scratch_, aspect_luma_scratch_,
-        video_time_ms, capture_time,
-        static_cast<int>(y_w_), static_cast<int>(y_h_));
+    // result is discarded. The service reports the preparation of what it
+    // accepted: only the leader's input reaches the model (plan 2026-12-06).
+    if (depth_service_->submit(
+            client_id_, in_scratch_, aspect_luma_scratch_,
+            video_time_ms, capture_time,
+            static_cast<int>(y_w_), static_cast<int>(y_h_)))
+        depth_service_->note_prep_transfer(prep_transfer);
 }
 
 bool Synth3D::run_gpu_ownership(
@@ -1205,6 +1440,7 @@ bool Synth3D::upload_depth(ID3D11DeviceContext* ctx, std::string& err) {
         // Shot identity of the map this surface is about to warp with:
         // adopted together with the pixels (cross-shot gate, 04/08).
         depth_video_ms_ = source_video_ms;
+        depth_edge_speed_ = snapshot->edge_speed_grid_px_per_ms;
         const size_t n = static_cast<size_t>(grid_width_) * grid_height_;
         if (snapshot->gpu_ownership) {
             if (snapshot->transport_rgba16.size() != 4 * n) {
@@ -1287,9 +1523,86 @@ bool Synth3D::upload_depth(ID3D11DeviceContext* ctx, std::string& err) {
         !run_gpu_ownership(ctx, *snapshot, err)) {
         return false;
     }
+    // Neighbourhood depth for the local safety valve: from the same map,
+    // CPU side (the published depth of the CPU path, the stabilized
+    // surface depth of the GPU-ownership path -- their low-pass agree).
+    if (geometry) {
+        if (!upload_depth_low(ctx, geometry, kCh, err)) return false;
+    } else if (snapshot && snapshot->surface_rgba16.size() ==
+               4 * static_cast<size_t>(grid_width_) * grid_height_) {
+        if (!upload_depth_low(ctx, snapshot->surface_rgba16.data(), 4, err))
+            return false;
+    }
     depth_valid_ = true;
     depth_dirty_ = false;
     map_refreshed_ = true;   // a NEW map landed: the plate may accumulate once
+    return true;
+}
+
+bool Synth3D::upload_depth_low(ID3D11DeviceContext* ctx,
+                               const uint16_t* data, size_t channels,
+                               std::string& err) {
+    const int div = kDepthLowDivisor;
+    const int lw = (std::max)(1, (grid_width_ + div - 1) / div);
+    const int lh = (std::max)(1, (grid_height_ + div - 1) / div);
+    if (!depthLowTex_ || depth_low_w_ != lw || depth_low_h_ != lh) {
+        depthLowSrv_.Reset(); depthLowTex_.Reset();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = static_cast<UINT>(lw);
+        td.Height = static_cast<UINT>(lh);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &depthLowTex_)) ||
+            FAILED(device_->CreateShaderResourceView(
+                depthLowTex_.Get(), nullptr, &depthLowSrv_))) {
+            depthLowSrv_.Reset(); depthLowTex_.Reset();
+            err = "synth3d: low-pass depth texture creation failed";
+            return false;
+        }
+        depth_low_w_ = lw; depth_low_h_ = lh;
+    }
+    const size_t ln = static_cast<size_t>(lw) * lh;
+    depth_low_scratch_.resize(ln);
+    depth_low_blur_.resize(ln);
+    for (int ly = 0; ly < lh; ++ly) {
+        const int y0 = ly * div, y1 = (std::min)(grid_height_, y0 + div);
+        for (int lx = 0; lx < lw; ++lx) {
+            const int x0 = lx * div, x1 = (std::min)(grid_width_, x0 + div);
+            uint64_t sum = 0;
+            for (int y = y0; y < y1; ++y) {
+                const uint16_t* row = data + channels *
+                    (static_cast<size_t>(y) * grid_width_ + x0);
+                for (int x = x0; x < x1; ++x, row += channels) sum += row[0];
+            }
+            const uint64_t count =
+                static_cast<uint64_t>(y1 - y0) * (x1 - x0);
+            depth_low_scratch_[static_cast<size_t>(ly) * lw + lx] =
+                static_cast<uint16_t>((sum + count / 2) / count);
+        }
+    }
+    // 3x3 binomial, edges clamped.
+    for (int ly = 0; ly < lh; ++ly) {
+        const int ya = (std::max)(0, ly - 1), yb = (std::min)(lh - 1, ly + 1);
+        for (int lx = 0; lx < lw; ++lx) {
+            const int xa = (std::max)(0, lx - 1), xb = (std::min)(lw - 1, lx + 1);
+            auto at = [&](int x, int y) -> uint32_t {
+                return depth_low_scratch_[static_cast<size_t>(y) * lw + x];
+            };
+            const uint32_t v =
+                at(xa, ya) + 2 * at(lx, ya) + at(xb, ya) +
+                2 * at(xa, ly) + 4 * at(lx, ly) + 2 * at(xb, ly) +
+                at(xa, yb) + 2 * at(lx, yb) + at(xb, yb);
+            depth_low_blur_[static_cast<size_t>(ly) * lw + lx] =
+                static_cast<uint16_t>((v + 8) / 16);
+        }
+    }
+    ctx->UpdateSubresource(depthLowTex_.Get(), 0, nullptr,
+                           depth_low_blur_.data(),
+                           2 * static_cast<UINT>(lw), 0);
     return true;
 }
 
@@ -1387,8 +1700,13 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     cb.plane_scale    = (plane_scale > 0.0f) ? plane_scale : 1.0f;
     cb.inv_w          = 1.0f / static_cast<float>(y_w);
     cb.yuv_matrix_sel = matrix_sel;
-    cb.transfer_sel   = transfer_sel;
+    // c1.y feeds PS_DepthPrep only: the prep selector, not the display's.
+    cb.transfer_sel   = prep_transfer_for(transfer_sel,
+                                          prep_canonical_requested());
+    prep_transfer_ = cb.transfer_sel;
     cb.diagnostics    = params_.diagnostics ? 1 : 0;
+    cb.safety_valve_local =
+        (safety_valve_local_ && depthLowSrv_) ? 1.0f : 0.0f;
     cb.edge_strength  = 28.0f;
     cb.depth_texel[0] = 1.0f / static_cast<float>(grid_width_);
     cb.depth_texel[1] = 1.0f / static_cast<float>(grid_height_);
@@ -1411,6 +1729,21 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // The three spatial ownership repairs are part of the validated path.
     cb.far_snap_on = 1.0f;
     cb.guided_snap_on = 1.0f;
+    // Diagnostic only (contour specks, 2026-12-06): SYLC_SYNTH3D_DIAG_WARP
+    // is a bit mask that switches one spatial repair off at a time --
+    // 1 = far snap, 2 = guided snap, 4 = robust grid. Unset: no effect.
+    static const int diag_warp = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        int mask = 0;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DIAG_WARP") == 0 && env) {
+            mask = std::atoi(env);
+            free(env);
+        }
+        return mask;
+    }();
+    if (diag_warp & 1) cb.far_snap_on = 0.0f;
+    if (diag_warp & 2) cb.guided_snap_on = 0.0f;
     cb.comfort_soft_disp = params_.comfort_soft_pct * 0.01f;
     cb.comfort_hard_disp = params_.comfort_hard_pct * 0.01f;
     // Ruling 2026-08-09: the shader's project_comfort_disparity() fires only
@@ -1420,7 +1753,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
                           params_.comfort_enabled &&
                           cb.comfort_soft_disp >= 0.0f &&
                           cb.comfort_hard_disp > cb.comfort_soft_disp) ? 1 : 0;
-    cb.robust_grid_on = 1.0f;
+    cb.robust_grid_on = (diag_warp & 4) ? 0.0f : 1.0f;
     // A future upload is single-use and PTS-addressed.  Merely having four
     // textures allocated is never enough: the held frame must be the exact
     // frame being presented, the source geometry/format must match, and no
@@ -1583,6 +1916,17 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         return false;
     }
+    // The neighbourhood texture of the local safety valve is created by the
+    // first depth upload, after the constant buffer above was filled: on
+    // that frame, tell the shader now rather than one frame late.
+    {
+        const float valve_now =
+            (safety_valve_local_ && depthLowSrv_) ? 1.0f : 0.0f;
+        if (valve_now != cb.safety_valve_local) {
+            cb.safety_valve_local = valve_now;
+            ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
+        }
+    }
     // Resource setup/upload succeeded. A previous transient renderer error may
     // now be retried explicitly (or after a driver recovery) without leaving a
     // stale red UI state behind.
@@ -1663,6 +2007,19 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
                 cb.temporal_fill = 0;
             }
         }
+    }
+    // Contour age (plan 2026-12-06, instrument 0.4): how far the depth edges
+    // this frame warps with have moved since the observation their map
+    // came from -- that map's edge speed times its age in MEDIA time, in
+    // source pixels. A flat (gated) frame warps nothing and is not counted.
+    if (!test_armed_ && depth_service_ && !shot_gate &&
+        depth_edge_speed_ >= 0.0f && depth_video_ms_ >= 0.0 &&
+        std::isfinite(video_time_ms) && video_time_ms >= depth_video_ms_ &&
+        video_time_ms - depth_video_ms_ <= 2000.0 && grid_width_ > 0) {
+        depth_service_->note_edge_lag(static_cast<float>(
+            static_cast<double>(depth_edge_speed_) *
+            (video_time_ms - depth_video_ms_) *
+            static_cast<double>(y_w) / static_cast<double>(grid_width_)));
     }
     // Plate-specific state gate. This remains active even when the disparity
     // shot gate is rolled back through its environment flag: no temporal RGB
@@ -1747,6 +2104,21 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         lookahead_on ? lookaheadFlowSrv_.Get() : nullptr
     };
     ctx->PSSetShaderResources(7, 4, lookahead_inputs);
+    ID3D11ShaderResourceView* depth_low = depthLowSrv_.Get();
+    ctx->PSSetShaderResources(11, 1, &depth_low);
+    // Contour layers (opt-in): the two final passes below then composite a
+    // soft near layer over a continued far layer at depth steps. The depth
+    // view and the diagnostic overlay keep the legacy warp. With a human
+    // matte armed the layered passes do not read its alpha (their own
+    // colour matte places the contour); only the close-up coherence of
+    // disp_for_nearness still consults it.
+    bool layers_now = false;
+    if (contour_layers_ && !params_.depth_view &&
+        !params_.diagnostics) {
+        std::string layers_err;
+        layers_now = run_layers(ctx, cb.max_disp, y_w, y_h, layers_err);
+    }
+    layers_active_ = layers_now;
     if (params_.depth_view) {
         ID3D11RenderTargetView* rtvs[2] = {
             warpRtv_[0].Get(), warpRtv_[3].Get()
@@ -1761,7 +2133,8 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         };
         ctx->OMSetRenderTargets(2, rtvs, nullptr);
         set_viewport(ctx, y_w, y_h);
-        ctx->PSSetShader(psWarpLuma_.Get(), nullptr, 0);
+        ctx->PSSetShader(layers_now ? psLayers_[kLayLuma].Get()
+                                    : psWarpLuma_.Get(), nullptr, 0);
         ctx->Draw(3, 0);
     }
     {
@@ -1772,11 +2145,15 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         if (params_.depth_view) {
             ctx->PSSetShader(psViewChroma_.Get(), nullptr, 0);
         } else {
-            ctx->PSSetShader(psWarpChroma_.Get(), nullptr, 0);
+            ctx->PSSetShader(layers_now ? psLayers_[kLayChroma].Get() : psWarpChroma_.Get(), nullptr, 0);
         }
         ctx->Draw(3, 0);
     }
 
+    if (layers_now) {
+        ID3D11ShaderResourceView* const none[5] = {};
+        ctx->PSSetShaderResources(12, 5, none);
+    }
     // Release the OM stage so the optional final Lab can consume the raw warp.
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
 
@@ -1787,7 +2164,9 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     for (int i = 0; i < kNumOut; ++i)
         out_srv_[i] = warpSrv_[i].Get();
     lab_outputs_valid_ = false;
-    if (!params_.depth_view && params_.stereo_lab) {
+    // Stereo Lab repairs the legacy warp from its provenance; the layered
+    // render has neither that provenance nor those defects.
+    if (!params_.depth_view && params_.stereo_lab && !layers_now) {
         if (!stereo_lab_) stereo_lab_ = std::make_unique<StereoLab>();
         ID3D11ShaderResourceView* raw[kNumOut] = {
             warpSrv_[0].Get(), warpSrv_[1].Get(), warpSrv_[2].Get(),
@@ -2139,6 +2518,7 @@ bool Synth3D::read_plane(ID3D11DeviceContext* ctx, int slot, std::vector<uint8_t
     const bool is_surface = slot == 9;
     const bool is_transport = slot == 10;
     const bool is_matte = slot == 11;
+    const bool is_prep = slot == 12;   // depth-model input, plan 2026-12-06
     ID3D11Texture2D* diagnostic_texture = nullptr;
     DXGI_FORMAT read_format = plane_fmt_;
     uint32_t pb = (plane_fmt_ == DXGI_FORMAT_R16_UNORM) ? 2u : 1u;
@@ -2162,12 +2542,16 @@ bool Synth3D::read_plane(ID3D11DeviceContext* ctx, int slot, std::vector<uint8_t
         diagnostic_texture = matteTex_.Get();
         read_format = DXGI_FORMAT_R8G8B8A8_UNORM;
         pb = 4u;
+    } else if (is_prep) {
+        diagnostic_texture = prepTex_.Get();
+        read_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        pb = 16u;
     }
-    if (slot < 0 || slot > 11 ||
+    if (slot < 0 || slot > 12 ||
         (slot >= 6 ? !diagnostic_texture : !warpTex_[slot])) {
         err = "read_plane: bad/unavailable slot"; return false;
     }
-    const bool is_grid = is_geometry || is_surface || is_transport;
+    const bool is_grid = is_geometry || is_surface || is_transport || is_prep;
     const bool isLuma = is_provenance || slot == 0 || slot == 3;
     const uint32_t pw = is_matte ? matte_width_ :
         (is_grid ? static_cast<uint32_t>(grid_width_)
@@ -2302,6 +2686,7 @@ bool Synth3D::start(ID3D11Device* dev, const Synth3DParams& p, std::string& err)
     aspect_luma_scratch_.assign(n, 0.0f);
     depth_sequence_ = 0;
     depth_video_ms_ = -1.0;
+    depth_edge_speed_ = -1.0f;
     depth_valid_ = false;
     safety_history_valid_ = false;
     depth_dirty_ = test_armed_;
@@ -2320,6 +2705,7 @@ void Synth3D::request_stop() {
     depth_valid_ = false;
     depth_sequence_ = 0;
     depth_video_ms_ = -1.0;
+    depth_edge_speed_ = -1.0f;
     plate_valid_ = false;
     safety_history_valid_ = false;
     plate_snap_seen_ = -1;
@@ -2379,7 +2765,7 @@ void Synth3D::set_ramp_ms(float ramp_ms) {
 
 std::string Synth3D::status() const {
     const std::string lab_suffix =
-        params_.stereo_lab && stereo_lab_
+        params_.stereo_lab && stereo_lab_ && !layers_active_
             ? stereo_lab_->status_suffix()
             : " lab=off lab_mean=0.000 lab_p95=0.000 "
               "lab_asym=0.000 lab_px=0.0 lab_edge_px=0.0 "
@@ -2410,6 +2796,9 @@ std::string Synth3D::status() const {
         static_cast<unsigned long long>(lookaheadRejects_));
     const std::string final_suffix =
         " render=" + render_mode +
+        " layers=" + std::string(layers_active_ ? "on" : "off") +
+        " valve=" + std::string(
+            (safety_valve_local_ && depthLowSrv_) ? "local" : "screen") +
         (matte_geometry_decoupled_requested()
              ? " matte_geom=independent" : " matte_geom=legacy-crush") +
         (matte_geometry_decoupled_requested() &&

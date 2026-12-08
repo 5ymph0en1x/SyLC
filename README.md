@@ -9,7 +9,7 @@
 
 *Stereoscopic 3D Blu-ray (MVC) playback, decoded from scratch, rendered in native HDR — given to the community, no strings attached.*
 
-![Version](https://img.shields.io/badge/version-5.5.0-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-5.5.1-1f6feb?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-free%20%26%20open--source-2ea44f?style=for-the-badge)
@@ -117,6 +117,25 @@ exceedance and confirms on the return to calm, which a flash never does because
 the content after it is the content from before. That distinction is what makes
 the reset at every cut exhaustive rather than merely frequent.
 
+Then there is the contour, which is where a converted film gives itself away. A
+warp that stretches one picture has nothing to put behind a subject it has just
+moved aside, so it smears what is there: a halo around hair, a trail behind
+anything that flies. Since **5.5.1** the renderer draws **two layers wherever
+the depth takes a step** — the near subject and the background behind it are
+warped separately, each in its own colour, and the part of the background the
+subject was hiding is continued instead of stretched. A soft edge (defocus,
+hair) is a *mix* of both sides, so the two layers share that mix rather than
+each keeping a copy of it; the first version did not, and drew the contour
+twice. On a close-up, the stray thin lines along the contour fall from about
+3,200 per eye to about 240, and the contour's frame-to-frame flicker by a
+factor of ten. Away from a depth step nothing changes: a flat area or a gentle
+slope is still one picture.
+
+The honest part: in a blind test on a projector the two layers were preferred
+on sharp subjects — an actor's hair, a tall tower — and indistinguishable
+elsewhere, and the soft-edge refinement, measurable as it is, could not be seen
+at ordinary strength. It stays because it is never worse.
+
 Everything above is instrumented and readable at runtime — the 2D→3D menu
 footer reports the provider, the active preset and grid, the delivered depth
 rate and the age of the current map, and the log carries the full per-stage
@@ -133,7 +152,7 @@ was finally written.
 
 Months of work hide inside a few one-line fixes. A taste:
 
-- **The "Frankenstein" banding.** *Gravity* and other demanding discs came out sliced with horizontal bands of wrong colour. The cause was buried deep in dequantization: when a picture declared a scaling matrix but supplied no lists and the sequence had none either, the decoder fell back to a **flat-16** matrix instead of the **H.264 default** matrices the spec mandates. One wrong fallback, an entire film corrupted. Fixed in the PPS parser.
+- **The "Frankenstein" banding.** Some demanding discs came out sliced with horizontal bands of wrong colour. The cause was buried deep in dequantization: when a picture declared a scaling matrix but supplied no lists and the sequence had none either, the decoder fell back to a **flat-16** matrix instead of the **H.264 default** matrices the spec mandates. One wrong fallback, an entire film corrupted. Fixed in the PPS parser.
 - **The decoder that worked everywhere but Windows.** Every slice failed with `EBADMSG`. The culprit: Windows' `<windows.h>` defines `min`/`max` as **macros**, which silently replaced edge264's own inline `min`/`max` and made the **CABAC** arithmetic diverge bit-for-bit. The fix is three characters — `NOMINMAX` — and finding it took considerably longer than typing it.
 - **The deadlock between two eyes.** Under load the per-view buffers could wedge against each other; it took an entry-guard bypass, a graceful frame-bump path, and a force-complete with chroma concealment to guarantee the stereo pair always advances.
 - **The corruption that wasn't ours.** Some 3D discs played with maddening, repeatable artifacts — a strobing band, a "stair-step" stutter, transient blocks of garbage, always in the same spots. After a long decoder hunt, the truth was humbler and stranger: the **optical drive itself was returning corrupt reads.** Imaging the very same disc to an `.iso` and playing *that* is flawless — the decoder had been right all along. That finding is exactly why 4.0.0 ships a built-in **disc→ISO archiver**: a clean image routes around a dying drive.
@@ -187,6 +206,15 @@ This is the kind of work that doesn't show up in a feature list — but it's the
   temporal history twice, and late boundaries are carried instead of expiring
   unseen. The same release fixes a rare freeze in which the picture stopped
   while the audio played on (see the war story below).
+  **5.5.1 cleans the contours.** Wherever the depth takes a step, the subject
+  and the background behind it are now drawn as **two layers**, so hair,
+  silhouettes and tall buildings keep their outline instead of a stretched halo
+  (live playback; on by default). Three quieter mistakes go with it: the depth
+  of an **HDR film** no longer depends on how the display is set, a shot is no
+  longer stabilized **upside down** after a cut every detector missed, and the
+  look-ahead scout now sees the cuts of **dark films**, which never reached its
+  absolute bar. Areas where the depth cannot be trusted stay with their
+  surroundings instead of dropping to the screen plane.
 - **Frame-packed 3D output** (detached window) + embedded 2D view.
 - **Automatic frame packing** *(5.5)* — with a 3D projector or TV attached,
   turning 3D on is all there is to do: SyLC recognises the 3D display from its
@@ -195,7 +223,10 @@ This is the kind of work that doesn't show up in a feature list — but it's the
   gives the desktop mode back afterwards. On NVIDIA GPUs the mode is created
   in the driver when it is missing — no custom resolution to enter by hand
   (once per display; the film pauses a few seconds for it). A display that
-  does not declare 3D is left strictly alone.
+  does not declare 3D is left strictly alone. **5.5.1 repairs its cadence:**
+  in 5.5.0, once a seek or a pause had interrupted the picture, a 23.976 Hz
+  frame-packed output was given 23 pictures a second and skipped three frames
+  every three seconds. Every frame is shown again.
 - **Picture format for anamorphic lenses** *(5.5)* — independent horizontal and
   vertical scaling of the picture, on every output (2D, frame packing, SBS,
   Top-Bottom, Dual Projector, Glasses). Pick the **film format** (1.85 … 2.55)
@@ -234,7 +265,7 @@ This is the kind of work that doesn't show up in a feature list — but it's the
 
 | Flavor | Asset | Notes |
 |---|---|---|
-| **Portable folder** | `SyLC_3D_Player_v5.5.0_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
+| **Portable folder** | `SyLC_3D_Player_v5.5.1-portable_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
 
 Everything needed to play video — decoder, demuxer, audio, codecs, Python
 runtime — is bundled.
@@ -263,7 +294,7 @@ The Windows module requires **AVX2**. edge264 contains baseline, x86-64-v2 and
 x86-64-v3 implementations and dispatches to the best supported one at runtime. Its
 SIMD hot loop therefore runs natively on Zen 2/Z2 A and other supported AVX2 CPUs:
 real silicon, no translation layer.
-*(The ARM64/NEON port lives in the codebase, but **5.5.0 ships Windows x64 only**.)*
+*(The ARM64/NEON port lives in the codebase, but **5.5.1 ships Windows x64 only**.)*
 
 ---
 
@@ -284,7 +315,7 @@ Ryzen Z2 A / low-power Zen 2 qualification and tuning:
 ## Get started
 
 1. Download the asset for your platform from **Releases**.
-2. Unzip `SyLC_3D_Player_v5.5.0_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
+2. Unzip `SyLC_3D_Player_v5.5.1_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
 3. For **2D→3D AI conversion**: open the **2D→3D menu → Depth models…** and pick
    a pack. Start with **Small** (960 MB) — every preset works on it. Skip this
    if you only play 3D content; nothing else needs it. On an NVIDIA card, the
@@ -313,15 +344,15 @@ cd ..
 scripts\build\build_exe_v530.bat
 ```
 
-`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.0** —
-the `v530` in its name is historical, the script stamps `--file-version=5.5.0`
+`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.1** —
+the `v530` in its name is historical, the script stamps `--file-version=5.5.1`
 and is the only script kept in step with the release. It produces a one-folder
 standalone build that bundles `onnxruntime.dll`,
 `DirectML.dll`, `models/MANIFEST.json` and `models/MATTE_MANIFEST.json` — the
 inference runtime and the two download manifests, but no model weights and no
 human-matte runtime.
 
-The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.0 release**. It is
+The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.1 release**. It is
 still stamped 5.0.0 and bundles none of the three files above, so a binary built
 from it reports `models/MANIFEST.json is missing from this install` and cannot
 do AI conversion at all. That is why the release ships one asset, the portable

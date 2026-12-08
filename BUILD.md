@@ -1274,16 +1274,16 @@ mpv-2 / ffprobe + av*/sw* as data files; ebml, matroska and the
 git-ignored — rebuild via `scripts\build\build_exe_v530.bat`.
 
 **The `v530` in the script name is historical.** It is the current release
-script and stamps `--file-version=5.5.0 --product-version=5.5.0`; the version
+script and stamps `--file-version=5.5.1 --product-version=5.5.1`; the version
 of a build comes from those flags, not from the filename. The same applies to
 its `--output-dir=build_release_v530` and to `tools_dev/make_github_release.py`'s
 `--dest GitHub_v530` default. Renaming them would touch `.gitignore`, this file,
 `README.md`, `docs/PROJECT_LAYOUT.md` and `wiki/Building-from-Source.md`, so the
 names are kept and documented instead of quietly drifting.
 
-**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.0 release.** It still carries
+**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.1 release.** It still carries
 v5.0.0 version stamps throughout and predates the 2D→3D packaging whitelist, so
 it bundles neither `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` nor
 `model_fetcher` / `model_download_dialog`: a binary built from it plays video but
 answers `models/MANIFEST.json is missing from this install` to every AI action.
-v5.5.0 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.
+v5.5.1 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.

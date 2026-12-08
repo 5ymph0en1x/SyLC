@@ -1,9 +1,11 @@
-"""2D->3D lot 2: the 3D output stops waiting for vsync while the conversion runs.
+"""The 3D output does not wait for vsync: neither for the 2D->3D conversion
+(lot 2, 2026-12-04) nor for a real 3D source (2026-12-07).
 
-Measured on the frame-packed projector (see _framepack_present_vsync): with the
-conversion active, a vsync-locked Present is granted 23.00 frames per second on
-a 23.976 Hz display. The 3D output therefore presents with interval 0 for as
-long as the conversion is on -- and only then: every real 3D source, the Dual
+Measured on the frame-packed projector (see _framepack_present_vsync): once
+presentation has been interrupted -- a seek, a pause, the 3D output opening, the
+conversion at work -- a vsync-locked Present is granted 23.00 frames per second
+on a 23.976 Hz display, and the picture skips three frames every three seconds.
+The 3D output therefore presents with interval 0, whatever it shows. The Dual
 Projector eyes and the main picture keep the Present interval they always had.
 """
 
@@ -18,6 +20,7 @@ from sylc.native_decoder_mixin import NativeDecoderMixin
 
 FRAME_MS = 1000.0 / 23.976
 ROLLBACK = 'SYLC_SYNTH3D_PRESENT_VSYNC'
+NATIVE_ROLLBACK = 'SYLC_FRAMEPACK_PRESENT_VSYNC'
 THREAD_ROLLBACK = 'SYLC_SYNTH3D_PRESENT_ASYNC'
 
 
@@ -25,8 +28,8 @@ THREAD_ROLLBACK = 'SYLC_SYNTH3D_PRESENT_ASYNC'
 # The rule itself
 # --------------------------------------------------------------------------
 
-def test_a_real_3d_source_keeps_the_vsync_locked_present():
-    assert policy._framepack_present_vsync(True, False, environ={}) is True
+def test_a_real_3d_source_presents_without_waiting_for_vsync():
+    assert policy._framepack_present_vsync(True, False, environ={}) is False
 
 
 def test_the_conversion_presents_without_waiting_for_vsync():
@@ -35,7 +38,8 @@ def test_the_conversion_presents_without_waiting_for_vsync():
 
 def test_a_target_that_never_waited_is_left_alone():
     for conversion in (False, True):
-        for env in ({}, {ROLLBACK: '1'}):
+        for env in ({}, {ROLLBACK: '1'}, {NATIVE_ROLLBACK: '1'},
+                    {ROLLBACK: '1', NATIVE_ROLLBACK: '1'}):
             assert policy._framepack_present_vsync(False, conversion, environ=env) is False
 
 
@@ -43,17 +47,24 @@ def test_the_rollback_switch_restores_the_vsync_locked_present():
     assert policy._framepack_present_vsync(True, True, environ={ROLLBACK: '1'}) is True
 
 
+def test_a_real_3d_source_has_a_rollback_switch_of_its_own():
+    assert policy._framepack_present_vsync(True, False, environ={NATIVE_ROLLBACK: '1'}) is True
+
+
+def test_each_rollback_switch_concerns_its_own_case_only():
+    # A real 3D source is not put back on vsync by the conversion's switch...
+    assert policy._framepack_present_vsync(True, False, environ={ROLLBACK: '1'}) is False
+    # ... nor the conversion by the real 3D sources' one.
+    assert policy._framepack_present_vsync(True, True, environ={NATIVE_ROLLBACK: '1'}) is False
+    both = {ROLLBACK: '1', NATIVE_ROLLBACK: '1'}
+    assert policy._framepack_present_vsync(True, False, environ=both) is True
+    assert policy._framepack_present_vsync(True, True, environ=both) is True
+
+
 @pytest.mark.parametrize('value', ['0', '', 'true', 'yes', '2'])
 def test_only_the_documented_value_rolls_back(value):
     assert policy._framepack_present_vsync(True, True, environ={ROLLBACK: value}) is False
-
-
-def test_without_the_conversion_the_environment_is_not_even_read():
-    class _Untouchable(dict):
-        def get(self, *args, **kwargs):
-            raise AssertionError("the rollback switch only concerns the conversion")
-
-    assert policy._framepack_present_vsync(True, False, environ=_Untouchable()) is True
+    assert policy._framepack_present_vsync(True, False, environ={NATIVE_ROLLBACK: value}) is False
 
 
 def test_the_process_environment_is_the_default(monkeypatch):
@@ -61,6 +72,10 @@ def test_the_process_environment_is_the_default(monkeypatch):
     assert policy._framepack_present_vsync(True, True) is False
     monkeypatch.setenv(ROLLBACK, '1')
     assert policy._framepack_present_vsync(True, True) is True
+    monkeypatch.delenv(NATIVE_ROLLBACK, raising=False)
+    assert policy._framepack_present_vsync(True, False) is False
+    monkeypatch.setenv(NATIVE_ROLLBACK, '1')
+    assert policy._framepack_present_vsync(True, False) is True
 
 
 def test_the_frame_route_still_names_the_3d_output_as_timing_authority():
@@ -130,14 +145,45 @@ def _intervals(widget):
 @pytest.fixture(autouse=True)
 def _no_rollback(monkeypatch):
     monkeypatch.delenv(ROLLBACK, raising=False)
+    monkeypatch.delenv(NATIVE_ROLLBACK, raising=False)
     monkeypatch.delenv(THREAD_ROLLBACK, raising=False)
 
 
-def test_real_3d_playback_presents_exactly_as_before():
+def test_real_3d_playback_presents_the_3d_output_with_interval_0():
     player = _player(conversion=False)
     _play(player, range(10, 16))
-    assert _intervals(player.framepacking_window.display_widget) == [True] * 6
+    output = player.framepacking_window.display_widget
+    assert _intervals(output) == [False] * 6
     assert _intervals(player.mvc_embedded_widget) == [False] * 6
+    # Nothing else about the route changes: every frame, 3D output first.
+    assert [round(pts / FRAME_MS) for pts, _ in output.frames] == list(range(10, 16))
+
+
+@pytest.mark.parametrize('hevc', [True, False])
+def test_every_kind_of_real_3d_source_is_concerned(hevc):
+    # Blu-ray 3D / MVC, MV-HEVC, side-by-side and top-and-bottom files all
+    # reach the 3D output through the same slot.
+    player = _player(conversion=False, hevc=hevc)
+    _play(player, range(10, 14))
+    assert _intervals(player.framepacking_window.display_widget) == [False] * 4
+
+
+def test_the_native_rollback_switch_keeps_real_3d_on_vsync(monkeypatch):
+    monkeypatch.setenv(NATIVE_ROLLBACK, '1')
+    player = _player(conversion=False)
+    _play(player, range(10, 14))
+    assert _intervals(player.framepacking_window.display_widget) == [True] * 4
+    assert _intervals(player.mvc_embedded_widget) == [False] * 4
+    # ... and leaves the conversion where lot 2 put it.
+    player._synth3d_active = True
+    _play(player, range(14, 16))
+    assert _intervals(player.framepacking_window.display_widget)[4:] == [False] * 2
+
+
+def test_real_3d_playback_keeps_its_present_on_the_interface_thread():
+    player = _player(conversion=False)
+    _play(player, range(10, 14))
+    assert player.framepacking_window.display_widget.threaded == [False] * 4
 
 
 def test_with_the_conversion_the_3d_output_presents_with_interval_0():
@@ -150,7 +196,7 @@ def test_with_the_conversion_the_3d_output_presents_with_interval_0():
     assert [round(pts / FRAME_MS) for pts, _ in output.frames] == list(range(10, 16))
 
 
-def test_the_interval_follows_the_conversion_on_and_off():
+def test_the_interval_is_the_same_with_the_conversion_on_and_off():
     player = _player(conversion=False)
     output = player.framepacking_window.display_widget
     _play(player, [10, 11])
@@ -158,7 +204,7 @@ def test_the_interval_follows_the_conversion_on_and_off():
     _play(player, [12, 13])
     player._synth3d_active = False
     _play(player, [14, 15])
-    assert _intervals(output) == [True, True, False, False, True, True]
+    assert _intervals(output) == [False] * 6
 
 
 def test_the_rollback_switch_keeps_the_conversion_on_vsync(monkeypatch):
@@ -169,18 +215,20 @@ def test_the_rollback_switch_keeps_the_conversion_on_vsync(monkeypatch):
     assert _intervals(player.mvc_embedded_widget) == [False] * 4
 
 
-def test_the_main_picture_alone_keeps_its_vsync_with_the_conversion():
-    player = _player(conversion=True)
+@pytest.mark.parametrize('conversion', [True, False])
+def test_the_main_picture_alone_keeps_its_vsync(conversion):
+    player = _player(conversion=conversion)
     player.framepacking_window = None
     player.active_mvc_widget = player.mvc_embedded_widget
     _play(player, range(10, 14))
     assert _intervals(player.mvc_embedded_widget) == [True] * 4
 
 
-def test_dual_projector_eyes_are_untouched_by_the_conversion():
+@pytest.mark.parametrize('conversion', [True, False])
+def test_dual_projector_eyes_are_untouched(conversion):
     # Not measured on two projectors: the rule is deliberately limited to the
     # frame-packed output it was measured on.
-    player = _player(conversion=True)
+    player = _player(conversion=conversion)
     left, right = _Widget(), _Widget()
     player.eye_windows = (
         SimpleNamespace(isVisible=lambda: True, display_widget=left),
@@ -192,9 +240,10 @@ def test_dual_projector_eyes_are_untouched_by_the_conversion():
     assert player.framepacking_window.display_widget.frames == []
 
 
-def test_the_late_frame_skip_still_guards_the_3d_output_during_the_conversion():
+@pytest.mark.parametrize('conversion', [True, False])
+def test_the_late_frame_skip_still_guards_the_3d_output(conversion):
     # The skip belongs to sources whose decoder does not wait for this thread.
-    player = _player(conversion=True, hevc=False)
+    player = _player(conversion=conversion, hevc=False)
     output = player.framepacking_window.display_widget
     preview = player.mvc_embedded_widget
     for frame, newest in [(10, 10), (11, 14), (12, 14), (13, 14), (14, 14), (15, 15)]:
@@ -205,7 +254,23 @@ def test_the_late_frame_skip_still_guards_the_3d_output_during_the_conversion():
     assert [round(pts / FRAME_MS) for pts, _ in preview.frames] == [10, 11, 12, 13, 14, 15]
 
 
-def test_each_change_of_interval_is_logged_once(caplog):
+def test_the_interval_is_logged_once_and_not_again_when_the_conversion_toggles(caplog):
+    player = _player(conversion=False)
+    with caplog.at_level(logging.INFO, logger='sylc.native_decoder_mixin'):
+        _play(player, [10, 11, 12])
+        player._synth3d_active = True
+        _play(player, [13, 14, 15])
+        player._synth3d_active = False
+        _play(player, [16, 17, 18])
+    lines = [r.getMessage() for r in caplog.records if '3D output presents' in r.getMessage()]
+    assert len(lines) == 1
+    assert 'as soon as it is ready' in lines[0]
+
+
+def test_each_change_of_interval_is_logged_once(caplog, monkeypatch):
+    # With real 3D sources rolled back to vsync, the interval follows the
+    # conversion again, and each change is said once.
+    monkeypatch.setenv(NATIVE_ROLLBACK, '1')
     player = _player(conversion=False)
     with caplog.at_level(logging.INFO, logger='sylc.native_decoder_mixin'):
         _play(player, [10, 11, 12])
@@ -215,7 +280,7 @@ def test_each_change_of_interval_is_logged_once(caplog):
         _play(player, [16, 17, 18])
     lines = [r.getMessage() for r in caplog.records if '3D output presents' in r.getMessage()]
     assert len(lines) == 2
-    assert '2D->3D active' in lines[0]
+    assert 'as soon as it is ready' in lines[0]
     assert 'on the display refresh' in lines[1]
 
 

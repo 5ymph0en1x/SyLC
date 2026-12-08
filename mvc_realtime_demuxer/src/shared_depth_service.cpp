@@ -2540,6 +2540,51 @@ void SharedDepthService::set_error(const std::string& message) {
     state_.store(State::Error, std::memory_order_release);
 }
 
+namespace {
+// Mean |flow| over the depth edges of a stabilized map (plan 2026-12-06,
+// instrument 0.4), in grid px per media ms. Edge = a nearness step of 4 %
+// of the range across two grid pixels; sampled every other row/column.
+float edge_flow_speed(const std::vector<uint16_t>& q16,
+                      const std::vector<float>& fx,
+                      const std::vector<float>& fy,
+                      int width, int height, float source_dt_ms) {
+    const size_t n = static_cast<size_t>(width) * height;
+    if (q16.size() != n || fx.size() != n || fy.size() != n ||
+        width < 3 || height < 3 || !(source_dt_ms > 0.0f))
+        return -1.0f;
+    constexpr int kStep = static_cast<int>(0.04f * 65535.0f);
+    double sum = 0.0;
+    size_t count = 0;
+    for (int y = 1; y < height - 1; y += 2) {
+        for (int x = 1; x < width - 1; x += 2) {
+            const size_t i = static_cast<size_t>(y) * width + x;
+            const int gx = std::abs(static_cast<int>(q16[i + 1]) -
+                                    static_cast<int>(q16[i - 1]));
+            const int gy = std::abs(static_cast<int>(q16[i + width]) -
+                                    static_cast<int>(q16[i - width]));
+            if (std::max(gx, gy) < kStep) continue;
+            sum += std::sqrt(fx[i] * fx[i] + fy[i] * fy[i]);
+            ++count;
+        }
+    }
+    if (count < 64) return -1.0f;
+    return static_cast<float>(sum / static_cast<double>(count)) /
+           source_dt_ms;
+}
+
+// PS_DepthPrep selector -> status token (plan 2026-12-06, instrument 0.4).
+const char* prep_transfer_name(int prep_transfer) {
+    switch (prep_transfer) {
+    case -1: return "none";
+    case 0:  return "sdr";
+    case 1:  return "pq-codes";
+    case 2:  return "pq-rolloff";
+    case 3:  return "pq-canonical";
+    default: return "other";
+    }
+}
+}  // namespace
+
 std::string SharedDepthService::status() const {
     const State s = state_.load(std::memory_order_acquire);
     const char* state_name =
@@ -2565,7 +2610,7 @@ std::string SharedDepthService::status() const {
         for (const MotionHints& hint : hints_)
             if (hint.pts_ms >= 0.0) ++mv_slots;
     }
-    char buf[1664] = {};   // 1536 + headroom for cut_sup= (2026-08-10)
+    char buf[1856] = {};   // 1536 + cut_sup= (08-10) + prep=, edge_lag=, cut_sign= (12-06)
     // Materialised before the snprintf that consumes it: cut_gap_histogram()
     // takes cut_pts_mtx_, so it must not run inside the argument list where
     // the lock order relative to the other loads would be unspecified.
@@ -2586,14 +2631,14 @@ std::string SharedDepthService::status() const {
         "la_stale=%llu la_seen=%llu gate=%llu "
         "source_ms=%.1f update_ms=%.1f age_ms=%lld clients=%d cuts=%llu "
         "cut_bnd=%llu cut_src=%llu cut_depth=%llu depthres=%.3f "
-        "depthbase=%.3f cut_sup=%llu:%llu:%llu "
+        "depthbase=%.3f cut_sup=%llu:%llu:%llu cut_sign=%llu "
         "bnd_rec=%llu bnd_mrg=%llu bnd_exp=%llu bnd_late=%llu bnd_carry=%llu "
         "ipipe=%s ipipe_ms=%lld wphase=%s wphase_ms=%lld "
         "taps=%llu busy=%llu rst=%llu:%llu:%llu mrst=%llu mdrop=%llu bnd_twin=%llu bnd_scout=%llu bnd_rs=%llu bnd_rw=%llu bnd_gap=%s mrg_ms=%.0f late_ms=%.0f scene_max=%.3f "
         "mvslots=%zu "
         "motion=%.3f flow=%.2f alpha=%.3f conf=%.3f stable=%.3f "
         "history=%.2f scene=%.3f crop=%d:%d:%d:%d crop_conf=%.2f "
-        "crop_ready=%d grid=%dx%d instance=%llu err=%s",
+        "crop_ready=%d prep=%s tonelock=%d edge_lag=%llu:%llu:%llu:%llu:%llu:%llu:%llu:%llu grid=%dx%d instance=%llu err=%s",
         state_name, provider.empty() ? "none" : provider.c_str(),
         temporal_views_.load(std::memory_order_acquire),
         width_,
@@ -2658,6 +2703,8 @@ std::string SharedDepthService::status() const {
         static_cast<unsigned long long>(
             cut_suppressed_rate_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
+            cut_sign_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
             cut_recorded_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
             cut_merged_.load(std::memory_order_relaxed)),
@@ -2710,6 +2757,16 @@ std::string SharedDepthService::status() const {
         crop_source_height_.load(std::memory_order_acquire),
         static_cast<double>(crop_confidence_.load(std::memory_order_acquire)),
         crop_ready_.load(std::memory_order_acquire) ? 1 : 0,
+        prep_transfer_name(prep_transfer_.load(std::memory_order_relaxed)),
+        tone_lock_.load(std::memory_order_relaxed) ? 1 : 0,
+        static_cast<unsigned long long>(edge_lag_bins_[0].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[1].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[2].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[3].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[4].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[5].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[6].load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(edge_lag_bins_[7].load(std::memory_order_relaxed)),
         width_, height_,
         static_cast<unsigned long long>(instance_id_),
         error.empty() ? "-" : error.c_str());
@@ -2931,6 +2988,43 @@ void SharedDepthService::worker_main() {
         size_t len = 0;
         if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DEPTHCUT_STORM") == 0 && env) {
             if (env[0] == '0') stabilizer.cut_storm_hardening = false;
+            std::free(env);
+        }
+    }
+    {
+        // SYLC_SYNTH3D_TONE_LOCK=1: diagnostic only (plan 2026-12-06,
+        // instrument 0.4). Keeps the depth range established at prime/cut
+        // while every per-pixel update continues, so a live A/B on the same
+        // shot can tell global percentile-range breathing from genuine depth
+        // evolution. Default off: the production range adapts as before.
+        char* env = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_TONE_LOCK") == 0 && env) {
+            if (env[0] == '1') stabilizer.tone_lock = true;
+            std::free(env);
+        }
+        tone_lock_.store(stabilizer.tone_lock, std::memory_order_relaxed);
+    }
+    {
+        // SYLC_SYNTH3D_DEPTHCUT_SIGN=0 restores the pre-2026-12-06
+        // alignment exactly: a new map anti-correlated with the history
+        // is again aligned with a negative gain instead of being a cut
+        // (see cut_sign_guard in depth_stabilizer.h).
+        char* env = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DEPTHCUT_SIGN") == 0 && env) {
+            if (env[0] == '0') stabilizer.cut_sign_guard = false;
+            std::free(env);
+        }
+    }
+    {
+        // SYLC_SYNTH3D_DEPTHCUT_SCALEFREE=1: diagnostic only, default off.
+        // Divides the depth residual by sd(history) alone (see
+        // cut_scale_free in depth_stabilizer.h for why it is not on).
+        char* env = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&env, &len, "SYLC_SYNTH3D_DEPTHCUT_SCALEFREE") == 0 && env) {
+            if (env[0] == '1') stabilizer.cut_scale_free = true;
             std::free(env);
         }
     }
@@ -3250,6 +3344,8 @@ void SharedDepthService::worker_main() {
                                     std::memory_order_relaxed);
         cut_suppressed_conf_.store(stabilizer.cut_suppressed_conf(),
                                    std::memory_order_relaxed);
+        cut_sign_.store(stabilizer.cut_sign_count(),
+                        std::memory_order_relaxed);
         cut_suppressed_rate_.store(stabilizer.cut_suppressed_rate(),
                                    std::memory_order_relaxed);
         stab_ms_accum += std::chrono::duration<double, std::milli>(
@@ -3420,6 +3516,9 @@ void SharedDepthService::worker_main() {
             gpu_owner_.store(gpu_ownership, std::memory_order_release);
             const bool has_flow = publish_flow_x.size() == n &&
                                   publish_flow_y.size() == n;
+            published->edge_speed_grid_px_per_ms = edge_flow_speed(
+                q16, publish_flow_x, publish_flow_y, width, height,
+                done.source_dt_ms);
             const auto pack_start = Clock::now();
             double pack_elapsed_ms = 0.0;
             if (gpu_ownership) {

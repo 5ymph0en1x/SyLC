@@ -164,6 +164,27 @@ public:
     // Arm a matte that pack_human_matte already laid out (count = width*height).
     bool set_packed_matte(const uint8_t* rgba, uint32_t width, uint32_t height,
                           size_t count, int mode);
+    // Depth-model input preparation (plan 2026-12-06, chantier 1.1). The
+    // renderer's transfer selector names the DISPLAY (1 = PQ to HDR, 2 = PQ
+    // to SDR); the prep selector names what PS_DepthPrep does: 0 SDR source,
+    // 1/2 legacy PQ (rollback SYLC_SYNTH3D_PREP_CANONICAL=0), 3 canonical PQ.
+    static constexpr int kPrepTransferPqCanonical = 3;
+    // Local safety valve (2026-12-06): unsafe texels take the depth of
+    // their neighbourhood instead of 8 % of their own disparity. Off by
+    // default at this level (the pinned warp tests describe the historical
+    // valve); the player turns it on.
+    void set_safety_valve_local(bool on) { safety_valve_local_ = on; }
+    bool safety_valve_local() const { return safety_valve_local_; }
+    // Two-layer contours (2026-12-06): at a real depth step, a soft near
+    // layer over a far layer continued behind it instead of one stretched
+    // picture (shaders/synth3d_layers.hlsl). Off by default at this level
+    // (the pinned warp tests describe the single-picture warp); the player
+    // turns them on.
+    void set_contour_layers(bool on) { contour_layers_ = on; }
+    bool contour_layers() const { return contour_layers_; }
+    static constexpr int kDepthLowDivisor = 16;
+    static int prep_transfer_for(int display_transfer_sel, bool canonical);
+    static bool prep_canonical_enabled();
     bool read_plane(ID3D11DeviceContext* ctx, int slot,
                     std::vector<uint8_t>& out, uint32_t& w, uint32_t& h,
                     uint32_t& bpp, std::string& err);  // debug staging readback
@@ -241,6 +262,22 @@ private:
     CP<ID3D11PixelShader>     psViewLuma_, psViewChroma_;
     CP<ID3D11PixelShader>     psPlateAccum_;           // round 5a background plate
     CP<ID3D11PixelShader>     psProvenance_;           // Lab-only metadata sidecar
+    // Contour layers (plan 2026-12-06): a depth step rendered as a soft near
+    // layer over a continued far layer. Separate shaders and textures; the
+    // legacy warp is untouched. SYLC_SYNTH3D_CONTOUR_LAYERS=1 selects it.
+    static constexpr int kLayerShaders = 13;
+    static constexpr int kLayerTextures = 13;
+    CP<ID3D11PixelShader>     psLayers_[kLayerShaders];
+    CP<ID3D11Texture2D>       layTex_[kLayerTextures];
+    CP<ID3D11RenderTargetView> layRtv_[kLayerTextures];
+    CP<ID3D11ShaderResourceView> laySrv_[kLayerTextures];
+    CP<ID3D11Buffer>          layersCb_;               // b1: LayersCB (64 bytes)
+    uint32_t                  lay_w_ = 0, lay_h_ = 0;
+    bool                      layers_active_ = false;  // last frame used them
+    bool                      layers_failed_ = false;  // creation failed: legacy
+    bool ensure_layers(uint32_t low_w, uint32_t low_h, std::string& err);
+    bool run_layers(ID3D11DeviceContext* ctx, float max_disp,
+                    uint32_t y_w, uint32_t y_h, std::string& err);
     CP<ID3D11SamplerState>    sampler_;                // LINEAR / CLAMP
     CP<ID3D11RasterizerState> raster_;                 // CULL_NONE (fullscreen triangle)
     CP<ID3D11Buffer>          cb_;                     // b0: SynthCB (112 bytes)
@@ -258,6 +295,9 @@ private:
     // worker timing is deliberately a third, compute-only clock.
     std::chrono::steady_clock::time_point stag_capture_time_[kRing]{};
     double                    stag_video_time_ms_[kRing] = {-1.0, -1.0, -1.0};
+    // PS_DepthPrep selector of each slot's pixels, and of the current frame.
+    int                       stag_prep_transfer_[kRing] = {-1, -1, -1};
+    int                       prep_transfer_ = -1;
     int                       stag_write_ = 0;
     uint64_t                  seq_ctr_ = 0;
 
@@ -367,6 +407,17 @@ private:
     // Media PTS of the source observation behind the CURRENTLY UPLOADED map
     // (-1 = none/untimed): this surface's side of the cross-shot state test.
     double                depth_video_ms_ = -1.0;
+    // Edge speed of the map in use (grid px per media ms, -1 unknown):
+    // contour-age instrument, plan 2026-12-06.
+    float                 depth_edge_speed_ = -1.0f;
+    bool                  safety_valve_local_ = false;
+    bool                  contour_layers_ = false;
+    CP<ID3D11Texture2D>   depthLowTex_;            // grid/16 R16_UNORM
+    CP<ID3D11ShaderResourceView> depthLowSrv_;
+    int                   depth_low_w_ = 0, depth_low_h_ = 0;
+    std::vector<uint16_t> depth_low_scratch_, depth_low_blur_;
+    bool upload_depth_low(ID3D11DeviceContext* ctx, const uint16_t* data,
+                          size_t channels, std::string& err);
     bool                  service_attached_ = false;
     float                 ramp_ms_ = 300.f;          // post-cut/seek ease-out duration
     std::string           local_error_;              // GPU/resource failure for status/UI

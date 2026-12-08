@@ -36,7 +36,7 @@ cbuffer LabCB : register(b0) {
     float pair_inv_w;       // reciprocal sparse-field width
     float pair_inv_h;       // reciprocal sparse-field height
     float pair_field_enabled;
-    float pair_padding;
+    float despeckle_on;     // 1 = repair isolated fill-weight jumps
 };
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -642,10 +642,74 @@ struct LabLumaOut {
     float2 guard : SV_Target2;
 };
 
+// ---- contour specks (2026-12-06) -------------------------------------
+// The warp chooses, pixel by pixel, how much of the revealed background to
+// blend in (the fill weight of the provenance). Along a depth contour that
+// weight can jump on ONE pixel while its neighbours agree with each other:
+// the pixel is then painted from the other layer and stands out as a
+// bright or dark speck, on a still shot too. Measured on Oblivion UHD
+// (tools_dev/contour_inspect.py, close-up at 29:22): 902 isolated specks
+// in the two eyes where the source has none; 79 % sit on an isolated jump
+// of the fill weight (93 % on another shot), 6 % on a jump of the source
+// coordinate. They do not depend on the safety valve, the temporal fill or
+// this Lab.
+// Repair: where at most two of a pixel's eight neighbours share its fill
+// weight (within 0.30), its luma is replaced by the 3x3 median of the
+// eye. A two-pixel-wide band, a real edge or a filament is left alone.
+float fill_weight_at(Texture2D<uint> provenance, float2 uv) {
+    return (float)((point_load_u32(provenance, uv) >> 24) & 0x7fu) / 127.0;
+}
+
+void sort2(inout float a, inout float b) {
+    float lo = min(a, b);
+    b = max(a, b);
+    a = lo;
+}
+
+float despeckled_luma(Texture2D<float> eye, Texture2D<uint> provenance,
+                      float2 uv, float raw) {
+    if (despeckle_on < 0.5) return raw;
+    const float kSame = 0.30;
+    float2 dx = float2(inv_w, 0.0);
+    float2 dy = float2(0.0, inv_h);
+    float f0 = fill_weight_at(provenance, uv);
+    int same = 0;
+    same += abs(fill_weight_at(provenance, uv - dx) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv + dx) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv - dy) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv + dy) - f0) <= kSame ? 1 : 0;
+    if (same > 2) return raw;              // the overwhelming case
+    same += abs(fill_weight_at(provenance, uv - dx - dy) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv + dx - dy) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv - dx + dy) - f0) <= kSame ? 1 : 0;
+    same += abs(fill_weight_at(provenance, uv + dx + dy) - f0) <= kSame ? 1 : 0;
+    if (same > 2) return raw;
+    float p0 = point_load_f32(eye, uv - dx - dy);
+    float p1 = point_load_f32(eye, uv - dy);
+    float p2 = point_load_f32(eye, uv + dx - dy);
+    float p3 = point_load_f32(eye, uv - dx);
+    float p4 = raw;
+    float p5 = point_load_f32(eye, uv + dx);
+    float p6 = point_load_f32(eye, uv - dx + dy);
+    float p7 = point_load_f32(eye, uv + dy);
+    float p8 = point_load_f32(eye, uv + dx + dy);
+    // Median of nine (19 exchanges).
+    sort2(p1, p2); sort2(p4, p5); sort2(p7, p8);
+    sort2(p0, p1); sort2(p3, p4); sort2(p6, p7);
+    sort2(p1, p2); sort2(p4, p5); sort2(p7, p8);
+    sort2(p0, p3); sort2(p5, p8); sort2(p4, p7);
+    sort2(p3, p6); sort2(p1, p4); sort2(p2, p5);
+    sort2(p4, p7); sort2(p4, p2); sort2(p6, p4);
+    sort2(p4, p2);
+    return p4;
+}
+
 LabLumaOut PS_LabLuma(VSOut i) {
     LabLumaOut o;
-    float raw_l = point_load_f32(RawYL, i.uv);
-    float raw_r = point_load_f32(RawYR, i.uv);
+    float raw_l = despeckled_luma(RawYL, ProvenanceL, i.uv,
+                                  point_load_f32(RawYL, i.uv));
+    float raw_r = despeckled_luma(RawYR, ProvenanceR, i.uv,
+                                  point_load_f32(RawYR, i.uv));
     float edge_l = 0.0, edge_r = 0.0;
     float source_l = i.uv.x, source_r = i.uv.x;
     float guard_l = reciprocal_guard(

@@ -552,7 +552,7 @@ if(BUILD_NATIVE_RENDERER)
                 /nologo /Ges /O3 /Qstrip_debug /Qstrip_reflect
                 /E "${entry}" /T "${profile}"
                 /Fo "${_output}" "${source}"
-            DEPENDS "${source}"
+            DEPENDS "${source}" ${ARGN}
             COMMENT "FXC ${output_name} (${entry}/${profile})"
             VERBATIM)
         set(${output_var} "${_output}" PARENT_SCOPE)
@@ -564,6 +564,7 @@ if(BUILD_NATIVE_RENDERER)
     set(_synth_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/synth3d.hlsl")
     set(_synth_owner_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/synth3d_ownership.hlsl")
     set(_stereo_lab_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/stereo_lab.hlsl")
+    set(_synth_layers_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/synth3d_layers.hlsl")
 
     sylc_compile_hlsl(SYLC_NATIVE_VS_CSO native_vs "${_native_vert}" main vs_5_0)
     sylc_compile_hlsl(SYLC_NATIVE_PS_CSO native_ps "${_native_frag}" main ps_5_0)
@@ -588,6 +589,21 @@ if(BUILD_NATIVE_RENDERER)
     sylc_compile_hlsl(SYLC_STEREO_LAB_PS_CHROMA_CSO stereo_lab_ps_chroma "${_stereo_lab_hlsl}" PS_LabChroma ps_5_0)
     sylc_compile_hlsl(SYLC_STEREO_LAB_PS_METRICS_CSO stereo_lab_ps_metrics "${_stereo_lab_hlsl}" PS_LabMetrics ps_5_0)
     sylc_compile_hlsl(SYLC_STEREO_LAB_PS_PAIR_FIELD_CSO stereo_lab_ps_pair_field "${_stereo_lab_hlsl}" PS_PairField ps_5_0)
+    # Contour layers: a separate path that includes synth3d.hlsl (extra
+    # dependency) and leaves every shader above byte-identical.
+    sylc_compile_hlsl(SYLC_LAYERS_PS_BASE_CSO layers_ps_base "${_synth_layers_hlsl}" PS_LayersBase ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_GUIDE_CSO layers_ps_guide "${_synth_layers_hlsl}" PS_LayersGuide ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_ALIGN_CSO layers_ps_align "${_synth_layers_hlsl}" PS_LayersAlign ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_SPAN_H_CSO layers_ps_span_h "${_synth_layers_hlsl}" PS_LayersSpanH ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_SPAN_V_CSO layers_ps_span_v "${_synth_layers_hlsl}" PS_LayersSpanV ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_NEAR_H_CSO layers_ps_near_h "${_synth_layers_hlsl}" PS_LayersNearH ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_NEAR_V_CSO layers_ps_near_v "${_synth_layers_hlsl}" PS_LayersNearV ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_EXT_H_CSO layers_ps_ext_h "${_synth_layers_hlsl}" PS_LayersExtH ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_EXT_V_CSO layers_ps_ext_v "${_synth_layers_hlsl}" PS_LayersExtV ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_REF_H_CSO layers_ps_ref_h "${_synth_layers_hlsl}" PS_LayersRefH ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_REF_V_CSO layers_ps_ref_v "${_synth_layers_hlsl}" PS_LayersRefV ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_LUMA_CSO layers_ps_luma "${_synth_layers_hlsl}" PS_LayersLuma ps_5_0 "${_synth_hlsl}")
+    sylc_compile_hlsl(SYLC_LAYERS_PS_CHROMA_CSO layers_ps_chroma "${_synth_layers_hlsl}" PS_LayersChroma ps_5_0 "${_synth_hlsl}")
 
     set(SYLC_SHADER_OUTPUTS
         "${SYLC_NATIVE_VS_CSO}" "${SYLC_NATIVE_PS_CSO}"
@@ -607,6 +623,19 @@ if(BUILD_NATIVE_RENDERER)
         "${SYLC_STEREO_LAB_PS_LUMA_CSO}"
         "${SYLC_STEREO_LAB_PS_CHROMA_CSO}"
         "${SYLC_STEREO_LAB_PS_METRICS_CSO}"
+        "${SYLC_LAYERS_PS_BASE_CSO}"
+        "${SYLC_LAYERS_PS_GUIDE_CSO}"
+        "${SYLC_LAYERS_PS_ALIGN_CSO}"
+        "${SYLC_LAYERS_PS_SPAN_H_CSO}"
+        "${SYLC_LAYERS_PS_SPAN_V_CSO}"
+        "${SYLC_LAYERS_PS_NEAR_H_CSO}"
+        "${SYLC_LAYERS_PS_NEAR_V_CSO}"
+        "${SYLC_LAYERS_PS_EXT_H_CSO}"
+        "${SYLC_LAYERS_PS_EXT_V_CSO}"
+        "${SYLC_LAYERS_PS_REF_H_CSO}"
+        "${SYLC_LAYERS_PS_REF_V_CSO}"
+        "${SYLC_LAYERS_PS_LUMA_CSO}"
+        "${SYLC_LAYERS_PS_CHROMA_CSO}"
         "${SYLC_STEREO_LAB_PS_PAIR_FIELD_CSO}")
     add_custom_target(sylc_shader_bytecode DEPENDS ${SYLC_SHADER_OUTPUTS})
 

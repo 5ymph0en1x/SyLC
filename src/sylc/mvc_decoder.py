@@ -5006,6 +5006,11 @@ class MVCDecoderThread(QThread):
                     # boundary and the advisory pump agree within the
                     # consumer's 0.5 ms dedup window.
                     if scout.cuts_published != before:
+                        note_lead = getattr(
+                            scout, 'note_publication_lead', None)
+                        if note_lead is not None:
+                            note_lead(getattr(
+                                self, 'last_emitted_pts_ms', None))
                         self.lookaheadCutReady.emit(
                             float(scout.last_published_cut_pts_ms))
                 except Exception:

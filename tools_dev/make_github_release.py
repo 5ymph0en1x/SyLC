@@ -97,6 +97,10 @@ EXCLUDE = [
     # have to be named here.
     "*.keystore", "*.jks", "*.lineage", "*/keystore.properties",
     "*/local.properties", "*/.idea/*",
+    # A note kept beside the signing files, and the Kotlin daemon's own state.
+    # The first one was published once (2026-12-05) because nothing named it:
+    # _holds_signing_secret() below now refuses such a file whatever its name.
+    "*/mdp.txt", "*/.kotlin/*",
     # Gradle build OUTPUT, not the cache: 656 MB across 3008 files, and one of
     # them (app/build/outputs/apk/debug/app-debug.apk, 104 MB) is over GitHub's
     # hard per-file limit, so leaving these in does not merely bloat the clone —
@@ -118,6 +122,42 @@ EXCLUDE = [
 def _excluded(relative):
     unix = relative.replace("\\", "/")
     return any(fnmatch.fnmatch(unix, pattern) for pattern in EXCLUDE)
+
+
+_SIGNING_SECRETS = None
+
+
+def _signing_secrets():
+    """The passwords of quest_app_native/keystore.properties, when it exists."""
+    global _SIGNING_SECRETS
+    if _SIGNING_SECRETS is None:
+        found = []
+        path = os.path.join(ROOT, "quest_app_native", "keystore.properties")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    key, sep, value = line.partition("=")
+                    value = value.strip()
+                    if (sep and "password" in key.lower()
+                            and not key.lstrip().startswith("#") and len(value) >= 6):
+                        found.append(value.encode("utf-8"))
+        _SIGNING_SECRETS = found
+    return _SIGNING_SECRETS
+
+
+def _holds_signing_secret(src):
+    """True when a file about to be published contains a signing password.
+
+    The exclusion list names files; this looks at what they hold, so a note or
+    a script that quotes a password is stopped even under a name nobody
+    thought of. Only small files are read: a password does not hide in a DLL.
+    """
+    secrets = _signing_secrets()
+    if not secrets or os.path.getsize(src) > 4 * 1024 * 1024:
+        return False
+    with open(src, "rb") as handle:
+        data = handle.read()
+    return any(secret in data for secret in secrets)
 
 
 def _copy(src, dst, dry):
@@ -192,7 +232,7 @@ def main():
     args = parser.parse_args()
 
     dest_root = os.path.join(ROOT, args.dest)
-    total, count, missing = 0, 0, []
+    total, count, missing, secret = 0, 0, [], []
 
     selected_files = list(ROOT_FILES) + list(RUNTIME_FILES) + list(EXTRA_FILES)
     if args.complete_runtime:
@@ -203,6 +243,9 @@ def main():
         if not os.path.exists(src):
             if name not in ROOT_FILES_OPTIONAL:
                 missing.append(name)
+            continue
+        if _holds_signing_secret(src):
+            secret.append(name)
             continue
         total += _copy(src, os.path.join(dest_root, name), args.dry_run)
         count += 1
@@ -226,6 +269,9 @@ def main():
                 relative = os.path.relpath(src, ROOT)
                 if _excluded(relative):
                     continue
+                if _holds_signing_secret(src):
+                    secret.append(relative)
+                    continue
                 total += _copy(src, os.path.join(dest_root, relative),
                                args.dry_run)
                 count += 1
@@ -248,6 +294,11 @@ def main():
         print("MISSING (not copied):")
         for name in missing:
             print(f"  {name}")
+    if secret:
+        print("HOLDS A SIGNING PASSWORD -- NOT COPIED, and it must not be "
+              "published under any name:")
+        for name in secret:
+            print(f"  {name}")
     if over:
         print("OVER GITHUB'S 100 MB LIMIT -- these will be REJECTED:")
         for name, size in over:
@@ -258,7 +309,7 @@ def main():
               "tree would raise ImportError:")
         for name, importers in sorted(unlisted.items()):
             print(f"  {name}  <- imported by {', '.join(sorted(importers))}")
-    return 1 if (missing or over or unlisted) else 0
+    return 1 if (missing or over or unlisted or secret) else 0
 
 
 if __name__ == "__main__":

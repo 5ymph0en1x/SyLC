@@ -456,7 +456,15 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
             // Normalize by whichever side actually has spread to compare
             // against (dimensionally consistent: model units / model units)
             // instead of an absolute-residual fallback.
-            const double denom = std::max(stddev_ema, stddev_raw);
+            // Scale-free residual (see cut_scale_free in the header). The
+            // aligned map a * raw + b always has the HISTORY's scale: its
+            // spread is |r| * sd(history), whatever the raw scale. Dividing
+            // the residual by a larger sd(raw) only shrank it, which made the
+            // detector blind to a new shot as soon as the model's raw scale
+            // doubled. Identical to the old division when sd(raw) <=
+            // sd(history).
+            const double denom = cut_scale_free
+                ? stddev_ema : std::max(stddev_ema, stddev_raw);
             const double normalized = mean_residual / denom;
             last_depth_residual_ = static_cast<float>(normalized);
             cut = normalized > static_cast<double>(cut_threshold);
@@ -520,6 +528,31 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
                                           video_ts);
                     residual_baseline_ += alpha_eff *
                         (static_cast<float>(normalized) - residual_baseline_);
+                }
+            }
+            // Sign guard (see cut_sign_guard in the header). a * sd(raw) /
+            // sd(history) is the correlation of the new map with the history
+            // (exact for the unweighted fit, a close estimate for the
+            // confidence-weighted one). Evaluated after the residual gates
+            // and their baseline so that everything above is untouched; it
+            // can only ADD a cut, and only when the residual channel was
+            // quiet. The refractory bounds it like any depth cut.
+            if (!cut && cut_sign_guard) {
+                const double correlation =
+                    static_cast<double>(a) * stddev_raw / stddev_ema;
+                if (correlation <=
+                        -static_cast<double>(cut_sign_min_correlation)) {
+                    if (cut_storm_hardening &&
+                        ms_since_last_cut_ < cut_refractory_ms) {
+                        ++cut_suppressed_rate_;
+                    } else {
+                        cut = true;
+                        // Counted only when no scene/boundary cut is
+                        // signalled for this frame: the counter means
+                        // "cuts the guard raised alone".
+                        if (last_scene_change_ < scene_cut_threshold)
+                            ++cut_sign_count_;
+                    }
                 }
             }
         }

@@ -1178,7 +1178,9 @@ def test_a_late_frame_skips_the_3d_output_but_not_the_preview():
 
     shown = [round(pts / FRAME_MS) for pts, _ in output.frames]
     assert shown == [10, 14, 15]
-    assert all(vsync is True for _, vsync in output.frames)
+    # The 3D output stays the timing authority (it is the one the late rule
+    # watches) but no longer waits for vsync: see _framepack_present_vsync.
+    assert all(vsync is False for _, vsync in output.frames)
     assert [round(pts / FRAME_MS) for pts, _ in preview.frames] == [10, 11, 12, 13, 14, 15]
     assert all(vsync is False for _, vsync in preview.frames)
 

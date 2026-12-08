@@ -56,4 +56,5 @@ tools_dev/_vendor/MatAnyone2/
 *.jks
 *.lineage
 keystore.properties
+mdp.txt
 local.properties

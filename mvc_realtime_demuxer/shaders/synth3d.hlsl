@@ -41,6 +41,9 @@ Texture2D<float> FutureY : register(t7);
 Texture2D<float> FutureU : register(t8);
 Texture2D<float> FutureV : register(t9);
 Texture2D<float4> LookaheadFlow : register(t10);
+// Low-pass of the depth grid (1/16 box, then a 3x3 binomial): what the
+// NEIGHBOURHOOD of a texel looks like. Used by the local safety valve.
+Texture2D<float> GeometryLow : register(t11);
 SamplerState linSmp : register(s0);
 
 cbuffer SynthCB : register(b0) {
@@ -49,7 +52,7 @@ cbuffer SynthCB : register(b0) {
     float plane_scale;   // c0.z  same semantics as the display shader
     float inv_w;         // c0.w  1 / luma plane width
     int   yuv_matrix_sel;// c1.x  0=BT.601, 1=BT.709, 2=BT.2020nc
-    int   transfer_sel;  // c1.y  0=SDR, 2=PQ tonemap (for DepthPrep only)
+    int   transfer_sel;  // c1.y  DepthPrep only: 0=SDR, 3=PQ canonical, 1/2=PQ legacy
     int   diagnostics;   // c1.z  depth/disocclusion overlay
     float edge_strength; // c1.w  joint-bilateral luma sensitivity
     float2 depth_texel;  // c2.xy 1 / depth-map dimensions
@@ -75,6 +78,10 @@ cbuffer SynthCB : register(b0) {
     float matte_geometry_policy; // c6.w  2 = independent + close-up coherence;
                                  //       1 = independent, limiter off (A/B);
                                  //       0 = legacy screen-plane crush (A/B)
+    float safety_valve_local;    // c7.x  1 = unsafe texels take the depth of
+                                 //       their neighbourhood; 0 = they keep
+                                 //       8 % of their own disparity
+    float3 c7_reserved;
 };
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -647,8 +654,29 @@ float disp_for_nearness(float2 uv, float nearness) {
         matte_budget = lerp(
             1.0, matte_mode >= 2 ? 0.08 : 0.36, boundary);
     }
-    float artistic = max_disp * safe_budget * matte_budget *
-                     comfortable_depth_offset(nearness);
+    float artistic;
+    if (safety_valve_local > 0.5) {
+        // Local safety valve (2026-12-06). Keeping 8 % of an unsafe texel's
+        // disparity flattened it toward the SCREEN PLANE whatever surrounded
+        // it: a motion-blurred background or a far uncertain object came
+        // forward, sometimes in front of the subject. Measured against the
+        // film's own disparity (eval_mvc_reference.py, Avatar 3D, 12
+        // excerpts): rank agreement 0.58 for the published map, 0.20 for
+        // the output pair. Here the texel takes the depth of its
+        // neighbourhood instead: flattened toward what surrounds it, so
+        // there is still no disparity step for the warp to tear, and the
+        // layer stays where it belongs.
+        float n_low = in_active_content(uv)
+            ? GeometryLow.SampleLevel(
+                  linSmp, saturate(source_to_depth_uv(uv)), 0)
+            : convergence;
+        artistic = max_disp * matte_budget *
+                   comfortable_depth_offset(
+                       lerp(n_low, nearness, safe_budget));
+    } else {
+        artistic = max_disp * safe_budget * matte_budget *
+                   comfortable_depth_offset(nearness);
+    }
     return apply_human_closeup_coherence(
         uv, project_comfort_disparity(artistic));
 }
@@ -1261,6 +1289,46 @@ Eyes4 PS_WarpChroma(VSOut i) {
 }
 
 // ---- depth prep: YUV -> normalized RGB for the model (RGBA32F side x side) ----
+// transfer_sel is the PREP selector Synth3D::process derives from the source
+// (Synth3D::prep_transfer_for), not the display's own value:
+//   0 SDR source: gamma-domain R'G'B' as decoded.
+//   3 PQ source, canonical (plan 2026-12-06, chantier 1.1), whatever the
+//     display: ST 2084 EOTF, BT.2020 -> BT.709, HDR reference white
+//     (BT.2408, 203 nits) at SDR 1.0, luminance-driven extended Reinhard
+//     rolling off to a 1000-nit mastering peak (hue kept), 1/2.4 encode.
+//     Chosen on Oblivion UHD against its SDR Blu-ray master, 18 frames
+//     (tools_dev/compare_depth_prep.py): mean rank error of the depth
+//     0.052 vs 0.061 for the SDR output's own curve, 0.075 for the PQ codes
+//     and 0.092 for the old SDR-output rolloff, which inverted near and far
+//     on low-key close-ups (83:00).
+//   1, 2 PQ source, legacy (SYLC_SYNTH3D_PREP_CANONICAL=0): what an HDR (1)
+//     or SDR (2) display used to imply -- the PQ codes as is, or
+//     rgb / (1 + rgb) on the codes, which squeezes the picture into [0, 0.5].
+float3 prep_pq_eotf_nits(float3 e) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(e, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = c2 - c3 * p;
+    return 10000.0 * pow(num / den, 1.0 / m1);
+}
+float3 prep_pq_to_reference_white(float3 rgb_pq) {
+    const float3x3 bt2020_to_709 = {
+         1.6605, -0.5876, -0.0728,
+        -0.1246,  1.1329, -0.0083,
+        -0.0182, -0.1006,  1.1187
+    };
+    float3 lin = max(mul(bt2020_to_709, prep_pq_eotf_nits(rgb_pq)), 0.0) /
+                 203.0;
+    float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    const float white = 1000.0 / 203.0;
+    float mapped = lum * (1.0 + lum / (white * white)) / (1.0 + lum);
+    float scale = lum > 1e-6 ? mapped / max(lum, 1e-6) : 0.0;
+    return pow(saturate(lin * scale), 1.0 / 2.4);
+}
 float3 yuv_to_rgb_prep(float y, float u, float v) {
     y = (y * plane_scale - 16.0 / 255.0) * 1.16438353;
     u = u * plane_scale - 0.5; v = v * plane_scale - 0.5;
@@ -1271,7 +1339,8 @@ float3 yuv_to_rgb_prep(float y, float u, float v) {
         y - 0.18732 * u - 0.46812 * v, y + 1.8556 * u);
     else                          rgb = float3(y + 1.402 * v,
         y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
-    if (transfer_sel == 2) rgb = rgb / (1.0 + rgb);      // cheap PQ-ish rolloff
+    if (transfer_sel == 3) return saturate(prep_pq_to_reference_white(rgb));
+    if (transfer_sel == 2) rgb = rgb / (1.0 + rgb);      // legacy, see above
     return saturate(rgb);
 }
 float4 PS_DepthPrep(VSOut i) : SV_Target {

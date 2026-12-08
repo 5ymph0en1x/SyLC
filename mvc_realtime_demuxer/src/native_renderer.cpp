@@ -1234,6 +1234,8 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
                                              : std::make_unique<Synth3D>();
     }
     impl_->synth3d_warm.reset();
+    impl_->synth3d->set_safety_valve_local(synth3d_valve_local_);
+    impl_->synth3d->set_contour_layers(synth3d_contour_layers_);
     std::string err;
     if (!impl_->synth3d->start(impl_->device.Get(), p, err)) {
         last_error_ = "set_synth3d: " + err;
@@ -1334,6 +1336,31 @@ void NativeRenderer::synth3d_pack_human_matte(const uint8_t* alpha,
                                               uint8_t* out_rgba) {
     Synth3D::pack_human_matte(alpha, width, height, reliability_or_null,
                               out_rgba);
+}
+
+void NativeRenderer::synth3d_set_safety_valve_local(bool on) {
+    synth3d_valve_local_ = on;
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (impl_->synth3d) impl_->synth3d->set_safety_valve_local(on);
+    if (impl_->synth3d_warm)
+        impl_->synth3d_warm->set_safety_valve_local(on);
+}
+
+void NativeRenderer::synth3d_set_contour_layers(bool on) {
+    synth3d_contour_layers_ = on;
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (impl_->synth3d) impl_->synth3d->set_contour_layers(on);
+    if (impl_->synth3d_warm)
+        impl_->synth3d_warm->set_contour_layers(on);
+}
+
+int NativeRenderer::synth3d_prep_transfer(int display_transfer_sel,
+                                          int canonical) {
+    const bool on = canonical < 0 ? Synth3D::prep_canonical_enabled()
+                                  : canonical != 0;
+    return Synth3D::prep_transfer_for(display_transfer_sel, on);
 }
 
 bool NativeRenderer::synth3d_set_packed_matte(const uint8_t* rgba,

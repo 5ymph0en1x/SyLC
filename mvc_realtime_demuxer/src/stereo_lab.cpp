@@ -50,7 +50,7 @@ struct LabCB {
     float pair_inv_w;
     float pair_inv_h;
     float pair_field_enabled;
-    float pair_padding;
+    float despeckle_on;     // 1 = repair isolated fill-weight jumps
 };
 static_assert(sizeof(LabCB) == 48, "LabCB must be three D3D constant registers");
 
@@ -477,6 +477,19 @@ bool StereoLab::process(ID3D11Device* device, ID3D11DeviceContext* ctx,
     cb.pair_inv_w = 1.0f / static_cast<float>(pair_w_);
     cb.pair_inv_h = 1.0f / static_cast<float>(pair_h_);
     cb.pair_field_enabled = 1.0f;
+    // Contour specks (2026-12-06, see despeckled_luma in stereo_lab.hlsl).
+    // SYLC_STEREO_LAB_DESPECKLE=0 restores the previous output exactly.
+    static const bool despeckle = []() {
+        char* env = nullptr;
+        size_t len = 0;
+        bool on = true;
+        if (_dupenv_s(&env, &len, "SYLC_STEREO_LAB_DESPECKLE") == 0 && env) {
+            on = env[0] != '0';
+            free(env);
+        }
+        return on;
+    }();
+    cb.despeckle_on = despeckle ? 1.0f : 0.0f;
     comfort_scale_px_ = cb.max_disp * static_cast<float>(y_w);
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
 

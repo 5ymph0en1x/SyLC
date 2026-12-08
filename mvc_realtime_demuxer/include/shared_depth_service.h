@@ -222,6 +222,10 @@ public:
         // cadence while reproducing the validated 23.976-fps response.
         bool temporal_reset = false;
         float source_dt_ms = 1000.0f * 1001.0f / 24000.0f;
+        // Contour age (plan 2026-12-06, instrument 0.4): mean optical-flow
+        // speed at the depth edges of this map, grid px per media ms;
+        // -1 = unknown (no flow, or too few edges).
+        float edge_speed_grid_px_per_ms = -1.0f;
         GeometryMap geometry;
         GeometryMap surface_rgba16; // depth, luma, confidence, boundary
         GeometryMap rgb_rgba16;     // linear RGB, reserved alpha
@@ -284,6 +288,24 @@ public:
                 double video_time_ms,
                 std::chrono::steady_clock::time_point capture_time,
                 int source_width = 0, int source_height = 0);
+    // PS_DepthPrep selector of the input submit() just accepted (plan
+    // 2026-12-06, instrument 0.4): only the leader's preparation reaches the
+    // model, so the status reports it, whichever surface is polled.
+    // Contour age at presentation, in SOURCE pixels: edge speed of the map
+    // a surface warps with times that map's age in media time (plan
+    // 2026-12-06, instrument 0.4). Every rendering surface reports, so two
+    // surfaces double the counts without changing the distribution.
+    static constexpr int kEdgeLagBins = 8;   // <0.5,1,2,4,8,16,32,>=32 px
+    void note_edge_lag(float source_px) {
+        static constexpr float kEdges[kEdgeLagBins - 1] =
+            {0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f};
+        int bin = 0;
+        while (bin < kEdgeLagBins - 1 && source_px >= kEdges[bin]) ++bin;
+        edge_lag_bins_[bin].fetch_add(1, std::memory_order_relaxed);
+    }
+    void note_prep_transfer(int prep_transfer) {
+        prep_transfer_.store(prep_transfer, std::memory_order_relaxed);
+    }
     // Compatibility path for non-renderer callers: no PTS, capture "now".
     bool submit(uint64_t client_id, std::vector<float>& chw) {
         std::vector<float> no_full_frame_luma;
@@ -773,6 +795,8 @@ private:
     std::atomic<uint64_t> cut_suppressed_floor_{0};
     std::atomic<uint64_t> cut_suppressed_conf_{0};
     std::atomic<uint64_t> cut_suppressed_rate_{0};
+    // Cuts raised by the stabilizer's sign guard (2026-12-06).
+    std::atomic<uint64_t> cut_sign_{0};
     // Life of a scout boundary, which is the PRIMARY cut path: the scout
     // analyses decoded-future frames at 64px and publishes the boundary
     // before presentation.  Until these existed, a boundary that was recorded
@@ -949,6 +973,9 @@ private:
     // lookahead_cut_in_ms; phase-sensitive, never compare across runs).
     // mutable: counted from the const accessor on the present path.
     mutable std::atomic<uint64_t> la_stale_{0};
+    std::atomic<int> prep_transfer_{-1};   // -1 = nothing accepted yet
+    std::atomic<uint64_t> edge_lag_bins_[kEdgeLagBins] = {};
+    std::atomic<bool> tone_lock_{false};   // SYLC_SYNTH3D_TONE_LOCK=1 (diagnostic)
     // Advisory raw-delay sign transitions = cuts that travelled through the
     // pump. Phase- and surface-count-invariant (claimed once via exchange);
     // the honest cross-run witness/denominator for la_stale.
