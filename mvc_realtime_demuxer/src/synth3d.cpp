@@ -249,9 +249,13 @@ Synth3D::Synth3D()
 int Synth3D::prep_transfer_for(int display_transfer_sel, bool canonical) {
     // The renderer's selector says what the SOURCE is only through the display
     // it targets: 1 = PQ to an HDR display, 2 = PQ to an SDR display. Both are
-    // the same PQ picture; anything else is not PQ and passes through.
+    // the same PQ picture. 3 / 4 = HLG to an HDR / SDR display (HDR export
+    // lot 1): the prep has no HLG path and reads 3 as canonical PQ, so an HLG
+    // picture reaches it untouched (0), as before HLG had display selectors.
     if (display_transfer_sel == 1 || display_transfer_sel == 2)
         return canonical ? kPrepTransferPqCanonical : display_transfer_sel;
+    if (display_transfer_sel == 3 || display_transfer_sel == 4)
+        return 0;
     return display_transfer_sel;
 }
 

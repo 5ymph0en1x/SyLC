@@ -27,15 +27,29 @@ cbuffer buf : register(b0)
     // ints reuse the original c3.y/c3.z padding, so all established video/HDR
     // fields keep their byte offsets; the independent HUD starts at c4.
     //   yuv_matrix_sel: 0 = BT.601 limited (legacy), 1 = BT.709 limited, 2 = BT.2020nc limited.
-    //   transfer_sel:   0 = legacy, 1 = PQ -> scRGB absolute (HDR), 2 = PQ -> tone-mapped SDR.
+    //   transfer_sel:   0 = legacy, 1 = PQ -> scRGB absolute (HDR), 2 = PQ -> tone-mapped SDR,
+    //                   3 = HLG -> scRGB absolute (HDR), 4 = HLG -> tone-mapped SDR.
     int _401_yuv_matrix_sel : packoffset(c3.y);
     int _401_transfer_sel : packoffset(c3.z);
+    // Source peak light (cd/m2) for PQ / HLG -> SDR (transfer_sel 2 / 4): > 0 selects
+    // the BT.2390 EETF to a 100 cd/m2 SDR display; <= 0 the former curve. c3.w padding.
+    float _401_tone_peak_nits : packoffset(c3.w);
     // Independent stereoscopic playback HUD. Kept separate from subtitles so
     // both layers can be visible and carry different depths at the same time.
     int _401_hud_enabled : packoffset(c4);
     float _401_hud_disparity : packoffset(c4.y);
     float _401_hud_opacity : packoffset(c4.z);
+    // scRGB light of white subtitles in the HDR outputs (transfer_sel 1 / 3):
+    // BT.2408 graphics white, 203 cd/m2 = 2.5375; <= 0 means that default. c4.w padding.
+    float _401_overlay_white : packoffset(c4.w);
     float4 _401_hud_rect : packoffset(c5);
+    // Video range decoding: 0 = expanded as the standard says for every source,
+    // 1 = the former decoding of SDR pictures (SYLC_LIMITED_RANGE=0).
+    int _401_range_mode : packoffset(c6);
+    // HDR outputs adapted to the display: its peak (<= 0: absolute light) and the
+    // brightness gain (<= 0: 1).
+    float _401_display_peak_nits : packoffset(c6.y);
+    float _401_hdr_gain : packoffset(c6.z);
 };
 
 Texture2D<float4> texSubtitle : register(t0);
@@ -84,6 +98,68 @@ float3 pq_eotf_nits(float3 Ep)
     return 10000.0f.xxx * pow(num / den, (1.0f / m1).xxx);
 }
 
+// --- HLG (BT.2100 hybrid log-gamma) -------------------------------------------
+// Signal in [0,1] -> display light in nits on a 1000 cd/m2 reference display:
+// inverse OETF per channel to scene light, then the OOTF (system gamma 1.2) on the
+// BT.2020 scene luminance. Mirrored by sylc.export_sdr.hlg_nits (tests).
+float3 hlg_display_nits(float3 Ep)
+{
+    const float hlg_a = 0.17883277f;
+    const float hlg_b = 0.28466892f;
+    const float hlg_c = 0.55991073f;
+    float3 e = max(Ep, 0.0f.xxx);
+    float3 lo = (e * e) / 3.0f;
+    float3 hi = (exp((e - hlg_c.xxx) / hlg_a) + hlg_b.xxx) / 12.0f;
+    float3 scene = float3(e.x <= 0.5f ? lo.x : hi.x,
+                          e.y <= 0.5f ? lo.y : hi.y,
+                          e.z <= 0.5f ? lo.z : hi.z);
+    float ys = dot(float3(0.2627f, 0.6780f, 0.0593f), scene);
+    return (1000.0f * pow(max(ys, 1e-6f), 0.2f)) * scene;
+}
+
+// ST 2084 inverse EOTF, one value: cd/m2 -> signal in [0,1] (mirrored by
+// sylc.export_sdr.pq_signal).
+float pq_signal(float nits)
+{
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float pq_c1 = 0.8359375f;
+    const float pq_c2 = 18.8515625f;
+    const float pq_c3 = 18.6875f;
+    float y = pow(clamp(nits / 10000.0f, 0.0f, 1.0f), m1);
+    return pow((pq_c1 + pq_c2 * y) / (1.0f + pq_c3 * y), m2);
+}
+
+// ITU-R BT.2390 EETF: light (cd/m2) of a source whose peak is `srcPeak` -> light on a
+// display whose peak is `dstPeak`. Identity below the knee, a Hermite knee in the PQ
+// domain above it, the source's peak at the display's; identity when the display is
+// at least as bright (sylc.export_sdr.eetf).
+float eetf(float nits, float srcPeak, float dstPeak)
+{
+    // the source's peak is never taken under the display's: light above a too-low
+    // declared peak (a wrong MaxCLL) is left to the display's own peak
+    float src = pq_signal(max(max(srcPeak, dstPeak), 0.001f));
+    float dst = pq_signal(max(dstPeak, 0.001f));
+    float e1 = min(pq_signal(max(nits, 0.0f)) / src, 1.0f);
+    float maxLum = dst / src;
+    float ks = 1.5f * maxLum - 0.5f;
+    if (ks < 1.0f && e1 > ks)
+    {
+        float t = (e1 - ks) / (1.0f - ks);
+        float t2 = t * t;
+        float t3 = t2 * t;
+        e1 = ((2.0f * t3 - 3.0f * t2 + 1.0f) * ks) + ((t3 - 2.0f * t2 + t) * (1.0f - ks))
+           + ((-2.0f * t3 + 3.0f * t2) * maxLum);
+    }
+    return pq_eotf_nits((e1 * src).xxx).x;
+}
+
+// To the 100 cd/m2 SDR reference display (sylc.export_sdr.sdr_tone).
+float sdr_tone(float nits, float peak)
+{
+    return eetf(nits, max(peak, 100.0f), 100.0f);
+}
+
 // BT.2020 -> BT.709 gamut in LINEAR light (mul(M, v) dots each row with the 2020 vector).
 static const float3x3 kBt2020to709 = {
      1.6605f, -0.5876f, -0.0728f,
@@ -93,9 +169,30 @@ static const float3x3 kBt2020to709 = {
 
 float3 YUVtoRGB(inout float y, inout float u, inout float v)
 {
-    y = (y - 0.062745101749897003173828125f) * 1.16438353061676025390625f;
-    u -= 0.5f;
-    v -= 0.5f;
+    if (_401_transfer_sel != 0 || _401_range_mode == 0)
+    {
+        // 2026-12-09: video range expanded as the standard says, luma AND chroma,
+        // around the exact neutral code -- PQ / HLG always, SDR unless range_mode 1.
+        // The samples arrive as code / (2^n - 1): 10-bit (R16 low or P010,
+        // plane_scale != 1) or 8-bit (plane_scale == 1). The former expansion below
+        // left chroma unexpanded (-12 % saturation) and centred half a code off (a
+        // tint); it remains as the rollback for SDR (SYLC_LIMITED_RANGE=0).
+        const bool tenBit = abs(_401_plane_scale - 1.0f) > 1.0e-4f;
+        const float full = tenBit ? 1023.0f : 255.0f;
+        const float black = tenBit ? 64.0f : 16.0f;
+        const float yRange = tenBit ? 876.0f : 219.0f;
+        const float cMid = tenBit ? 512.0f : 128.0f;
+        const float cRange = tenBit ? 896.0f : 224.0f;
+        y = (y * full - black) / yRange;
+        u = (u * full - cMid) / cRange;
+        v = (v * full - cMid) / cRange;
+    }
+    else
+    {
+        y = (y - 0.062745101749897003173828125f) * 1.16438353061676025390625f;
+        u -= 0.5f;
+        v -= 0.5f;
+    }
     float r, g, b;
     if (_401_yuv_matrix_sel == 2)
     {
@@ -127,12 +224,30 @@ float3 YUVtoRGB(inout float y, inout float u, inout float v)
     }
     // PQ content: rgb are the ST 2084-encoded R'G'B' in [0,1]. Linearize (EOTF) to
     // BT.2020 nits, then convert gamut to BT.709 linear light.
-    float3 lin709 = mul(kBt2020to709, pq_eotf_nits(rgb));
-    if (_401_transfer_sel == 1)
+    // transfer_sel 3/4: HLG instead of PQ, then the very same two display paths.
+    float3 lin709 = mul(kBt2020to709, _401_transfer_sel >= 3 ? hlg_display_nits(rgb)
+                                                             : pq_eotf_nits(rgb));
+    if (_401_transfer_sel == 1 || _401_transfer_sel == 3)
     {
-        // HDR display (scRGB FP16, 1.0 = 80 nits): ABSOLUTE. NO negative clamp
-        // (out-of-gamut is legal in scRGB); frag_main skips legacy gamma/sdr_white.
-        return lin709 / 80.0f;
+        // HDR display (scRGB FP16, 1.0 = 80 nits). NO negative clamp (out-of-gamut is
+        // legal in scRGB); frag_main skips legacy gamma/sdr_white. 2026-12-09: the
+        // brightness gain, then the EETF from the film's peak (x gain) to the display's
+        // peak on max(R,G,B) (sylc.export_sdr.hdr_display_rgb); display peak <= 0 =
+        // absolute light, as before.
+        float gain = (_401_hdr_gain > 0.0f) ? _401_hdr_gain : 1.0f;
+        float3 hdrLin = lin709 * gain;
+        if (_401_display_peak_nits > 0.0f)
+        {
+            // a negative tone peak asks the former SDR curve; the film's peak is its size
+            float filmPeak = abs(_401_tone_peak_nits);
+            float srcPeak = ((filmPeak > 0.0f) ? filmPeak : 1000.0f) * gain;
+            float peakRgb = max(hdrLin.x, max(hdrLin.y, hdrLin.z));
+            if (peakRgb > 0.0f)
+            {
+                hdrLin *= eetf(peakRgb, srcPeak, _401_display_peak_nits) / peakRgb;
+            }
+        }
+        return hdrLin / 80.0f;
     }
     // transfer_sel == 2: SDR-display fallback. Clamp negatives, Reinhard tone-map to
     // [0,1) LINEAR, then re-encode with the inverse display gamma (pow 1/2.2). The SDR
@@ -141,6 +256,18 @@ float3 YUVtoRGB(inout float y, inout float u, inout float v)
     // must occupy that same gamma domain — hence the pow(mapped, 1/2.2) encode here.
     // frag_main skips legacy gamma/sdr_white for transfer_sel != 0.
     lin709 = max(lin709, 0.0f.xxx);
+    if (_401_tone_peak_nits > 0.0f)
+    {
+        // 2026-12-09: the BT.2390 EETF on the maximum of R, G, B -- the three channels
+        // scaled by one ratio keep hue and saturation -- to a 100 cd/m2 SDR display,
+        // then encoded as an SDR master is (BT.1886, 1/2.4): the codes an SDR grade
+        // has, which the SDR swap chain shows like any SDR video.
+        float peakRgb = max(lin709.x, max(lin709.y, lin709.z));
+        float3 sdrLin = (peakRgb > 0.0f)
+            ? lin709 * (sdr_tone(peakRgb, _401_tone_peak_nits) / peakRgb) : 0.0f.xxx;
+        return pow(min(sdrLin / 100.0f, 1.0f.xxx), (1.0f / 2.4f).xxx);
+    }
+    // The former curve (tone_peak_nits <= 0, SYLC_SDR_CURVE=0):
     float3 l = lin709 / 250.0f;
     float3 mapped = l / (1.0f.xxx + l);
     return pow(mapped, (1.0f / 2.2f).xxx);
@@ -550,12 +677,25 @@ void frag_main()
     float2 param_7 = videoUV;
     // Each eye gets half the disparity, in opposite directions (crossed when > 0).
     float4 subtitle = sampleSubtitle(param_7, eyeSign * _401_subtitle_disparity * 0.5f);
+    // HDR outputs (scRGB, linear, 1.0 = 80 cd/m2): the overlays are authored in the
+    // SDR gamma domain; linearise them and give them their light -- subtitles the
+    // graphics white, the playback HUD Windows' SDR white (it is interface).
+    const bool hdrOut = (_401_transfer_sel == 1) || (_401_transfer_sel == 3);
+    if (hdrOut)
+    {
+        subtitle.xyz = pow(max(subtitle.xyz, 0.0f.xxx), 2.2f.xxx)
+                     * (_401_overlay_white > 0.0f ? _401_overlay_white : 2.5375f);
+    }
     float3 param_8 = rgb;
     float4 param_9 = subtitle;
     rgb = blendSubtitle(param_8, param_9);
     // Controls deliberately sit above subtitles so the timeline remains
     // readable when a cue overlaps the lower safe area.
     float4 hud = sampleHud(videoUV, eyeSign * _401_hud_disparity * 0.5f);
+    if (hdrOut)
+    {
+        hud.xyz = pow(max(hud.xyz, 0.0f.xxx), 2.2f.xxx) * max(_401_sdr_white_level, 1.0f);
+    }
     rgb = lerp(rgb, hud.xyz, hud.w.xxx);
     // Legacy output encode. transfer_sel == 0 (all existing content) runs it UNCHANGED:
     //   Optional EOTF: linearize the gamma-domain RGB before scaling into the (linear)

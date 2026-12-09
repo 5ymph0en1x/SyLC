@@ -377,6 +377,42 @@ class Video3DAnalyzer:
 
             data = json.loads(completed.stdout or "{}")
             streams = data.get('streams', [])
+            result['hevc_transfer'] = next((
+                stream.get('color_transfer') for stream in streams
+                if stream.get('codec_name') == 'hevc'
+                and not (stream.get('disposition') or {}).get('attached_pic')
+                and stream.get('width') and stream.get('height')), None)
+            # The same for the picture stream of any codec (HDR export lot 2:
+            # a side-by-side H.264 PQ file is HDR too); None when untagged.
+            result['video_transfer'] = next((
+                stream.get('color_transfer') for stream in streams
+                if stream.get('codec_type') == 'video'
+                and not (stream.get('disposition') or {}).get('attached_pic')
+                and stream.get('width') and stream.get('height')), None)
+            # The picture stream's HDR light facts, for the conversion to SDR
+            # (mastering display peak, MaxCLL); None when the stream has none.
+            result['hdr_mastering_nits'] = result['hdr_max_cll'] = None
+            picture = next((stream for stream in streams
+                            if stream.get('codec_type') == 'video'
+                            and not (stream.get('disposition') or {}).get('attached_pic')
+                            and stream.get('width') and stream.get('height')), None)
+            for side in (picture or {}).get('side_data_list') or ():
+                kind = (side.get('side_data_type') or '').lower()
+                try:
+                    if kind == 'mastering display metadata' and side.get('max_luminance'):
+                        num, _, den = str(side['max_luminance']).partition('/')
+                        result['hdr_mastering_nits'] = float(num) / float(den or 1)
+                    elif kind == 'content light level metadata' and side.get('max_content'):
+                        result['hdr_max_cll'] = int(side['max_content'])
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+            # The picture stream's colour space tag (None when untagged): the
+            # matrix the edge264 / MVC path reads it with (apply_sdr_colour).
+            result['video_space'] = next((
+                stream.get('color_space') for stream in streams
+                if stream.get('codec_type') == 'video'
+                and not (stream.get('disposition') or {}).get('attached_pic')
+                and stream.get('width') and stream.get('height')), None)
             result['has_audio'] = any(
                 stream.get('codec_type') == 'audio' for stream in streams)
 

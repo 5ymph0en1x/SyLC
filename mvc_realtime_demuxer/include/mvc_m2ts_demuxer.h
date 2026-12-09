@@ -167,6 +167,10 @@ private:
     // Check if frame is complete
     bool isFrameComplete() const;
 
+    // The file ended and no PES packet is in progress any more: the access unit in
+    // hand is the last one. True when it can be handed out (see the definition).
+    bool finishFrameAtEndOfFile();
+
     // Convert PTS (90kHz) to milliseconds
     int64_t ptsToMs(int64_t pts) const {
         return pts / 90;  // 90kHz to milliseconds

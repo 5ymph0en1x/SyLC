@@ -93,6 +93,24 @@ _PLAUSIBLE_TRC = frozenset((
     b'iec61966-2-1', b'bt2020-10', b'bt2020-20', b'smpte2084', b'smpte428',
     b'arib-std-b67', b'unknown'))
 
+
+def resolve_color_names(cs_name, trc_name, width):
+    """(colour space, transfer) names the display uses, from what the stream
+    says ('unspecified' / 'reserved' / 'unknown' / a failed read say nothing).
+    An untagged transfer is None. An untagged colour space is BT.2020nc for a
+    PQ / HLG picture (one assumption with the export:
+    sylc.export_sdr.untagged_hdr_bt2020, SYLC_HDR_UNTAGGED_BT2020=0 turns it
+    off), else guessed from the width (>= 1280 -> '709', else '601')."""
+    from sylc.export_sdr import untagged_hdr_bt2020
+    if trc_name in (None, 'unspecified', 'reserved', 'unknown'):
+        trc_name = None
+    if cs_name in (None, 'unspecified', 'reserved', 'unknown'):
+        if untagged_hdr_bt2020(trc_name):
+            cs_name = 'bt2020nc'
+        else:
+            cs_name = '709' if width >= 1280 else '601'
+    return cs_name, trc_name
+
 # get_format(AVCodecContext*, const enum AVPixelFormat* fmts) -> enum AVPixelFormat
 _GET_FORMAT_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
                                   ctypes.POINTER(ctypes.c_int))
@@ -964,12 +982,7 @@ class LavfHevcSource:
                 logger.warning(f"[HEVC] lecture color metadata echouee -> heuristique: {e}")
         else:
             logger.info("[HEVC] avcodec major != 62 -> offsets color non appliques (heuristique)")
-        # 'unspecified'/'reserved'/'unknown' (ou lecture ratee) -> heuristique.
-        if cs_name in (None, 'unspecified', 'reserved', 'unknown'):
-            cs_name = '709' if width >= 1280 else '601'
-        if trc_name in (None, 'unspecified', 'reserved', 'unknown'):
-            trc_name = None
-        return cs_name, trc_name
+        return resolve_color_names(cs_name, trc_name, width)
 
     def _copy_plane(self, ptr, linesize, h, w, bps):
         """Delegue au helper module `_copy_plane` (meme copie inconditionnelle

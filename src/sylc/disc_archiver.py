@@ -113,6 +113,30 @@ def _volume_label(letter):
     return ""
 
 
+def optical_playback_key(path):
+    """Key a title on optical media independently of the current drive letter."""
+    drive, relative = os.path.splitdrive(os.path.abspath(path))
+    if len(drive) != 2 or _k32.GetDriveTypeW(drive + '\\') != DRIVE_CDROM:
+        return path
+    serial = wintypes.DWORD()
+    ok = _k32.GetVolumeInformationW(drive + '\\', None, 0, ctypes.byref(serial),
+                                     None, None, None, 0)
+    if not ok:
+        return None  # The medium disappeared or is not ready.
+    size = os.path.getsize(path)
+    if serial.value:
+        disc = f'{serial.value:08x}'
+    else:
+        # Some authored discs carry a zero volume serial. Sample both ends
+        # once at load, without scanning a multi-gigabyte movie.
+        with open(path, 'rb') as clip:
+            digest = hashlib.sha256(clip.read(64 * 1024))
+            clip.seek(max(0, size - 64 * 1024))
+            digest.update(clip.read(64 * 1024))
+        disc = digest.hexdigest()
+    return f'optical:{disc}:{size}:{os.path.normcase(relative)}'
+
+
 def _open_raw(letter, no_buffering=True):
     r"""Open \\.\<L>: for raw reading. Prefer FILE_FLAG_NO_BUFFERING (no OS-cache pollution
     for a multi-GB image) but fall back to buffered access, which is more permissive across

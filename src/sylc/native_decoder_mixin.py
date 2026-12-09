@@ -30,7 +30,8 @@ Framepacking3DWindow = None
 EDGE264_CONTAINERS = ()
 
 _EYE_INHERITED_RENDER_PARAMS = (
-    'plane_scale', 'source_aspect', 'yuv_matrix_sel', 'transfer_sel',
+    'plane_scale', 'source_aspect', 'yuv_matrix_sel', 'transfer_sel', 'tone_peak_nits',
+    'hdr_brightness',
     'synth3d_enabled', 'synth3d_strength', 'synth3d_convergence',
     'synth3d_depth_view', 'synth3d_diagnostics', 'synth3d_model_path',
     'synth3d_ort_dir', 'synth3d_side', 'synth3d_grid_width',
@@ -38,6 +39,62 @@ _EYE_INHERITED_RENDER_PARAMS = (
     # Not per-source, but an eye window built mid-playback needs it all the same.
     'picture_scale',
 )
+
+
+def hevc_color_selectors(mi, hdr_display, environ=None):
+    """(yuv_matrix_sel, transfer_sel) of the display shader for a HEVC source
+    on one display: BT.2020nc 2 / BT.709 1 / BT.601 0; the transfer follows
+    the display -- PQ 1 (HDR) / 2 (SDR), HLG 3 / 4 (SYLC_HLG_RENDER=0: legacy
+    render, as before), anything else 0."""
+    from sylc.export_sdr import matrix_sel_for, transfer_sel_for
+    return (matrix_sel_for(getattr(mi, 'color_space', None)),
+            transfer_sel_for(getattr(mi, 'color_trc', None), hdr_display, environ))
+
+
+def apply_hevc_colour(widgets, mi, environ=None, peak_nits=None):
+    """Each display widget gets, for this HEVC source: first whether the
+    source is shown as HDR (its swap chain follows: HDR for an HDR source on an
+    HDR display, SDR otherwise), then the shader selectors for that chain, and
+    the source's peak light for its conversion to SDR (peak_nits: from the
+    analysis; None: the default for its transfer)."""
+    from sylc.export_sdr import source_peak_nits, transfer_sel_for
+    trc = getattr(mi, 'color_trc', None)
+    source_hdr = transfer_sel_for(trc, True, environ) in (1, 3)
+    peak = float(peak_nits) if peak_nits else source_peak_nits(None, None, trc)
+    for w in widgets:
+        try:
+            w.tone_peak_nits = peak
+            setter = getattr(w, 'set_source_hdr', None)
+            if setter is not None:
+                setter(source_hdr)
+            w.yuv_matrix_sel, w.transfer_sel = hevc_color_selectors(
+                mi, getattr(w, '_hdr', False), environ)
+        except Exception:
+            logger.exception('[HEVC] colour selectors not applied to a display widget')
+
+
+def apply_sdr_colour(widgets, width, space_tag, environ=None):
+    """An SDR picture on the edge264 / MVC path: each display widget gets the
+    SDR chain and the matrix the standards give the picture -- its tag, else
+    by size (HD: BT.709, SD: BT.601), the rule of the avcodec and HEVC paths.
+    This path used to force selector 0 (BT.601) on HD Blu-rays.
+    SYLC_HD_MATRIX=0: the former selector 0."""
+    from sylc.export_sdr import matrix_sel_for
+    from sylc.lavf_hevc_source import resolve_color_names
+    env = os.environ if environ is None else environ
+    if env.get('SYLC_HD_MATRIX', '1') == '0':
+        matrix = 0
+    else:
+        matrix = matrix_sel_for(resolve_color_names(space_tag or None, None, int(width or 0))[0])
+    for w in widgets:
+        try:
+            setter = getattr(w, 'set_source_hdr', None)
+            if setter is not None:
+                setter(False)
+            w.yuv_matrix_sel, w.transfer_sel = matrix, 0
+        except Exception:
+            logger.exception('[MVC] colour selectors not applied to a display widget')
+    return matrix
 
 
 def configure_native_decoder_support(
@@ -281,6 +338,11 @@ class NativeDecoderMixin:
         scale = getattr(self, '_picture_scale', None)
         if scale:
             widget.picture_scale = tuple(scale)
+        # The HDR brightness likewise: the widgets are made at the first
+        # playback, after the setting was loaded (review 2026-12-09).
+        level = getattr(self, '_hdr_brightness', None)
+        if level:
+            widget.hdr_brightness = level
         return widget
 
     def _start_mvc_decoder(self, start_time=None):
@@ -551,6 +613,14 @@ class NativeDecoderMixin:
             # Use a short delay (100ms) just to let MPV initialize
             self._media_single_shot(100, self._sync_timer.start, _session)
 
+            # The picture's matrix (HD Blu-ray: BT.709). A 3D disc is not probed:
+            # an MVC stream is always HD.
+            _info = self.video_3d_info or {}
+            _width = _info.get('width') or (1920 if (_info.get('has_mvc_track')
+                                                     or _info.get('stereo_mode') == 'mvc') else 0)
+            _matrix = apply_sdr_colour(self._display_widgets(), _width, _info.get('video_space'))
+            logger.info('[MVC] SDR picture matrix selector %d (width %s, tag %s)',
+                        _matrix, _width, _info.get('video_space'))
             self.mvc_mode_active = True
             # V7b+++ STUTTER FIX: Use set_mvc_active() to stop ALL animations
             # Previously we only set time_slider._is_mvc_active directly
@@ -1135,31 +1205,21 @@ class NativeDecoderMixin:
             #     '709') -> 1; else legacy BT.601 (0).
             #   transfer_sel: smpte2084 -> 1 (HDR display) / 2 (SDR fallback); HLG -> 0 (legacy,
             #     logged); else 0. 0/0 keeps the legacy render (byte-identical).
-            _cs = (mi.color_space or '').lower()
-            if _cs in ('bt2020nc', 'bt2020c'):
-                _matrix_sel = 2
-            elif _cs in ('bt709', '709'):
-                _matrix_sel = 1
-            else:
-                _matrix_sel = 0
             _trc = (mi.color_trc or '').lower()
-            if _trc in ('arib-std-b67', 'hlg'):
-                logger.info('[HEVC] HLG non gere (legacy render)')
             # HDR cast eligibility: a 10-bit PQ source can be cast as HEVC
             # Main10/P010 with its PQ signalling intact (_on_cast_requested).
             self._hevc_pq10 = bool(mi.bit_depth == 10 and _trc == 'smpte2084')
-            for _w in self._display_widgets():
-                try:
-                    _w.yuv_matrix_sel = _matrix_sel
-                    if _trc == 'smpte2084':
-                        _w.transfer_sel = 1 if getattr(_w, '_hdr', False) else 2
-                    else:
-                        _w.transfer_sel = 0
-                except Exception:
-                    pass
-            # Summary transfer_sel for the startup log (embedded widget's HDR decision).
-            _sel_t = ((1 if getattr(self.mvc_embedded_widget, '_hdr', False) else 2)
-                      if _trc == 'smpte2084' else 0)
+            _info = getattr(self, 'video_3d_info', None) or {}
+            from sylc.export_sdr import source_peak_nits
+            apply_hevc_colour(self._display_widgets(), mi, peak_nits=source_peak_nits(
+                _info.get('hdr_mastering_nits'), _info.get('hdr_max_cll'), mi.color_trc))
+            if _trc in ('smpte2084', 'arib-std-b67', 'hlg'):
+                self._hevc_refine_peak(file_path)
+            # Summary selectors for the startup log (embedded widget's HDR decision).
+            _matrix_sel, _sel_t = hevc_color_selectors(
+                mi, getattr(self.mvc_embedded_widget, '_hdr', False))
+            if _trc in ('arib-std-b67', 'hlg'):
+                logger.info('[HEVC] HLG -> %s', {3: 'HDR', 4: 'SDR'}.get(_sel_t, 'legacy render'))
 
             # Initial on-screen state: embedded widget shows the base (left/top) eye in
             # '2d'; the framepack window stacks L+R when the user toggles 3D. Un-pause the
@@ -1550,11 +1610,13 @@ class NativeDecoderMixin:
                 _w.source_aspect = 0.0
             except Exception:
                 pass
-            # HDR10/PQ: back to the legacy 0/0 color path so a subsequent 8-bit
-            # MVC/H.264/SDR source renders byte-identically.
+            # HDR10/PQ: back to the legacy 0/0 color path and the SDR swap chain
+            # so a subsequent 8-bit MVC/H.264/SDR source renders byte-identically.
             try:
                 _w.yuv_matrix_sel = 0
                 _w.transfer_sel = 0
+                if hasattr(_w, 'set_source_hdr'):
+                    _w.set_source_hdr(False)
             except Exception:
                 pass
         if hasattr(self, '_synth3d_handle_decoder_stop'):
@@ -1734,6 +1796,45 @@ class NativeDecoderMixin:
         from sylc.framepacking_window_d3d11 import EyeOutputWindow
         return EyeOutputWindow(eye, parent=None)
 
+    def _hevc_refine_peak(self, path):
+        """The analysis reads the stream's HDR light facts only; the export also
+        the first picture's (Matroska, transport streams). Ask the export's own
+        facts off the GUI thread, and give every display widget that peak: the
+        screen and an SDR export then compress from the same light."""
+        session = getattr(self, '_media_session_id', None)
+
+        def answered(for_session, peak):
+            if for_session != getattr(self, '_media_session_id', None) or not peak:
+                return                                  # an older film's answer
+            for w in self._display_widgets():
+                try:
+                    w.tone_peak_nits = float(peak)
+                except Exception:
+                    pass
+            logger.info('[HEVC] SDR conversion peak: %.0f cd/m2', float(peak))
+
+        self._hevc_load_peak(path, lambda s, p: answered(s, p))
+        self._hevc_peak_session = session
+
+    def _hevc_load_peak(self, path, done):
+        import threading
+        from PySide6.QtCore import QTimer
+        session = getattr(self, '_media_session_id', None)
+
+        def work():
+            try:
+                from sylc.mvhevc_exporter import probe_metadata, source_peak_of
+                peak = source_peak_of(probe_metadata(path))
+            except Exception as e:
+                logger.info('[HEVC] HDR light facts not readable: %s', e)
+                return
+            try:
+                QTimer.singleShot(0, self, lambda: done(session, peak))
+            except RuntimeError:
+                pass   # the window was destroyed during shutdown
+
+        threading.Thread(target=work, name='hevc-hdr-peak', daemon=True).start()
+
     def _seed_eye_window_params(self, widget):
         """Give a freshly built eye widget the render parameters of the source
         that is ALREADY playing.
@@ -1755,6 +1856,14 @@ class NativeDecoderMixin:
         for name in _EYE_INHERITED_RENDER_PARAMS:
             try:
                 setattr(widget, name, getattr(ref, name))
+            except Exception:
+                pass
+        # The source's HDR state, so the eye window takes ITS display's chain and
+        # its own transfer selector (the preview's was chosen for the preview's).
+        setter = getattr(widget, 'set_source_hdr', None)
+        if setter is not None:
+            try:
+                setter(bool(getattr(ref, '_source_hdr', False)))
             except Exception:
                 pass
         # BD3D authored PG depth is pushed per GOP; without this the new window

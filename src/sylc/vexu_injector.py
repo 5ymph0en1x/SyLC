@@ -591,7 +591,14 @@ def inject_vexu(mov_path, stri=STRI_VALUE, hero=HERO_VALUE,
     fd, tmp_path = tempfile.mkstemp(prefix='.vexu_tmp_', suffix='.mov', dir=target_dir)
     try:
         with os.fdopen(fd, 'wb') as fout, open(mov_path, 'rb') as fin:
-            fout.write(fin.read(moov_off))
+            # block by block: before a moov at the end lies the whole film
+            left = moov_off
+            while left > 0:
+                block = fin.read(min(left, 8 * 1024 * 1024))
+                if not block:
+                    break
+                fout.write(block)
+                left -= len(block)
             fin.seek(moov_end)
             fout.write(bytes(moov_buf))
             _copy_rest(fin, fout)

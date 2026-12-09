@@ -975,6 +975,18 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              "1=BT.709 limited, 2=BT.2020nc limited. transfer_sel: 0=legacy gamma/sdr_white, "
              "1=PQ->scRGB absolute (HDR display), 2=PQ->tone-mapped SDR. Both 0 (DEFAULT) is "
              "byte-identical to the pre-HDR path.")
+        .def("set_tone_params", &sylc::NativeRenderer::set_tone_params,
+             py::arg("peak_nits"), py::arg("overlay_white"),
+             "peak_nits: the source's peak light for PQ/HLG -> SDR (> 0: BT.2390 EETF to a "
+             "100 cd/m2 SDR display, encoded BT.1886; <= 0: the former curve). overlay_white: "
+             "scRGB light of white subtitles in the HDR outputs (203 cd/m2 = 2.5375).")
+        .def("set_hdr_params", &sylc::NativeRenderer::set_hdr_params,
+             py::arg("display_peak_nits"), py::arg("gain"),
+             "HDR output adapted to the display: its peak (> 0: BT.2390 EETF from the film's "
+             "peak x gain; <= 0: absolute light) and the brightness gain.")
+        .def("set_range_mode", &sylc::NativeRenderer::set_range_mode, py::arg("mode"),
+             "0: luma and chroma expanded from video range as the standard says, for every "
+             "source; 1: the former decoding of SDR pictures (chroma not expanded).")
         .def("set_video_time_ms", &sylc::NativeRenderer::set_video_time_ms,
              py::arg("video_time_ms"),
              "Attach the exact media PTS (milliseconds) to the planes uploaded "
@@ -1649,6 +1661,63 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              "absent blocks. Forwarded to the depth service ring; the worker "
              "matches by pts and feeds fuse_bidirectional's third candidate. "
              "SYLC_SYNTH3D_MV_HINTS=0 disables the intake.")
+        .def("render_readback_rgba",
+             [](sylc::NativeRenderer& r) -> py::object {
+                 std::vector<uint8_t> buf;
+                 uint32_t w = 0, h = 0;
+                 std::string err;
+                 bool ok;
+                 {
+                     py::gil_scoped_release nogil;   // draw + CopyResource + blocking Map
+                     ok = r.render_readback_rgba(buf, w, h, err);
+                 }
+                 if (!ok) throw std::runtime_error("render_readback_rgba: " + err);
+                 py::array_t<uint8_t> out({static_cast<py::ssize_t>(h),
+                                           static_cast<py::ssize_t>(w),
+                                           static_cast<py::ssize_t>(4)});
+                 std::memcpy(out.mutable_data(), buf.data(), buf.size());
+                 return std::move(out);
+             },
+             "HDR export (SDR choice): draw the uploaded mono picture with the display "
+             "pipeline into an off-screen RGBA8 target the size of the picture and return "
+             "it as a (h, w, 4) uint8 array. Presents nothing.")
+        .def("render_readback_scrgb",
+             [](sylc::NativeRenderer& r) -> py::object {
+                 std::vector<uint16_t> buf;
+                 uint32_t w = 0, h = 0;
+                 std::string err;
+                 bool ok;
+                 {
+                     py::gil_scoped_release nogil;   // draw + CopyResource + blocking Map
+                     ok = r.render_readback_scrgb(buf, w, h, err);
+                 }
+                 if (!ok) throw std::runtime_error("render_readback_scrgb: " + err);
+                 py::array_t<float> out({static_cast<py::ssize_t>(h),
+                                         static_cast<py::ssize_t>(w),
+                                         static_cast<py::ssize_t>(4)});
+                 float* dst = out.mutable_data();
+                 for (size_t i = 0; i < buf.size(); ++i) {   // IEEE half -> float
+                     const uint32_t hv = buf[i];
+                     const uint32_t sign = (hv & 0x8000u) << 16;
+                     uint32_t exp = (hv >> 10) & 0x1Fu, man = hv & 0x3FFu, bits;
+                     if (exp == 0) {
+                         if (man == 0) { bits = sign; }
+                         else {                                 // subnormal
+                             exp = 127 - 15 + 1;
+                             while (!(man & 0x400u)) { man <<= 1; --exp; }
+                             bits = sign | (exp << 23) | ((man & 0x3FFu) << 13);
+                         }
+                     } else if (exp == 31) {
+                         bits = sign | 0x7F800000u | (man << 13);
+                     } else {
+                         bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+                     }
+                     std::memcpy(dst + i, &bits, sizeof(float));
+                 }
+                 return std::move(out);
+             },
+             "The same off-screen draw into an R16G16B16A16_FLOAT (scRGB) target, the HDR "
+             "swap chain's format; returned as a (h, w, 4) float32 array. Tests.")
         .def("synth3d_read_plane",
              [](sylc::NativeRenderer& r, int slot) -> py::object {
                  std::vector<uint8_t> buf;

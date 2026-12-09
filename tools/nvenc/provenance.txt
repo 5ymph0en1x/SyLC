@@ -1,0 +1,27 @@
+sylc_nvenc_mvhevc.exe — provenance (SyLC MV-HEVC export, HDR lot 1)
+=====================================================================
+
+WHAT
+  Two-view (MV-HEVC) Main 10 encoder on NVIDIA NVENC, written for SyLC.
+  It keeps an HDR source HDR when the export re-encodes it: x265 refuses
+  two views at any depth but 8 bits (param.cpp, "BitDepthConstraint must be
+  8 for Multiview main profile"), and ffmpeg's hevc_nvenc refuses 10-bit
+  multiview ("Multiview encoding only works for Main profile content").
+
+SOURCE
+  tools\nvenc\src\sylc_nvenc_mvhevc.cpp (this repository).
+  Header: mvc_realtime_demuxer\third_party\nv-codec-headers\nvEncodeAPI.h
+  (FFmpeg nv-codec-headers, MIT licence, NVENC API 13.1).
+
+NOTHING NVIDIA IS LINKED OR SHIPPED
+  NVENC is loaded at run time from the user's NVIDIA driver
+  (nvEncodeAPI64.dll). Without it the tool exits 2 and says why; the export
+  then keeps HDR through the direct copy only.
+
+BUILD
+  tools\nvenc\build.ps1 — MSYS2 MinGW-w64 GCC 15.2.0, -O2 -std=c++17,
+  static (-static), links d3d11 and dxgi (Windows system libraries).
+
+FIRST BUILD
+  2026-12-09, sha256 1840EE71875C840FB5EA78C160DF2BA64F54B8BCB2BF12A1720469F0F697E95E
+  Probed on an RTX 4090, driver 621.47 (NVENC API 13.1): "MVHEVC10 OK".

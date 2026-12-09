@@ -4,7 +4,7 @@
 Stores the viewer's per-title choices so replaying a file restores the session
 exactly as they tuned it: stereo presentation mode, 3D on/off, eye order,
 audio/subtitle track, resume position, per-title synth3d tuning. One JSON map
-in the user profile, keyed by the normalized absolute media path.
+in the user profile, keyed by media path or by disc and clip for optical media.
 
 Design constraints:
   - never raise into the player: any I/O or schema problem degrades to an
@@ -27,6 +27,8 @@ class PlaybackMemory:
     # --- keys -----------------------------------------------------------
     @staticmethod
     def _key(media_path):
+        if isinstance(media_path, str) and media_path.startswith('optical:'):
+            return media_path
         try:
             return os.path.normcase(os.path.normpath(os.path.abspath(media_path)))
         except Exception:

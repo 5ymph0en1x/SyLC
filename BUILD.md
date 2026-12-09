@@ -37,6 +37,17 @@ are present (closure check passed).
 - `src/sylc/mvc_decoder.py` — MVC pipeline orchestration + presenter; the primary MKV/MVC
   demux/decode path is native C++
 - `src/sylc/framepacking_window_d3d11.py` — the detached frame-packed 3D window (window management + borderless DWM handling). Its companion `framepacking_widget_d3d11.py` was the Qt RHI render surface and was **removed in 4.1.0** with the rest of the Qt/RHI path; rendering is the native C++ D3D11 engine below.
+- `src/sylc/mvhevc_exporter.py` — the MV-HEVC export (`mvhevc_export_dialog.py`
+  is its window). Since 5.5.2, the export of a range: `export_range.py` (the
+  engine and the gate every picture goes through), `export_range_mvc.py` (an
+  exact start for MVC and MV-HEVC), `export_range_copy.py` + `isobmff_samples.py`
+  (the direct copy of an MV-HEVC range), `export_playlist.py` (Blu-ray
+  playlists), `export_range_marks.py`, `range_bar.py`, `range_bar_mixin.py` (the
+  bar above the timeline); and HDR at export: `nvenc_mvhevc.py` (drives the
+  two-view NVENC encoder below), `export_sdr.py` (the SDR conversion drawn off
+  screen by the screen's own shader, with its Python mirror), `hevc_layers.py`
+  (the second view's profile). `version.py` holds the version number; the
+  packaging files must agree with it (`tests/test_titles_and_version.py`).
 - `src/sylc/native_renderer/` — Python facade for the **native D3D11 renderer (Tokyo #3)**: `native_framepack_widget.py` (opt-in drop-in 3D widget), `native_tap.py` (A/B diagnostic) and the HLSL sources in `shaders/`
 - `src/sylc/monitoring_overlay.py`, `premium_controls_overlay.py` — UI
 - `src/sylc/subtitle_manager.py`, `subtitle_extractor.py`, `pgs_subtitle_parser.py`, `fast_mkv_subtitle_extractor.py` — PGS subtitles
@@ -118,6 +129,22 @@ Output: `build_py314/python/Release/mvc_demuxer_cpp.cp314-win_amd64.pyd` → cop
 The shipped x64 module requires AVX2. Ryzen Zen 2, including the Ryzen Z2 A, supports
 the required instruction set. Worker count is selected adaptively; override it for
 qualification with `SYLC_EDGE264_THREADS=2`, `3`, or `4`.
+
+### The two-view NVENC encoder (`tools/nvenc/`)
+
+`tools/nvenc/sylc_nvenc_mvhevc.exe` keeps an HDR source HDR when the MV-HEVC
+export re-encodes it: x265 encodes two views in 8 bits only, and FFmpeg's
+`hevc_nvenc` refuses two views in 10 bits. The tool drives NVIDIA's encoder
+directly: two views, Main 10, the source's transfer (PQ or HLG), primaries,
+matrix and light levels. Source: `tools/nvenc/src/sylc_nvenc_mvhevc.cpp`;
+`tools/nvenc/build.ps1` rebuilds it with the MSYS2 MinGW-w64 GCC, static, from
+the vendored MIT `nv-codec-headers`
+(`mvc_realtime_demuxer/third_party/nv-codec-headers`); `provenance.txt` records
+the build. Nothing NVIDIA is linked or shipped: NVENC is loaded from the user's
+driver at run time (`nvEncodeAPI64.dll`). Without a GPU that encodes two-view
+HEVC in 10 bits, the export keeps HDR through the direct copy only and says
+why. The release script copies `tools/` into the build after Nuitka, which
+strips `.exe` files from data directories.
 
 ### 2D->3D (AI) prerequisites
 
@@ -1274,16 +1301,16 @@ mpv-2 / ffprobe + av*/sw* as data files; ebml, matroska and the
 git-ignored — rebuild via `scripts\build\build_exe_v530.bat`.
 
 **The `v530` in the script name is historical.** It is the current release
-script and stamps `--file-version=5.5.1 --product-version=5.5.1`; the version
+script and stamps `--file-version=5.5.2 --product-version=5.5.2`; the version
 of a build comes from those flags, not from the filename. The same applies to
 its `--output-dir=build_release_v530` and to `tools_dev/make_github_release.py`'s
 `--dest GitHub_v530` default. Renaming them would touch `.gitignore`, this file,
 `README.md`, `docs/PROJECT_LAYOUT.md` and `wiki/Building-from-Source.md`, so the
 names are kept and documented instead of quietly drifting.
 
-**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.1 release.** It still carries
+**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.2 release.** It still carries
 v5.0.0 version stamps throughout and predates the 2D→3D packaging whitelist, so
 it bundles neither `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` nor
 `model_fetcher` / `model_download_dialog`: a binary built from it plays video but
 answers `models/MANIFEST.json is missing from this install` to every AI action.
-v5.5.1 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.
+v5.5.2 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.

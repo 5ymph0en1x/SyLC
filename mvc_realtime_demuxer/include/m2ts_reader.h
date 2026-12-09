@@ -143,6 +143,13 @@ public:
     // Get file size
     uint64_t getFileSize() const { return fileSize_; }
 
+    // True when the last failed readPacket() stopped because the file has no more
+    // packets: it ended on a whole packet, or nothing after the last one is transport
+    // stream. False after a read error, after a file cut inside a packet, and after any
+    // seek. A demuxer may then take the PES packets in progress as complete; nothing
+    // else in a transport stream says so.
+    bool atEndOfFile() const { return endOfFile_; }
+
     // DIAG: count of resync events (forward-scans on sync-byte loss)
     long getResyncCount() const { return resync_count_; }
 
@@ -176,6 +183,7 @@ private:
     uint64_t fileSize_;
     int packetSize_;  // 188 or 192
     long resync_count_ = 0;  // DIAG: resync events
+    bool endOfFile_ = false; // see atEndOfFile()
 
     // OPTIMIZATION: Pre-allocated buffer to avoid malloc() on every packet read
     std::vector<uint8_t> packetBuffer_;

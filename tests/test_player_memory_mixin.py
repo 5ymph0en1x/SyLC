@@ -1,4 +1,9 @@
+import ctypes
+import tempfile
 import unittest
+from ctypes import wintypes
+from pathlib import Path
+from unittest.mock import patch
 
 from sylc.player_memory_mixin import PlayerMemoryMixin
 
@@ -42,10 +47,69 @@ def test_mounted_iso_path_is_the_stable_memory_identity():
     assert player._memory_key_path() == r'I:\Images\film.iso'
 
 
+def test_disc_memory_follows_the_medium_and_is_pinned_until_next_load():
+    from sylc import disc_archiver as da
+    from sylc.playback_memory import PlaybackMemory
+
+    p = _PlayerMemoryHarness()
+    p._active_iso_mount = None
+    volume = 123
+
+    def volume_info(root, name, length, serial, *args):
+        ctypes.cast(serial, ctypes.POINTER(wintypes.DWORD))[0] = volume
+        return 1
+
+    with (
+        tempfile.TemporaryDirectory() as root,
+        patch.object(da._k32, 'GetDriveTypeW', return_value=da.DRIVE_CDROM),
+        patch.object(da._k32, 'GetVolumeInformationW', volume_info),
+        patch.object(da.os.path, 'getsize', return_value=48324009984),
+    ):
+        p._playback_memory = PlaybackMemory(Path(root) / 'titles.json')
+        p._playback_memory.remember(p.current_file_path, resume_pos=1000)
+        p._recall_for_file()
+        assert p._file_memory == {}  # legacy record has no disc identity
+        volume = 456
+        p._remember_for_file(resume_pos=688.226)
+        p._recall_for_file()
+        assert p._file_memory == {}
+        p._remember_for_file(resume_pos=42)
+        volume = 123
+        p.current_file_path = r'E:\BDMV\STREAM\00001.ssif'
+        p._recall_for_file()
+        assert p._file_memory['resume_pos'] == 688.226
+
+
+def test_zero_serial_uses_clip_content_and_unreadable_volume_skips_memory():
+    from sylc import disc_archiver as da
+
+    with (
+        tempfile.TemporaryDirectory() as root,
+        patch.object(da._k32, 'GetDriveTypeW', return_value=da.DRIVE_CDROM),
+        patch.object(da._k32, 'GetVolumeInformationW', return_value=1) as info,
+    ):
+        path = Path(root) / '00001.ssif'
+        path.write_bytes(b'film A')
+        first = da.optical_playback_key(str(path))
+        assert first.startswith('optical:')
+        path.write_bytes(b'film B')
+        assert da.optical_playback_key(str(path)) != first
+        info.return_value = 0
+        assert da.optical_playback_key(str(path)) is None
+
+
 def test_valid_remembered_presentation_wins_over_detection():
     player = _PlayerMemoryHarness()
     player._file_memory = {'stereo_mode': 'dual'}
     assert player._choose_initial_stereo_mode('mvc') == 'dual'
+
+
+def test_unidentified_disc_keeps_current_choices_only_for_this_session():
+    player = _PlayerMemoryHarness()
+    player._file_memory_key = None
+    player._remember_for_file(subtitle_track_kind='mpv', subtitle_track=9)
+    assert player._file_memory == {'subtitle_track_kind': 'mpv', 'subtitle_track': 9}
+    assert player._playback_memory.calls == []
 
 
 def test_invalid_remembered_presentation_cannot_escape_the_known_set():

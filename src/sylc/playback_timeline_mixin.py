@@ -233,39 +233,30 @@ class PlaybackTimelineMixin:
 
     @Slot(float)
     def _on_mvc_seek_idr_found(self, cues_timestamp: float):
-        """V8 INDEX-BASED SYNC: Atomic MPV ↔ Decoder synchronization.
-
-        ╔═══════════════════════════════════════════════════════════════════╗
-        ║  MATHEMATICAL FORMULA:                                            ║
-        ║  T_audio = T_video = T_cues (single source of truth)              ║
-        ║                                                                   ║
-        ║  Before V8: T_audio ≠ T_video due to timestamp corrections        ║
-        ║  After V8: T_audio = T_video = T_cues (perfect synchronization)   ║
-        ╚═══════════════════════════════════════════════════════════════════╝
-        """
+        """Align mpv to the decoder's entry point and restore playback intent."""
         if not self._native_signal_is_current():
             return
-        logger.info(f"[V8-SYNC] ========== ATOMIC SYNC: {cues_timestamp:.3f}s ==========")
+        logger.info("[V8-SYNC] MVC entry point at %.3fs", cues_timestamp)
 
-        # ATOMIC STEP 1: MPV audio → T_cues
+        audio_seek_accepted = False
         if self.player:
             try:
-                self._mpv_seek_time_pos(cues_timestamp)
-                logger.info(f"[V8-SYNC] MPV audio seeked to {cues_timestamp:.3f}s")
+                audio_seek_accepted = self._mpv_seek_time_pos(cues_timestamp)
+                if audio_seek_accepted:
+                    logger.info("[V8-SYNC] MPV accepted audio seek to %.3fs", cues_timestamp)
             except Exception as e:
                 logger.warning(f"[V8-SYNC] MPV seek warning: {e}")
 
-        # ATOMIC STEP 2: All trackers → T_cues
         self._current_precise_time = cues_timestamp
         self._last_mvc_timestamp = cues_timestamp
         self._last_ui_time = cues_timestamp
         self._last_timeline_update_time = time.monotonic()
 
-        # ATOMIC STEP 3: Decoder audio clock → T_cues
-        if self.mvc_decoder_thread:
+        # Seed the clock only when mpv accepted the request. Otherwise the
+        # next observed audio position supplies it.
+        if audio_seek_accepted and self.mvc_decoder_thread:
             self.mvc_decoder_thread.update_audio_clock(cues_timestamp)
 
-        # ATOMIC STEP 4: UI → T_cues
         self.controls_overlay.set_time(cues_timestamp)
 
         # RESET sync state (clean slate)
@@ -285,13 +276,11 @@ class PlaybackTimelineMixin:
                     getattr(self, '_was_playing_before_seek', False))
                 self.player.pause = not should_resume
                 logger.info(
-                    "[V8-SYNC] MPV state after atomic sync: %s (%s)",
+                    "[V8-SYNC] MPV transport: %s (%s)",
                     "playing" if should_resume else "paused",
                     "user seek" if is_user_seek else "initial handshake")
             except Exception as e:
                 logger.warning(f"[V8-SYNC] MPV state restore warning: {e}")
-
-        logger.info(f"[V8-SYNC] ATOMIC SYNC COMPLETE: T_audio = T_video = {cues_timestamp:.3f}s")
 
     def _on_seek_started_logic(self, target_time):
         """Called when seek starts."""
@@ -570,7 +559,9 @@ class PlaybackTimelineMixin:
             if getattr(self, '_is_scrubbing', False) and not force:
                 return
 
-            if force or getattr(self, '_is_seeking', False):
+            if (force or getattr(self, '_is_seeking', False)
+                    or not getattr(self, 'is_playing', True)):
+                # (in pause the time is the picture's own, even one picture back)
                 self._last_ui_time = new_time
             else:
                 # Prevent backward jitter (strict monotonic)
@@ -799,6 +790,124 @@ class PlaybackTimelineMixin:
             return
         self._handle_pause_change(is_paused, from_observer=True)
 
+    # ---- the picture in pause (export-range lot 5) --------------------------
+    def _pause_path(self):
+        """Which path shows the picture: 'mvc', 'hevc' or 'mpv'."""
+        if getattr(self, 'mvc_mode_active', False) and getattr(self, 'mvc_decoder_thread', None):
+            return 'mvc'
+        if getattr(self, '_hevc_mode_active', False) and getattr(self, 'hevc_thread', None):
+            return 'hevc'
+        return 'mpv'
+
+    def pause_step(self, direction):
+        """In pause: show the next (+1) or the previous (-1) picture."""
+        from sylc.hevc_decode_thread import pause_exact_allowed
+        if getattr(self, 'is_playing', False) or not pause_exact_allowed():
+            return False
+        path = self._pause_path()
+        if path == 'mvc':
+            thread = self.mvc_decoder_thread
+            thread.arm_pause_exact()
+            if direction > 0:
+                thread.step_frame(direction)
+            else:
+                # Back: a seek of the player, through the queue, staying paused
+                # (a seek of the decoder alone resumed playback).
+                shown = self.shown_picture_time()
+                frame_s = float(getattr(thread, 'target_frame_time', 0) or 1.0 / 24)
+                if shown is None or shown <= 0.4 * frame_s:
+                    return False
+                # Aimed 0.4 picture before the previous picture: the MVC
+                # pre-roll drops what is before its target with no tolerance,
+                # and picture stamps are rounded (measured on the real player).
+                self._seek_queue.request_seek(
+                    max(0.0, shown + (direction - 0.4) * frame_s),
+                    is_mvc=True, resume_after=False)
+        elif path == 'hevc':
+            self.hevc_thread.arm_pause_exact()
+            self.hevc_thread.step_frame(direction)
+        else:
+            self.player.command_async('frame-step' if direction > 0 else 'frame-back-step')
+        self._pause_adjusted = True
+        return True
+
+    def pause_show(self, t):
+        """In pause: show exactly the picture at `t` seconds."""
+        from sylc.hevc_decode_thread import pause_exact_allowed
+        if getattr(self, 'is_playing', False) or not pause_exact_allowed():
+            return False
+        path = self._pause_path()
+        if path == 'mvc':
+            thread = self.mvc_decoder_thread
+            thread.arm_pause_exact()
+            frame_s = float(getattr(thread, 'target_frame_time', 0) or 1.0 / 24)
+            # 0.4 picture early, as a step back (see pause_step)
+            self._seek_queue.request_seek(max(0.0, float(t) - 0.4 * frame_s),
+                                          is_mvc=True, resume_after=False)
+        elif path == 'hevc':
+            self.hevc_thread.arm_pause_exact()
+            self.hevc_thread.seek_to(float(t) * 1000.0)
+        else:
+            self.player.command_async('seek', str(t), 'absolute+exact')
+        self._pause_adjusted = True
+        return True
+
+    def pause_show_busy(self):
+        """Whether a picture asked for in pause is still on its way (range
+        bar, 2026-12-09): True / False on the native paths, None on mpv, which
+        cannot tell. Once False, the picture on screen is where the last
+        request landed -- not always the time asked (the end of a disc)."""
+        path = self._pause_path()
+        if path == 'mvc':
+            queue = getattr(self, '_seek_queue', None)
+            is_busy = getattr(queue, 'is_busy', None)
+            if is_busy is not None and is_busy():
+                return True
+            thread = self.mvc_decoder_thread
+            return bool(getattr(thread, '_seek_requested', False)
+                        or getattr(thread, '_seek_in_progress', False)
+                        or getattr(thread, '_first_frame_after_seek', False))
+        if path == 'hevc':
+            busy = getattr(self.hevc_thread, 'pause_busy', None)
+            return bool(busy()) if busy is not None else None
+        return None
+
+    def shown_picture_time(self):
+        """Time of the picture on screen, from the picture itself (native
+        paths), or mpv's own position."""
+        path = self._pause_path()
+        thread = (self.mvc_decoder_thread if path == 'mvc'
+                  else self.hevc_thread if path == 'hevc' else None)
+        if thread is not None:
+            ms = getattr(thread, 'last_emitted_pts_ms', None)
+            # (the old MVC pipeline stamps -1: that is no picture time)
+            return None if ms is None or float(ms) < 0 else float(ms) / 1000.0
+        return getattr(self.player, 'time_pos', None)
+
+    def _pause_resync_on_resume(self):
+        """After a step or a show in pause, the native paths moved the picture
+        without the sound: resume from the picture shown, by an ordinary seek.
+        mpv steps its own sound."""
+        if not getattr(self, '_pause_adjusted', False):
+            return False
+        self._pause_adjusted = False
+        path = self._pause_path()
+        if path == 'mpv':
+            return False
+        t = self.shown_picture_time()
+        if t is None:
+            return False
+        if path == 'hevc':
+            # The decoder already holds the picture shown and the next one:
+            # move only the sound (a decoder seek would land up to 0.5 s later).
+            prime = getattr(self, '_prime_mpv_time_pos', None)
+            if prime is not None:
+                prime(t)
+            self._mpv_seek_time_pos(t)
+            return True
+        self._seek_queue.request_seek(t, is_mvc=True, resume_after=True)
+        return True
+
     def _handle_pause_change(self, is_paused, from_observer=False):
         """Handle pause state change in main Qt thread"""
         try:
@@ -854,6 +963,7 @@ class PlaybackTimelineMixin:
                 # Resume is a user-visible navigation transition. Refresh the
                 # single poller's deadline instead of starting the retired
                 # inactivity timer (whose callback is intentionally a no-op).
+                self._pause_resync_on_resume()
                 self._mark_activity()
                 self._playback_timer.start()  # Start the timeline update
                 # Notify decoder
@@ -963,6 +1073,9 @@ class PlaybackTimelineMixin:
 
     def stop_playback(self):
         """Stops playback, resets position, and clears decoder state."""
+        close_range = getattr(self, 'close_range_bar', None)
+        if close_range is not None:
+            close_range()
         # Do this before every early return. During teardown MPV pause callbacks
         # are intentionally ignored, so they cannot be the source of truth for
         # the button's stopped appearance.
@@ -1075,7 +1188,8 @@ class PlaybackTimelineMixin:
         self.controls_overlay.set_status_info("Ready")
         self.controls_overlay.set_time(0)
         self.controls_overlay.set_duration(0)
-        self.setWindowTitle("SyLC 3D Player - Premium Edition")
+        from sylc.version import APP_TITLE
+        self.setWindowTitle(APP_TITLE)
 
 
 __all__ = ['PlaybackTimelineMixin']

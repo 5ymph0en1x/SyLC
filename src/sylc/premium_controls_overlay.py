@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 from sylc import picture_format
+from sylc.range_bar import IN_COLOR, OUT_COLOR
 from sylc.runtime_paths import RUNTIME_DIR
 
 logger = logging.getLogger(__name__)
@@ -802,6 +803,13 @@ class PremiumTimelineSlider(QSlider):
     """
 
     preview_requested = Signal(float)
+    # Range bar (export-range lot 6): a handle dragged ('in' | 'out', seconds)
+    range_handle_moved = Signal(str, float)
+    range_handle_released = Signal(str, float)
+    _range_marks = None             # (start_s, end_s or None) while the range bar is open
+    _range_drag = None              # 'in' | 'out' while a handle is dragged
+    _range_hover = None
+    _range_cap_width = 12           # fits in the 16 px gutter at either end
     extraction_done = Signal(float, str)
     scrub_finished = Signal(float)
 
@@ -853,6 +861,8 @@ class PremiumTimelineSlider(QSlider):
     def set_busy(self, busy):
         """Block or unblock user interaction."""
         self._is_busy = busy
+        if busy:
+            self._hover_range_handle(None)
         self.update()
 
     def set_player(self, player):
@@ -988,6 +998,7 @@ class PremiumTimelineSlider(QSlider):
         super().enterEvent(event)
 
     def leaveEvent(self, event):
+        self._hover_range_handle(None)
         self._hover_pos = -1
         self._preview_widget.hide()
         self._preview_widget.clear()
@@ -999,8 +1010,17 @@ class PremiumTimelineSlider(QSlider):
         super().leaveEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.maximum() > 0:
+        if self._range_drag is not None:
             pos = event.position().x() if hasattr(event, 'position') else event.pos().x()
+            self.range_handle_moved.emit(self._range_drag, self._x_to_s(pos - self._range_grab_offset))
+            event.accept()
+            return
+        if self.maximum() > 0:
+            point = event.position() if hasattr(event, 'position') else event.pos()
+            pos = point.x()
+            if self._range_marks is not None:
+                handle = None if self._is_busy or self._is_scrubbing else self._range_handle_at(pos, point.y())
+                self._hover_range_handle(handle)
             self._hover_pos = pos
             
             # Margin correction for accurate hover time
@@ -1072,11 +1092,80 @@ class PremiumTimelineSlider(QSlider):
             return
         super().mouseMoveEvent(event)
 
+    # ---- range bar (export-range lot 6) --------------------------------------
+    def set_range_marks(self, start_s, end_s):
+        """Show the range: highlight and two handles (end_s None: the end)."""
+        self._range_marks = (float(start_s), None if end_s is None else float(end_s))
+        self.update()
+
+    def clear_range_marks(self):
+        self._range_marks = None
+        self._range_drag = None
+        self._hover_range_handle(None)
+        self.update()
+
+    def _hover_range_handle(self, mark):
+        if self._range_hover != mark:
+            self._range_hover = mark
+            if mark:
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+
+    def range_marks(self):
+        return self._range_marks
+
+    def _x_to_s(self, x):
+        usable = self.width() - 32
+        if usable <= 0 or self.maximum() <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (x - 16) / usable)) * self.maximum() / 1000.0
+
+    def _s_to_x(self, s):
+        usable = self.width() - 32
+        if self.maximum() <= 0:
+            return 16.0
+        return 16 + usable * max(0.0, min(1.0, s * 1000.0 / self.maximum()))
+
+    def _range_positions(self):
+        start, end = self._range_marks
+        end = self.maximum() / 1000.0 if end is None else end
+        return self._s_to_x(start), self._s_to_x(end)
+
+    def _range_handle_at(self, x, y):
+        """The handle grabbed at (x, y): above the track only, so a click on
+        the track keeps moving the playback."""
+        if self._range_marks is None or y >= (self.height() - 6) / 2:
+            return None
+        x_in, x_out = self._range_positions()
+        # Flags point away from the interval so even a subpixel range has two grips.
+        if x_in - self._range_cap_width - 1 <= x <= x_in:
+            return 'in'
+        if x_out <= x <= x_out + self._range_cap_width + 1:
+            return 'out'
+        if min(abs(x - x_in), abs(x - x_out)) <= 9:
+            return 'in' if abs(x - x_in) <= abs(x - x_out) else 'out'
+        return None
+
     def mousePressEvent(self, event):
         if self._is_busy: return  # Block interaction if busy
 
         if event.button() == Qt.MouseButton.LeftButton and self.maximum() > 0:
             pos = event.position().x() if hasattr(event, 'position') else event.pos().x()
+            ypos = event.position().y() if hasattr(event, 'position') else event.pos().y()
+            grabbed = self._range_handle_at(pos, ypos)
+            if grabbed is not None:
+                self._range_drag = grabbed
+                start, end = self._range_marks
+                stamp = start if grabbed == 'in' else end
+                if stamp is None:
+                    stamp = self.maximum() / 1000.0
+                self._range_grab_offset = pos - self._s_to_x(stamp)
+                self.range_handle_moved.emit(grabbed, stamp)
+                self.update()
+                event.accept()
+                return
 
             # Margin correction
             margin = 16
@@ -1110,6 +1199,13 @@ class PremiumTimelineSlider(QSlider):
 
     def mouseReleaseEvent(self, event):
         """End of scrubbing - emits final seek with debounce."""
+        if self._range_drag is not None:
+            pos = event.position().x() if hasattr(event, 'position') else event.pos().x()
+            which, self._range_drag = self._range_drag, None
+            self.range_handle_released.emit(which, self._x_to_s(pos - self._range_grab_offset))
+            self.update()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._is_scrubbing:
             self._is_scrubbing = False
             final_value = self.value()
@@ -1247,6 +1343,9 @@ class PremiumTimelineSlider(QSlider):
 
                 painter.drawRoundedRect(progress_rect, track_height / 2, track_height / 2)
 
+            if self._range_marks is not None:
+                self._paint_range(painter, track_y, track_height)
+
             # === HANDLE ===
             if self.maximum() > 0:
                 handle_x = track_rect.x() + (track_rect.width() * self.value() / self.maximum())
@@ -1277,6 +1376,29 @@ class PremiumTimelineSlider(QSlider):
                 painter.drawEllipse(QPointF(self._hover_pos, track_y + track_height / 2), 3, 3)
         except Exception:
             pass  # Ignore paint errors
+
+    def _paint_range(self, painter, track_y, track_height):
+        """The range: highlighted on the track, a handle at each end standing
+        above it (where it is grabbed), unlike the round playhead."""
+        x0, x1 = self._range_positions()
+        width = max(1.0, x1 - x0)
+        gradient = QLinearGradient(x0, 0, x0 + width, 0)
+        gradient.setColorAt(0, QColor(IN_COLOR))
+        gradient.setColorAt(1, QColor(OUT_COLOR))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(QRectF(x0, track_y, width, track_height), 2, 2)
+        for mark, x, side, color in (('in', x0, -1, IN_COLOR), ('out', x1, 1, OUT_COLOR)):
+            edge = x + side * self._range_cap_width
+            fill = QColor(color)
+            painter.setBrush(fill.lighter(120) if (self._range_drag or self._range_hover) == mark else fill)
+            painter.drawRect(QRectF(x - 1, 6, 2, track_y + track_height - 4))
+            painter.drawPolygon(QPolygonF([
+                QPointF(x, 1), QPointF(edge, 1), QPointF(edge, 6),
+                QPointF(edge - side * 4, 10), QPointF(x, 10)]))
+            painter.setPen(QPen(QColor('#34424c'), 1))
+            painter.drawLine(QPointF(x + side * 5, 3), QPointF(x + side * 5, 7))
+            painter.setPen(Qt.PenStyle.NoPen)
 
 
 # =============================================================================
@@ -1596,6 +1718,7 @@ class PremiumControlsOverlay(QWidget):
     file_opened = Signal()
     disc_opened = Signal()  # open a 2D/3D Blu-ray disc/folder (auto-detect the feature)
     archive_requested = Signal()  # archive the current optical disc to an .iso image
+    export_range_requested = Signal()   # export-range lot 6: open the range bar
     export_mvhevc_requested = Signal(str)  # export current 3D media to MV-HEVC .mov; arg = 'quality'|'fast'
     cast_requested = Signal(str)  # start/stop casting the live 3D session to the Quest; arg = 'wifi'|'usb'
     synth3d_toggled = Signal(bool)  # enable/disable real-time 2D->3D AI conversion
@@ -1631,6 +1754,7 @@ class PremiumControlsOverlay(QWidget):
     # number they stand for; the scales as (horizontal, vertical) factors.
     picture_format_selected = Signal(float)
     picture_lens_selected = Signal(float)
+    hdr_brightness_selected = Signal(str)      # 'mastered' | 'brighter' | 'desktop'
     picture_scale_preview = Signal(float, float)
     picture_scale_changed = Signal(float, float)
 
@@ -2317,6 +2441,48 @@ class PremiumControlsOverlay(QWidget):
         menu.addAction(section_action)
         return section_action
 
+    _export_hdr_greyed = False      # Convert to SDR was checked because Keep HDR greyed
+    _EXPORT_HDR_TIP = ("Keep the HDR picture, in 10 bits (re-encoding in HDR needs an "
+                       "NVIDIA GPU that encodes two-view HEVC in 10 bits)")
+
+    _export_hdr_wait = None         # why Quality / Fast wait while Keep HDR is chosen
+
+    def set_export_pictures(self, offered, hdr_why=None, hdr_wait=None):
+        """Show the Keep HDR / Convert to SDR pair (an HDR source) or hide it.
+        `hdr_why`: why Keep HDR cannot be chosen (HDR export lot 2: a source
+        with no copy, on a machine whose NVENC cannot re-encode it in HDR);
+        Convert to SDR is then checked, and Keep HDR comes back checked when
+        the reason goes away -- unless the user checked SDR themselves.
+        `hdr_wait`: the GPU has not answered yet; Keep HDR stays the choice
+        and Quality / Fast wait with this reason while it is chosen (spec 7.4,
+        as the range bar does)."""
+        for action in (self.export_hdr_action, self.export_sdr_action,
+                       self.export_picture_separator):
+            action.setVisible(bool(offered))
+        self.export_hdr_action.setEnabled(not hdr_why)
+        self.export_hdr_action.setToolTip(hdr_why or self._EXPORT_HDR_TIP)
+        if hdr_why:
+            if self.export_hdr_action.isChecked():
+                self.export_sdr_action.setChecked(True)
+                self._export_hdr_greyed = True
+        elif self._export_hdr_greyed:
+            self.export_hdr_action.setChecked(True)
+            self._export_hdr_greyed = False
+        self._export_hdr_wait = hdr_wait if offered else None
+        self._sync_export_modes()
+
+    def _sync_export_modes(self):
+        wait = self._export_hdr_wait if self.export_hdr_action.isChecked() else None
+        for action, tip in getattr(self, '_export_mode_tips', {}).items():
+            action.setEnabled(not wait)
+            action.setToolTip(wait or tip)
+
+    def export_picture(self):
+        """'hdr' / 'sdr' while the pair is shown, else None."""
+        if not self.export_hdr_action.isVisible():
+            return None
+        return 'sdr' if self.export_sdr_action.isChecked() else 'hdr'
+
     def _build_export_menu(self):
         """EX-4: build the unified « Sauvegarde / Export » QMenu attached to the
         (former ISO) archive_button.
@@ -2356,6 +2522,22 @@ class PremiumControlsOverlay(QWidget):
         self.export_mvhevc_header = self._add_export_menu_header(
             sub, "APPLE SPATIAL VIDEO",
             "Two-view MV-HEVC  ·  Vision Pro ready", 370)
+        # HDR export (lot 1): an HDR source is exported in HDR or in SDR. The
+        # host shows this pair for an HDR source only (set_export_pictures).
+        self.export_picture_group = QActionGroup(sub)
+        self.export_picture_group.setExclusive(True)
+        self.export_hdr_action = QAction("Keep HDR", sub)
+        self.export_hdr_action.setToolTip(self._EXPORT_HDR_TIP)
+        self.export_sdr_action = QAction("Convert to SDR", sub)
+        self.export_sdr_action.setToolTip("Convert to SDR, as an SDR screen shows it")
+        for action in (self.export_hdr_action, self.export_sdr_action):
+            action.setCheckable(True)
+            self.export_picture_group.addAction(action)
+            sub.addAction(action)
+            action.setVisible(False)
+        self.export_hdr_action.setChecked(True)
+        self.export_picture_separator = sub.addSeparator()
+        self.export_picture_separator.setVisible(False)
         self.export_quality_action = QAction("Quality (slow, CRF 20)", sub)
         self.export_quality_action.setIcon(self._export_menu_icon('quality'))
         self.export_quality_action.triggered.connect(
@@ -2369,8 +2551,16 @@ class PremiumControlsOverlay(QWidget):
             "Best visual quality. Uses the slow x265 preset at CRF 20.")
         self.export_fast_action.setToolTip(
             "Faster export. Uses the medium x265 preset at CRF 23.")
+        self._export_mode_tips = {a: a.toolTip() for a in (self.export_quality_action,
+                                                           self.export_fast_action)}
+        self.export_picture_group.triggered.connect(lambda _a: self._sync_export_modes())
         sub.addAction(self.export_quality_action)
         sub.addAction(self.export_fast_action)
+        self.export_range_action = QAction("Export a range…", sub)
+        self.export_range_action.setToolTip(
+            "Choose an IN and an OUT on the timeline, then export only that part")
+        self.export_range_action.triggered.connect(self.export_range_requested)
+        sub.addAction(self.export_range_action)
         sub.setDefaultAction(self.export_quality_action)
         sub.addSeparator()
 
@@ -2874,6 +3064,36 @@ class PremiumControlsOverlay(QWidget):
             "The anamorphic lens in front of the projector",
             picture_format.LENSES, self.picture_lens_selected)
 
+        # HDR brightness (2026-12-09): how bright an HDR film is shown on an HDR
+        # display -- as mastered, or its reference white brought up to the desktop's.
+        hdr_menu = QMenu("HDR brightness", menu)
+        self._prepare_export_menu(hdr_menu, 260)
+        hdr_menu.setIcon(self._export_menu_icon('frame'))
+        self._add_export_menu_header(hdr_menu, "HDR BRIGHTNESS",
+                                     "An HDR film on an HDR display", 260)
+        hdr_group = QActionGroup(hdr_menu)
+        hdr_group.setExclusive(True)
+        hdr_actions = []
+        for label, level, tip in (
+                ("As mastered", 'mastered', "The film's own light, for a dark room"),
+                ("Brighter", 'brighter', "Halfway to the desktop's brightness"),
+                ("Like the desktop", 'desktop',
+                 "The film as bright as the desktop; highlights fitted to the display")):
+            action = QAction(label, hdr_menu)
+            action.setCheckable(True)
+            action.setData(level)
+            action.setToolTip(tip)
+            hdr_group.addAction(action)
+            hdr_menu.addAction(action)
+            action.triggered.connect(
+                lambda checked=False, value=level:
+                    self.hdr_brightness_selected.emit(value) if checked else None)
+            hdr_actions.append(action)
+        menu.addMenu(hdr_menu)
+        self.hdr_brightness_menu = hdr_menu
+        self.hdr_brightness_group = hdr_group
+        self.hdr_brightness_actions = hdr_actions
+
         menu.addSeparator()
         self._add_export_menu_section(menu, "FINE TUNING", width)
         vertical_slider, vertical_value = self._add_picture_slider(menu, "Vertical")
@@ -2953,6 +3173,11 @@ class PremiumControlsOverlay(QWidget):
     def _emit_picture_scale_changed(self):
         horizontal, vertical = self._picture_slider_scale()
         self.picture_scale_changed.emit(horizontal, vertical)
+
+    def set_hdr_brightness_state(self, level):
+        """Show the HDR brightness the host applies."""
+        for action in getattr(self, 'hdr_brightness_actions', ()):
+            action.setChecked(action.data() == level)
 
     def set_picture_format_state(self, scale, lens, format_index, sliders=True):
         """Show the host's picture format: the scale the renderer applies, the

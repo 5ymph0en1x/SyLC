@@ -519,3 +519,46 @@ def test_the_capped_transport_lends_only_when_it_does_not_resize():
     assert service.submit_yuv(small, 2000.0, borrow=True)
     kept = service._pending[2]
     assert kept[0].shape[0] == 24 and not np.shares_memory(small[0], kept[0])
+
+
+class _MattePipe:
+    """The worker's stdout as the service opens it (bufsize=0): 64 KiB per
+    read at most, and what every read() call made the reader allocate."""
+
+    def __init__(self, data):
+        self._data, self._pos, self.allocated = data, 0, []
+
+    def read(self, n):
+        self.allocated.append(n)               # FileIO.read(n) allocates n bytes
+        chunk = self._data[self._pos:self._pos + min(n, 65536)]
+        self._pos += len(chunk)
+        return chunk
+
+    def readinto(self, view):
+        chunk = self._data[self._pos:self._pos + min(len(view), 65536)]
+        view[:len(chunk)] = chunk
+        self._pos += len(chunk)
+        return len(chunk)
+
+
+def test_a_matte_is_read_without_one_allocation_per_chunk():
+    # a 1920x1080 matte crosses the pipe in ~32 pieces: allocating what was
+    # left of it for each made ~32 MB of garbage per matte (0.8 GB/s at 24/s)
+    size = 1920 * 1080
+    data = bytes(range(256)) * (size // 256 + 1)
+    pipe = _MattePipe(data[:size])
+    assert MatAnyone2Service._read_exact(pipe, size) == data[:size]
+    assert sum(pipe.allocated) <= size
+
+
+def test_a_matte_cut_short_is_an_error():
+    import pytest
+    with pytest.raises(EOFError):
+        MatAnyone2Service._read_exact(_MattePipe(b'x' * 1000), 2000)
+
+
+def test_a_matte_is_copied_once():
+    # review lot 3: the reader hands over its own fresh buffer, no second copy
+    size = 64 * 48
+    got = MatAnyone2Service._read_exact(_MattePipe(bytes(range(256)) * 12), size)
+    assert isinstance(got, bytearray) and len(got) == size

@@ -326,7 +326,9 @@ class RobustSeekQueue(QObject):
     def _force_reset_state(self):
         pending = None
         with self._lock:
-            logger.warning("[SEEK-QUEUE] Forcing state reset to IDLE")
+            if self._state == SeekState.IDLE and not (self._active_request or self._pending_request):
+                return
+            logger.warning("[SEEK-QUEUE] Interrupting seek in state %s", self._state.name)
 
             if self._timeout_timer:
                 self._timeout_timer.stop()

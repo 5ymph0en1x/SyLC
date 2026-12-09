@@ -615,13 +615,19 @@ def _apply_bd_seek_tables(demuxer, filepath):
     """Load Blu-ray frame-accurate seek tables (CLPI EP_map + SSIF exact extent map)
     onto `demuxer` for the clip at `filepath`. Best-effort — the dual-file PTS
     binary-search seek works without it. Shared by the single-clip path and by
-    SequenceDemuxer (which calls it for each segment at a junction)."""
+    SequenceDemuxer (which calls it for each segment at a junction).
+
+    Returns what it set: 'ssif-exact' (the exact SSIF map), 'ep-map' (the
+    EP_map table only) or None. The export of a range names the seek mechanism
+    by it (sylc.export_range_mvc.container_kind): each one is proven apart."""
+    applied = None
     try:
         clpi = _find_clpi_for_media(filepath) if hasattr(demuxer, "set_base_seek_table") else None
         if clpi:
             pts_ms, byte_off = _parse_clpi_epmap(clpi)
             if pts_ms:
                 demuxer.set_base_seek_table(pts_ms, byte_off)
+                applied = 'ep-map'
                 logger.info(f"[BD-SEEK] EP_map seek table: {len(pts_ms)} entries from {os.path.basename(clpi)}")
             # BD3D EXACT seek map: combine the EP_map with the CLPI Extent Start Point
             # tables to land on the precise interleaved-unit boundary in the .ssif (clean
@@ -632,11 +638,13 @@ def _apply_bd_seek_tables(demuxer, filepath):
                 s_pts, s_byte = _build_ssif_seek_table(clpi, dep_clpi, base_m2ts, dep_m2ts)
                 if s_pts:
                     demuxer.set_ssif_seek_table(s_pts, s_byte)
+                    applied = 'ssif-exact'
                     logger.info(f"[BD-SEEK] SSIF exact seek map: {len(s_pts)} IDR->unit entries (byte-exact)")
                 else:
                     logger.info("[BD-SEEK] SSIF exact map unavailable (no extent tables) — EP_map ratio fallback in use")
     except Exception as e:
         logger.warning(f"[BD-SEEK] EP_map/SSIF seek-map load skipped: {e}")
+    return applied
 
 
 def _seek_landing_plan(true_kf_s, base_s, frame_time_s):
@@ -1212,6 +1220,28 @@ class SequenceDemuxer:
 
 # MVC Decoding Thread
 # -----------------------------------------------------------------------------
+PAUSE_EXACT_ENV = 'SYLC_PAUSE_EXACT'
+
+
+def pause_exact_allowed(environ=None):
+    """Exact pause (export-range lot 5); SYLC_PAUSE_EXACT=0 gives back the
+    old pause (nothing shown after a seek made in pause, no step)."""
+    env = os.environ if environ is None else environ
+    return str(env.get(PAUSE_EXACT_ENV, '1')).strip() != '0'
+
+
+HOLD_AT_END_ENV = 'SYLC_MVC_HOLD_AT_END'
+
+
+def hold_at_end_allowed(environ=None):
+    """In pause, the end of the stream keeps the last picture and the decoder
+    open (range bar, 2026-12-09); SYLC_MVC_HOLD_AT_END=0 gives back the old
+    end: playback finished as soon as the stream was read out, even in pause
+    -- a seek in pause past the last picture of a disc ended playback."""
+    env = os.environ if environ is None else environ
+    return str(env.get(HOLD_AT_END_ENV, '1')).strip() != '0'
+
+
 class MVCDecoderThread(QThread):
     frameReady = Signal()
     frameDecoded = Signal(object)
@@ -1575,6 +1605,70 @@ class MVCDecoderThread(QThread):
     def set_display_widget(self, widget):
         self._display_widget = widget
 
+    # ---- exact pause (export-range lot 5) ----------------------------------
+    _pause_step = 0             # steps forward asked for in pause, not served yet
+    _pause_armed = False        # a pause gesture of the user (not a seek's own pause)
+
+    def _land_at_end(self):
+        """A seek ran past the last picture (the end of the stream came before
+        its target): its landing is the last picture decoded. The presenter's
+        target comes down to it, so that picture is the one shown. Returns its
+        time, or None when no picture is waiting."""
+        last = None
+        try:
+            last = float(self.presentation_queue[-1].get('timestamp'))
+        except (IndexError, AttributeError, TypeError, ValueError):
+            last = None
+        self.mutex.lock()
+        try:
+            if last is not None:
+                if self._seek_target is None or float(self._seek_target) > last:
+                    self._seek_target = last
+            else:
+                self._first_frame_after_seek = False    # nothing will come
+        finally:
+            self.mutex.unlock()
+        return last
+
+    def _hold_at_end(self):
+        """At the end of the stream: keep the last picture and wait (for a
+        seek, or for playback, which then finishes) instead of finishing."""
+        return bool(self._is_paused) and hold_at_end_allowed()
+
+    def arm_pause_exact(self):
+        """The user is working in pause: the presenter shows what is asked.
+        The seek queue pauses the decoder around every seek made while playing;
+        without this the presenter keeps its old code (lot 5 review)."""
+        self._pause_armed = True
+
+    def step_frame(self, direction):
+        """In pause: show the next picture (+1; they add up). A step back is
+        a seek of the player (the seek queue), never of the presenter alone:
+        a seek outside the queue resumed playback (lot 5 review)."""
+        if pause_exact_allowed() and direction > 0:
+            self._pause_armed = True
+            self._pause_step += 1
+
+    def _serve_pause(self):
+        """The presenter in pause: after a seek, the picture at the mark (the
+        ones decoded before it are dropped); on a step, the next picture of the
+        queue, or a seek just before the picture shown. Nothing else."""
+        tol = 0.4 * float(self.target_frame_time or (1.0 / 24.0))
+        q = self.presentation_queue
+        if self._first_frame_after_seek:
+            target = float(self._seek_target or 0.0)
+            while q and float(q[0].get('timestamp', target)) < target - tol:
+                q.popleft()
+            if not q:
+                return                          # still decoding up to the mark
+            self._emit_single_frame(q.popleft())
+            self._first_frame_after_seek = False
+            self._pause_step = 0
+            return
+        if self._pause_step > 0 and q:
+            self._pause_step -= 1
+            self._emit_single_frame(q.popleft())
+
     def pause(self):
         """Pauses the decoder clock and presentation."""
         self.mutex.lock()
@@ -1590,6 +1684,8 @@ class MVCDecoderThread(QThread):
 
     def resume(self):
         """Resumes the decoder clock and presentation."""
+        self._pause_step = 0            # a step not served does not outlive the pause
+        self._pause_armed = False
         self.mutex.lock()
         # V8 PAUSE FIX: Don't resume if pause is locked (after paused seek)
         if self._pause_locked:
@@ -5546,6 +5642,13 @@ class MVCDecoderThread(QThread):
             if self._seek_requested or self._seek_in_progress:
                 return
 
+            if (self._is_paused and self._pause_armed and self._use_native_pipeline
+                    and pause_exact_allowed()):
+                # Exact pause (lot 5): only this, then the usual pause wait.
+                self._serve_pause()
+                self._precise_wait(0.010)
+                return
+
             if not self.presentation_queue:
                 self._precise_wait(0.001)
                 return
@@ -6141,6 +6244,14 @@ class MVCDecoderThread(QThread):
             # A bounded no-pair scan is NOT end-of-stream: only the demuxer's at_eof()
             # (real file end) may finish playback; anything else retries with a cap.
             no_pair_reads = 0
+            # The end of the stream (see the `if eos:` branch below): flushed
+            # once; the newest picture fed since the last seek; whether the
+            # pipeline already went back once for the last picture of a seek
+            # that ran past it, and whether the seek in hand is that one.
+            eos_flushed = False
+            last_fed_ms = None
+            end_reseek_used = False
+            end_reseek_in_hand = False
             consecutive_decode_errors = 0
             # Read-lookahead headroom: stop reading 2 slots before the ring is
             # full, because a push into a full ring silently drops the pair.
@@ -6174,6 +6285,12 @@ class MVCDecoderThread(QThread):
                     junction_preroll = False
                     pending_seek_signal = True
                     no_pair_reads = 0
+                    eos_flushed = False
+                    last_fed_ms = None
+                    if end_reseek_in_hand:
+                        end_reseek_in_hand = False      # ours: the retry is spent
+                    else:
+                        end_reseek_used = False         # a new seek of the user
 
                 # READ LOOKAHEAD: read into the ring BEFORE (and regardless of)
                 # the decode backpressure gate below. The old order stopped
@@ -6297,10 +6414,59 @@ class MVCDecoderThread(QThread):
                             return False
                 if not success:
                     if eos:
-                        self._native_decoder.bump_frames()
-                        drain_frames()
-                        while self.frame_buffer:
-                            self._repair_and_queue(self.frame_buffer.pop(0)['data'])
+                        if not eos_flushed:
+                            eos_flushed = True
+                            self._native_decoder.bump_frames()
+                            drain_frames()
+                            while self.frame_buffer:
+                                self._repair_and_queue(self.frame_buffer.pop(0)['data'])
+                            # Only a seek in hand: it holds the presenter off
+                            # (_seek_in_progress) while its target is lowered.
+                            # A pre-roll of the start or of a junction does not.
+                            if pending_seek_signal and hold_at_end_allowed():
+                                # The seek ran past the last picture (a disc
+                                # whose stream stops before the duration it
+                                # announces): it lands on the last picture.
+                                landing = self._land_at_end()
+                                if (landing is None and last_fed_ms is not None
+                                        and not end_reseek_used):
+                                    # Every picture came out during the
+                                    # pre-roll and was dropped: go back for
+                                    # the last one, aimed 0.4 picture early.
+                                    end_reseek_used = end_reseek_in_hand = True
+                                    back_s = max(0.0, last_fed_ms / 1000.0
+                                                 - 0.4 * self.target_frame_time)
+                                    logger.info(
+                                        f"[MVC-NATIVE] End of stream before the "
+                                        f"seek target; going back for the last "
+                                        f"picture at {last_fed_ms / 1000.0:.3f}s")
+                                    self.mutex.lock()
+                                    self._seek_target = back_s
+                                    self._seek_requested = True
+                                    self._first_frame_after_seek = True
+                                    self.mutex.unlock()
+                                    continue
+                                at = landing if landing is not None else self.base_timestamp
+                                logger.info(
+                                    f"[MVC-NATIVE] End of stream before the seek "
+                                    f"target: landing on the last picture "
+                                    f"({at:.3f}s)")
+                                self.base_timestamp = at
+                                self.start_time = time.time() - at
+                                self.seekIDRFound.emit(at)
+                                startup_signal_pending = False
+                                if pending_seek_signal:
+                                    self.seekFinished.emit()
+                                    self._seek_in_progress = False
+                                    pending_seek_signal = False
+                                preroll_target_s = None
+                                preroll_source_until_ms = None
+                            if self._hold_at_end():
+                                logger.info("[MVC-NATIVE] End of stream in pause: "
+                                            "last picture kept, decoder open")
+                        if self._hold_at_end():
+                            time.sleep(0.005)
+                            continue
                         deadline = time.time() + min(
                             3.0, len(self.presentation_queue) *
                             self.target_frame_time + 0.25)
@@ -6473,6 +6639,9 @@ class MVCDecoderThread(QThread):
                     # chain, so any anchor error shows up in (and is corrected
                     # by) the V12 sync engine instead of persisting silently.
                     self._push_pts_value((ts_ms or 0) / 1000.0)
+                    if ts_ms is not None and (last_fed_ms is None
+                                              or float(ts_ms) > last_fed_ms):
+                        last_fed_ms = float(ts_ms)
 
                 crossing_preroll_target = (
                     preroll_source_until_ms is not None and

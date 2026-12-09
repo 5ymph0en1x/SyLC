@@ -11,6 +11,7 @@ view_id (aucun split geometrique a faire ici), le pacing PTS/EOF/seek/stop
 en aval reste identique (factorise dans _read_next_pair)."""
 import collections
 import os
+import threading
 import time
 import logging
 
@@ -46,6 +47,16 @@ def _late_drop_threshold_ms(last_interval_s):
     """Lateness on the audio clock beyond which a frame is not presented."""
     frame_ms = max(1.0, last_interval_s * 1000.0)
     return max(45.0, min(100.0, frame_ms * 1.25))
+
+
+PAUSE_EXACT_ENV = 'SYLC_PAUSE_EXACT'
+_PAUSE_GUARDS_MS = (0.0, 1000.0, 3000.0, 10000.0, 15000.0)
+
+
+def pause_exact_allowed(environ=None):
+    """Exact pause (lot 5); SYLC_PAUSE_EXACT=0 gives back the old pause."""
+    env = os.environ if environ is None else environ
+    return str(env.get(PAUSE_EXACT_ENV, '1')).strip() != '0'
 
 
 class HevcDecodeThread(QThread):
@@ -129,6 +140,9 @@ class HevcDecodeThread(QThread):
         # `half` n'affecte pas le split (les moities sont ce qu'elles sont);
         # l'upscale half-res = magnification du sampler du renderer.
         self._src, self._mode = source, mode
+        # A standalone LavfHevcSource returns container timestamps. Sequence
+        # readers already return movie time. All player consumers use movie time.
+        self._source_origin_ms = float(getattr(source, 'timeline_origin_ms', 0.0) or 0.0)
         self._inverted = bool(inverted) ^ bool(swap_eyes)
         self._paused = bool(start_paused)
         self._require_master_clock = bool(require_master_clock)
@@ -166,10 +180,64 @@ class HevcDecodeThread(QThread):
             return
         self._mode = mode
 
+    # ---- exact pause (export-range lot 5) ----------------------------------
+    # In pause a seek shows exactly the picture asked for, and the picture can
+    # be stepped forward / back. The requests are read ONLY in the pause branch
+    # of run(): playback never executes this code. SYLC_PAUSE_EXACT=0 gives
+    # back the old pause (a seek in pause repositions without a picture).
+    _pause_show = None          # ('at', ms) | ('step', n): the pending request
+    _pause_armed = False        # a pause gesture of the user (not a seek's own pause)
+    _pause_serving = False      # a request taken by run(), not served yet
+    _PAUSE_LOCK = threading.Lock()
+
+    def arm_pause_exact(self):
+        """The user is working in pause: seeks and steps show their picture.
+        The seek queue pauses the decoder around every seek made while
+        playing; without this those keep the old code (lot 5 review)."""
+        self._pause_armed = True
+
     def seek_to(self, ms):
+        if self._paused and self._pause_armed and pause_exact_allowed():
+            with self._PAUSE_LOCK:
+                self._pause_show = ('at', float(ms))
+            return
         self._seek_req = float(ms)
 
+    def step_frame(self, direction):
+        """In pause: show the next (+n) or the previous (-n) picture; steps
+        asked for before the last one was served add up."""
+        if not pause_exact_allowed() or not direction:
+            return
+        self._pause_armed = True
+        d = 1 if direction > 0 else -1
+        with self._PAUSE_LOCK:
+            cur = self._pause_show
+            n = cur[1] + d if (cur is not None and cur[0] == 'step') else d
+            self._pause_show = ('step', n)
+
+    def _take_pause_request(self, serve=False):
+        with self._PAUSE_LOCK:
+            req, self._pause_show = self._pause_show, None
+            if serve:
+                self._pause_serving = req is not None
+        return req
+
+    def _pause_served(self):
+        with self._PAUSE_LOCK:
+            self._pause_serving = False
+
+    def pause_busy(self):
+        """Whether a picture asked for in pause is still on its way: asked and
+        not taken, or taken and not shown (range bar, 2026-12-09)."""
+        with self._PAUSE_LOCK:
+            return self._pause_show is not None or self._pause_serving
+
     def set_paused(self, paused):
+        if not paused:
+            req = self._take_pause_request()
+            if req is not None and req[0] == 'at':
+                self._seek_req = req[1]         # asked for in pause, not served yet
+            self._pause_armed = False
         self._paused = bool(paused)
 
     def set_master_clock_required(self, required):
@@ -186,6 +254,95 @@ class HevcDecodeThread(QThread):
         self._av_sync_offset_ms = max(-1000.0, min(
             2000.0, self._av_sync_offset_ms + float(delta_s) * 1000.0))
         return self._av_sync_offset_ms / 1000.0
+
+    def _pause_frame_ms(self):
+        return float(getattr(self, '_pause_frame_est_ms', 0.0) or 1000.0 / 24.0)
+
+    def _pause_land(self, req, prefetched, ingest):
+        """Serve one pause request: decode to the picture asked for and show
+        it alone, with its own timestamp. Returns its pts, or None when nothing
+        was shown (first picture and 'back', end of stream and 'next')."""
+        kind, target = req
+        shown = self.last_emitted_pts_ms
+        frame = self._pause_frame_ms()
+        tol = 0.4 * frame
+        if kind == 'step' and target > 0:
+            out = None
+            for _ in range(int(target)):        # n pictures on, only the last shown
+                if self._stop or not self._paused:
+                    return None
+                if prefetched:
+                    nxt = prefetched.popleft()
+                else:
+                    nxt = self._read_next_pair()
+                    if nxt is None:
+                        break
+                    nxt = ingest(nxt)
+                if out is not None and nxt[2] > out[2]:
+                    self._pause_frame_est_ms = nxt[2] - out[2]
+                elif shown is not None and nxt[2] > shown:
+                    self._pause_frame_est_ms = nxt[2] - shown
+                out = nxt
+            if out is None or self._stop or not self._paused:
+                return None                     # end of the stream: nothing new
+            self._emit_paused(out)
+            return out[2]
+        if kind == 'step':
+            if shown is None or shown <= tol:
+                return None                     # already on the first picture
+            target = max(0.0, shown - (-int(target)) * frame)
+        kind = 'at'
+        limit = target + tol                    # at the picture asked for
+        for guard in _PAUSE_GUARDS_MS:
+            if self._stop or not self._paused:
+                return None
+            at = max(0.0, target - guard)
+            if not self._src.seek(at):
+                return None
+            prefetched.clear()
+            if self._stop or not self._paused:
+                return None
+            first = self._read_next_pair()
+            if first is None:
+                if at > 0.0 and guard != _PAUSE_GUARDS_MS[-1]:
+                    continue                    # past the last picture: further back
+                return None
+            first = ingest(first)
+            if first[2] > limit and at > 0.0 and guard != _PAUSE_GUARDS_MS[-1]:
+                continue                        # landed after it: further back
+            keep, cur, prev_pts = None, first, None
+            while cur is not None:
+                pending = self._pause_show
+                if self._stop or not self._paused or (pending and pending[0] == 'at'):
+                    return None
+                if prev_pts is not None and cur[2] > prev_pts:
+                    self._pause_frame_est_ms = cur[2] - prev_pts
+                prev_pts = cur[2]
+                if cur[2] <= limit:
+                    keep = cur
+                else:
+                    prefetched.appendleft(cur)  # the next picture, for later
+                    break
+                nxt = self._read_next_pair()
+                cur = ingest(nxt) if nxt is not None else None
+            if self._stop or not self._paused:
+                return None
+            if keep is None:
+                keep = prefetched.popleft() if prefetched else first
+            self._emit_paused(keep)
+            return keep[2]
+        return None
+
+    def _emit_paused(self, out):
+        left, right, pts_ms = out
+        if self._bounded_delivery:
+            self._presentation_pending = True
+            self._pending_since = time.perf_counter()
+        self.last_emitted_pts_ms = float(pts_ms)
+        self.frameYUVReady.emit(left, right)
+        self.frameYUVTimedReady.emit(left, right, float(pts_ms))
+        if pts_ms >= 0:
+            self.positionChanged.emit(pts_ms / 1000.0)     # the picture's own time
 
     def presentation_consumed(self):
         """Acknowledge the sole queued GUI presentation.
@@ -441,8 +598,8 @@ class HevcDecodeThread(QThread):
             ok, block = src.read_subtitle_block()
             if not ok or block is None:
                 break
-            self.pgsDataReady.emit(bytes(block['data']),
-                                   float(block['timestampMs']) / 1000.0)
+            movie_ms = float(block['timestampMs']) - self._source_origin_ms
+            self.pgsDataReady.emit(bytes(block['data']), movie_ms / 1000.0)
 
     def _read_next_pair(self):
         """Lit la prochaine paire (left, right, pts_ms) selon le mode courant, ou None
@@ -464,17 +621,19 @@ class HevcDecodeThread(QThread):
             left, right, pts_ms = out
             if self._inverted:
                 left, right = right, left
-            return left, right, pts_ms
-        out = self._src.read_frame()
-        if out is None:
-            return None
-        planes, pts_ms = out
-        if self._mode in ('sbs', 'tab'):
-            left, right = split_packed_stereo(planes, self._mode)
-            if self._inverted:
-                left, right = right, left
         else:
-            left = right = planes           # 2D: comme le MVC mono-vue
+            out = self._src.read_frame()
+            if out is None:
+                return None
+            planes, pts_ms = out
+            if self._mode in ('sbs', 'tab'):
+                left, right = split_packed_stereo(planes, self._mode)
+                if self._inverted:
+                    left, right = right, left
+            else:
+                left = right = planes
+        if pts_ms >= 0 and self._source_origin_ms:
+            pts_ms = max(0.0, pts_ms - self._source_origin_ms)
         return left, right, pts_ms
 
     def run(self):
@@ -587,6 +746,18 @@ class HevcDecodeThread(QThread):
                     # the audio. Dropping the anchor makes the first resumed
                     # frame re-anchor at the current wall time instead.
                     anchor_wall = None
+                    req = self._take_pause_request(serve=True) if self._pause_armed else None
+                    try:
+                        landed = (self._pause_land(req, prefetched, ingest_decoded)
+                                  if req is not None and pause_exact_allowed() else None)
+                    finally:
+                        self._pause_served()
+                    if landed is not None:
+                        anchor_pts, last_pts_ms = landed, None
+                        matte_handed_pts = None
+                        source_exhausted = source_failed = False
+                        if self._lookahead_scout is not None:
+                            self._lookahead_scout.reset()
                     time.sleep(0.01)
                     continue
                 # Audio-backed HEVC must not consume even one frame before mpv
@@ -719,6 +890,10 @@ class HevcDecodeThread(QThread):
                 # une frame decodee avant un seek ne part jamais.
                 if self._seek_req is not None or self._stop or self._paused:
                     self._pump_cancelled += 1
+                    if self._paused and self._seek_req is None and not self._stop:
+                        # Paused before it was shown: it stays the next picture
+                        # (a step forward must show it, not the one after).
+                        prefetched.appendleft(out)
                     continue
                 if _diag:
                     _te = time.perf_counter()

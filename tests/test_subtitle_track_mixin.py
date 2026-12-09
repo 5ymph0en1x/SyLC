@@ -184,6 +184,33 @@ def test_plain_track_population_enforces_visible_none_in_mpv():
     assert player.remembered == []
 
 
+def test_late_mpv_enumeration_preserves_native_pgs_and_duplicate_language_labels():
+    p = _Harness()
+    p.mvc_mode_active = True
+    p.mvc_decoder_thread = _NativeThread()
+    p._get_clpi_lang_map = lambda: {4608: 'eng', 4616: 'eng'}
+    p._on_subtitle_tracks_detected([{'trackNumber': pid, 'isPGS': True} for pid in (4608, 4616)])
+    p.change_subtitle_track(2)
+    p._fetch_subtitle_tracks(p._media_session_id)
+    assert p._active_streaming_track == p.mvc_decoder_thread.subtitle_tracks[-1] == 4616
+    assert p.controls_overlay.streaming_updates[-1][1]['name'] == 'English 2'
+    assert not p.controls_overlay.subtitle_updates
+
+
+def test_native_menu_adopts_an_existing_mpv_selection_by_bluray_pid():
+    from unittest.mock import Mock
+    p = _Harness()
+    p.mvc_mode_active = True
+    p.mvc_decoder_thread = _NativeThread()
+    p.controls_overlay.subtitle_track_combo = combo = Mock()
+    combo.findData.side_effect = lambda value: value
+    p._file_memory = {'subtitle_track_kind': 'mpv', 'subtitle_track': 9}
+    p.player.track_list = [{'type': 'sub', 'id': 9, 'src-id': 4616}]
+    p._on_subtitle_tracks_detected([{'trackNumber': pid, 'isPGS': True} for pid in (4608, 4616)])
+    combo.setCurrentIndex.assert_called_once_with(2)
+    assert p.mvc_decoder_thread.subtitle_tracks[-1] == 4616
+
+
 def test_streaming_track_population_disables_every_backend_when_none_shown():
     player = _Harness()
     native = _NativeThread()

@@ -65,14 +65,19 @@ struct FrameCB {
     float plane_scale;        // c3.x (offset 48)  per-sample scale before YUV->RGB (10-bit R16)
     int   yuv_matrix_sel;     // c3.y (offset 52)  0=BT.601 legacy, 1=BT.709, 2=BT.2020nc
     int   transfer_sel;       // c3.z (offset 56)  0=legacy, 1=PQ->scRGB abs, 2=PQ->tonemap SDR
-    float _pad1;              // c3.w (offset 60)
+    float tone_peak_nits;     // c3.w (offset 60)  source peak for PQ/HLG -> SDR; <=0 former curve
     int   hud_enabled;        // c4.x (offset 64)
     float hud_disparity;      // c4.y (offset 68) normalized eye-width; >0 = pop-out
     float hud_opacity;        // c4.z (offset 72)
-    float _pad2;              // c4.w (offset 76)
+    float overlay_white;      // c4.w (offset 76)  scRGB white of subtitles in the HDR outputs
     float hud_rect[4];        // c5   (offset 80)
+    int   range_mode;         // c6.x (offset 96)  0 = video range expanded as the standard says,
+                              //                   1 = the former decoding of SDR (SYLC_LIMITED_RANGE=0)
+    float display_peak_nits;  // c6.y (offset 100) HDR output: the display's peak; <=0 = absolute light
+    float hdr_gain;           // c6.z (offset 104) HDR output: brightness gain (<=0 = 1)
+    float _pad3;              // c6.w
 };
-static_assert(sizeof(FrameCB) == 96, "cbuffer must be 96 bytes");
+static_assert(sizeof(FrameCB) == 112, "cbuffer must be 112 bytes");
 
 // SyLC Cast pipeline: the Task-2 NV12-SBS packer + the Task-1 NVENC encoder, both
 // bound to the renderer's D3D11 device. Held by value (both are non-copyable, unique
@@ -139,6 +144,17 @@ struct NativeRenderer::Impl {
     // D3D11 immediate context simultaneously. Non-recursive: no locked public
     // method calls another locked public method (setup paths take no lock).
     std::mutex mtx;
+
+    // render_readback_rgba(): off-screen 8-bit target + its CPU copy, sized to
+    // the picture; created on first use, rebuilt when the picture size changes.
+    ComPtr<ID3D11Texture2D>        rb_tex;
+    ComPtr<ID3D11RenderTargetView> rb_rtv;
+    ComPtr<ID3D11Texture2D>        rb_staging;
+    uint32_t                       rb_w = 0, rb_h = 0;
+    ComPtr<ID3D11Texture2D>        rb16_tex;      // render_readback_scrgb (FP16)
+    ComPtr<ID3D11RenderTargetView> rb16_rtv;
+    ComPtr<ID3D11Texture2D>        rb16_staging;
+    uint32_t                       rb16_w = 0, rb16_h = 0;
 
     // Present timing (see NativeRenderer::PresentTiming). Guarded by mtx.
     NativeRenderer::PresentTiming timing;
@@ -570,6 +586,48 @@ void NativeRenderer::set_color_params(int yuv_matrix_sel, int transfer_sel) {
     impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
 }
 
+void NativeRenderer::set_tone_params(float peak_nits, float overlay_white) {
+    if (!impl_ || !impl_->cbuffer || !impl_->context) {
+        tone_peak_nits_ = peak_nits; overlay_white_ = overlay_white; return;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (tone_peak_nits_ == peak_nits && overlay_white_ == overlay_white &&
+        impl_->cb.tone_peak_nits == peak_nits && impl_->cb.overlay_white == overlay_white) {
+        return;
+    }
+    tone_peak_nits_ = peak_nits;
+    overlay_white_  = overlay_white;
+    impl_->cb.tone_peak_nits = peak_nits;
+    impl_->cb.overlay_white  = overlay_white;
+    impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+}
+
+void NativeRenderer::set_hdr_params(float display_peak_nits, float gain) {
+    if (!impl_ || !impl_->cbuffer || !impl_->context) {
+        display_peak_nits_ = display_peak_nits; hdr_gain_ = gain; return;
+    }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (display_peak_nits_ == display_peak_nits && hdr_gain_ == gain &&
+        impl_->cb.display_peak_nits == display_peak_nits && impl_->cb.hdr_gain == gain) {
+        return;
+    }
+    display_peak_nits_ = display_peak_nits;
+    hdr_gain_ = gain;
+    impl_->cb.display_peak_nits = display_peak_nits;
+    impl_->cb.hdr_gain = gain;
+    impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+}
+
+void NativeRenderer::set_range_mode(int mode) {
+    const int m = mode == 1 ? 1 : 0;
+    if (!impl_ || !impl_->cbuffer || !impl_->context) { range_mode_ = m; return; }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (range_mode_ == m && impl_->cb.range_mode == m) return;
+    range_mode_ = m;
+    impl_->cb.range_mode = m;
+    impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+}
+
 // C2: display-aspect override. It only affects the CPU-side viewport/letterbox math in
 // set_uniforms (framepack per-eye fit) and present (every main-window layout), not the
 // cbuffer, so there is no GPU write here — just a mutex-guarded store, mirroring how
@@ -695,6 +753,11 @@ void NativeRenderer::set_uniforms(int stereo_mode, int subtitle_enabled,
     // Same carry for the HDR10/PQ selectors (set_color_params mutates just these two).
     cb.yuv_matrix_sel   = yuv_matrix_sel_;
     cb.transfer_sel     = transfer_sel_;
+    cb.tone_peak_nits   = tone_peak_nits_;
+    cb.overlay_white    = overlay_white_;
+    cb.range_mode       = range_mode_;
+    cb.display_peak_nits = display_peak_nits_;
+    cb.hdr_gain          = hdr_gain_;
     // FramePack letterbox (and, with a picture scale, every layout's slot fit).
     apply_slot_geometry_locked(&cb);
     impl_->cb = cb;   // cache so set_plane_scale can re-upload with the rest intact
@@ -969,6 +1032,134 @@ bool NativeRenderer::present(uint32_t sync_interval) {
         if (SUCCEEDED(impl_->swapchain->GetLastPresentCount(&last_count)))
             tm.last_present_count = last_count;
     }
+    return true;
+}
+
+// The display path of present(), for a mono, unscaled picture, into an off-screen
+// target: full viewport, same pipeline state, same SRVs and sampler, the current
+// cbuffer (render_readback_rgba / render_readback_scrgb).
+template <class ImplT>  // deduced: Impl is private to NativeRenderer
+static void draw_offscreen(ImplT* impl, ID3D11DeviceContext* ctx,
+                           ID3D11RenderTargetView* rtv, uint32_t w, uint32_t h) {
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    const float black[4] = { 0.f, 0.f, 0.f, 1.f };
+    ctx->ClearRenderTargetView(rtv, black);
+    D3D11_VIEWPORT vp = {};
+    vp.Width = float(w); vp.Height = float(h); vp.MinDepth = 0.f; vp.MaxDepth = 1.f;
+    ctx->RSSetViewports(1, &vp);
+    ctx->RSSetState(impl->raster.Get());
+    const UINT stride = 16, offset = 0;
+    ID3D11Buffer* vb = impl->vbuffer.Get();
+    ctx->IASetInputLayout(impl->input_layout.Get());
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->VSSetShader(impl->vs.Get(), nullptr, 0);
+    ctx->PSSetShader(impl->ps.Get(), nullptr, 0);
+    ctx->UpdateSubresource(impl->cbuffer.Get(), 0, nullptr, &impl->cb, 0, 0);
+    ID3D11Buffer* cb = impl->cbuffer.Get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView* srvs[kNumTex];
+    ID3D11SamplerState*       samps[kNumTex];
+    for (int i = 0; i < kNumTex; ++i) {
+        srvs[i] = impl->srv[i].Get();
+        samps[i] = impl->sampler.Get();
+    }
+    ctx->PSSetShaderResources(0, kNumTex, srvs);
+    ctx->PSSetSamplers(0, kNumTex, samps);
+    ctx->Draw(4, 0);
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);   // the next present() rebinds its own
+}
+
+bool NativeRenderer::render_readback_rgba(std::vector<uint8_t>& out, uint32_t& w,
+                                          uint32_t& h, std::string& err) {
+    if (!impl_ || !impl_->device || !impl_->context) { err = "before initialize"; return false; }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!has_frame_ || !pipeline_ready_ || !impl_->srv[1]) { err = "no picture uploaded"; return false; }
+    w = impl_->tex_w[1];
+    h = impl_->tex_h[1];
+    if (!w || !h) { err = "empty picture"; return false; }
+    ID3D11Device* dev = impl_->device.Get();
+    ID3D11DeviceContext* ctx = impl_->context.Get();
+    if (!impl_->rb_tex || impl_->rb_w != w || impl_->rb_h != h) {
+        impl_->rb_tex.Reset(); impl_->rb_rtv.Reset(); impl_->rb_staging.Reset();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;     // the SDR swap chain's format
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        HRESULT hr = dev->CreateTexture2D(&td, nullptr, &impl_->rb_tex);
+        if (SUCCEEDED(hr)) hr = dev->CreateRenderTargetView(impl_->rb_tex.Get(), nullptr, &impl_->rb_rtv);
+        if (SUCCEEDED(hr)) {
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            hr = dev->CreateTexture2D(&td, nullptr, &impl_->rb_staging);
+        }
+        if (FAILED(hr)) {
+            impl_->rb_tex.Reset(); impl_->rb_rtv.Reset(); impl_->rb_staging.Reset();
+            err = d3d_error("readback target", hr, dev);
+            return false;
+        }
+        impl_->rb_w = w; impl_->rb_h = h;
+    }
+
+    draw_offscreen(impl_, ctx, impl_->rb_rtv.Get(), w, h);
+    ctx->CopyResource(impl_->rb_staging.Get(), impl_->rb_tex.Get());
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    const HRESULT hr = ctx->Map(impl_->rb_staging.Get(), 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) { err = d3d_error("readback Map", hr, dev); return false; }
+    out.resize(size_t(w) * h * 4);
+    for (uint32_t row = 0; row < h; ++row)
+        std::memcpy(out.data() + size_t(row) * w * 4,
+                    static_cast<const uint8_t*>(m.pData) + size_t(row) * m.RowPitch, size_t(w) * 4);
+    ctx->Unmap(impl_->rb_staging.Get(), 0);
+    return true;
+}
+
+bool NativeRenderer::render_readback_scrgb(std::vector<uint16_t>& out, uint32_t& w,
+                                           uint32_t& h, std::string& err) {
+    if (!impl_ || !impl_->device || !impl_->context) { err = "before initialize"; return false; }
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!has_frame_ || !pipeline_ready_ || !impl_->srv[1]) { err = "no picture uploaded"; return false; }
+    w = impl_->tex_w[1];
+    h = impl_->tex_h[1];
+    if (!w || !h) { err = "empty picture"; return false; }
+    ID3D11Device* dev = impl_->device.Get();
+    ID3D11DeviceContext* ctx = impl_->context.Get();
+    if (!impl_->rb16_tex || impl_->rb16_w != w || impl_->rb16_h != h) {
+        impl_->rb16_tex.Reset(); impl_->rb16_rtv.Reset(); impl_->rb16_staging.Reset();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;  // the HDR swap chain's format
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        HRESULT hr = dev->CreateTexture2D(&td, nullptr, &impl_->rb16_tex);
+        if (SUCCEEDED(hr)) hr = dev->CreateRenderTargetView(impl_->rb16_tex.Get(), nullptr, &impl_->rb16_rtv);
+        if (SUCCEEDED(hr)) {
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            hr = dev->CreateTexture2D(&td, nullptr, &impl_->rb16_staging);
+        }
+        if (FAILED(hr)) {
+            impl_->rb16_tex.Reset(); impl_->rb16_rtv.Reset(); impl_->rb16_staging.Reset();
+            err = d3d_error("scRGB readback target", hr, dev);
+            return false;
+        }
+        impl_->rb16_w = w; impl_->rb16_h = h;
+    }
+    draw_offscreen(impl_, ctx, impl_->rb16_rtv.Get(), w, h);
+    ctx->CopyResource(impl_->rb16_staging.Get(), impl_->rb16_tex.Get());
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    const HRESULT hr = ctx->Map(impl_->rb16_staging.Get(), 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) { err = d3d_error("scRGB readback Map", hr, dev); return false; }
+    out.resize(size_t(w) * h * 4);
+    for (uint32_t row = 0; row < h; ++row)
+        std::memcpy(out.data() + size_t(row) * w * 4,
+                    static_cast<const uint8_t*>(m.pData) + size_t(row) * m.RowPitch, size_t(w) * 8);
+    ctx->Unmap(impl_->rb16_staging.Get(), 0);
     return true;
 }
 

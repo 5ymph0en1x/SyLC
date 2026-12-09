@@ -83,3 +83,21 @@ if __name__ == '__main__':
     suite = unittest.TestSuite(unittest.FunctionTestCase(test) for test in tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)
+
+
+def test_the_transfer_of_any_video_codec_is_recorded():
+    # HDR export lot 2 (review): a side-by-side H.264 PQ file is HDR too
+    probe = SimpleNamespace(stdout=json.dumps({
+        'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'width': 3840,
+                     'height': 1080, 'avg_frame_rate': '24/1', 'color_transfer': 'smpte2084'}],
+        'format': {'duration': '10.0'},
+    }))
+    with (
+        patch.object(analyzer, '_resolve_external_tool', return_value='ffprobe'),
+        patch.object(analyzer, '_check_ffmpeg_runtime', return_value=None),
+        patch.object(analyzer, '_probe_mvc_extension', return_value=False),
+        patch.object(analyzer.subprocess, 'run', return_value=probe),
+    ):
+        result = analyzer.Video3DAnalyzer.analyze_file('sbs.mkv')
+    assert result['hevc_transfer'] is None
+    assert result['video_transfer'] == 'smpte2084'

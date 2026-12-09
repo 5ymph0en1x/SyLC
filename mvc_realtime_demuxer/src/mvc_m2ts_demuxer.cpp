@@ -1,4 +1,5 @@
 #include "mvc_m2ts_demuxer.h"
+#include "end_of_sequence.h"
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -438,6 +439,20 @@ bool MVCM2TSDemuxer::readNextFramePair(FramePair& framePair) {
         pendingFrame_.hasData = false;
     }
 
+    // Hand the assembled access unit out - RAW PASS-THROUGH
+    // V7b FIX: Do NOT modify the stream. Pass raw Annex B exactly as demuxed.
+    // Removing/replacing inline SPS/PPS caused corruption (NAL type 24) and black screen.
+    auto handOut = [&]() {
+        framePair.baseData = std::move(currentFrame_.baseView);
+        framePair.dependentData = std::move(currentFrame_.dependentView);
+
+        framePair.timestamp = ptsToMs(currentFrame_.pts);
+        framePair.isKeyframe = currentFrame_.isKeyframe;
+
+        // Reset prefix flag after returning this frame
+        pendingFrame_.alreadyPrefixed = false;
+    };
+
     // Read TS packets until we have a complete frame
     M2TSReader::TSPacket packet;
     // A malformed or misclassified dual-PID source must not make one call scan
@@ -471,18 +486,34 @@ bool MVCM2TSDemuxer::readNextFramePair(FramePair& framePair) {
 
         // Check if frame is complete
         if (isFrameComplete()) {
-            // Output the frame - RAW PASS-THROUGH
-            // V7b FIX: Do NOT modify the stream. Pass raw Annex B exactly as demuxed.
-            // Removing/replacing inline SPS/PPS caused corruption (NAL type 24) and black screen.
-            framePair.baseData = std::move(currentFrame_.baseView);
-            framePair.dependentData = std::move(currentFrame_.dependentView);
-            
-            framePair.timestamp = ptsToMs(currentFrame_.pts);
-            framePair.isKeyframe = currentFrame_.isKeyframe;
+            handOut();
+            return true;
+        }
+    }
 
-            // Reset prefix flag after returning this frame
-            pendingFrame_.alreadyPrefixed = false;
-
+    // End of the file. A transport stream marks the START of a PES packet only, and an
+    // access unit is known to be complete when the next one begins: at the end of a file
+    // neither ever comes, so the PES packet in progress stayed in its buffer and the
+    // access unit before it stayed in hand -- the last two pictures of every clip (in
+    // decoding order) never left the demuxer. Here the end of the file plays the part of
+    // the missing start: first for the PES packet in progress on each video PID, exactly
+    // as a next packet would (one at a time, an access unit may complete at each), then
+    // for the access unit left in hand. Nothing is in progress after that, so the reads
+    // that follow find nothing and fail as before.
+    if (!abortRequested_.load(std::memory_order_relaxed) && reader_->atEndOfFile()) {
+        for (uint16_t pid : {videoInfo_.baseVideoPid, videoInfo_.mvcVideoPid}) {
+            if (pid == 0) continue;
+            M2TSReader::TSPacket endOfStream{};
+            endOfStream.pid = pid;
+            endOfStream.payloadUnitStartIndicator = true;   // no payload: nothing starts
+            processVideoPacket(endOfStream);
+            if (isFrameComplete()) {
+                handOut();
+                return true;
+            }
+        }
+        if (finishFrameAtEndOfFile()) {
+            handOut();
             return true;
         }
     }
@@ -944,6 +975,46 @@ void MVCM2TSDemuxer::extractCodecPrivate(const std::vector<uint8_t>& nalData) {
         }
         i++;
     }
+}
+
+// The access unit in hand when the file has ended and no PES packet is in progress: no
+// next access unit will come to close it, it is the last one. With two video PIDs it is
+// paired across them as at any access-unit boundary (see processVideoPacket), except
+// that a view whose other half has not come cannot wait for it any longer: it is not
+// handed out, as a half never is.
+// It is handed out without the end-of-sequence unit that ends the stream (see
+// dropClosingEndOfSequence).
+bool MVCM2TSDemuxer::finishFrameAtEndOfFile() {
+    if (currentFrame_.baseView.empty() && currentFrame_.dependentView.empty()) {
+        return false;
+    }
+
+    const bool isDualPID = (videoInfo_.baseVideoPid != 0 && videoInfo_.mvcVideoPid != 0);
+    if (isDualPID) {
+        if (!currentFrame_.hasBasePidData && currentFrame_.hasMvcPidData) {
+            auto it = h264Buffer_.find(currentFrame_.pts);
+            if (it == h264Buffer_.end()) return false;
+            std::vector<uint8_t> combined = std::move(it->second);
+            combined.insert(combined.end(), currentFrame_.baseView.begin(), currentFrame_.baseView.end());
+            currentFrame_.baseView = std::move(combined);
+            currentFrame_.hasBasePidData = true;
+            h264Buffer_.erase(it);
+        } else if (currentFrame_.hasBasePidData && !currentFrame_.hasMvcPidData) {
+            auto it = mvcBuffer_.find(currentFrame_.pts);
+            if (it == mvcBuffer_.end()) return false;
+            currentFrame_.dependentView = std::move(it->second);
+            currentFrame_.hasMvcPidData = true;
+            mvcBuffer_.erase(it);
+        }
+    }
+
+    dropClosingEndOfSequence(currentFrame_.baseView);
+    dropClosingEndOfSequence(currentFrame_.dependentView);
+    if (currentFrame_.baseView.empty()) {
+        return false;
+    }
+    currentFrame_.isComplete = true;
+    return true;
 }
 
 bool MVCM2TSDemuxer::isFrameComplete() const {

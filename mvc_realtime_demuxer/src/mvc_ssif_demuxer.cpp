@@ -1,4 +1,5 @@
 #include "mvc_ssif_demuxer.h"
+#include "end_of_sequence.h"
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -600,6 +601,32 @@ void MVCSSIFDemuxer::pushPendingDependentFrame() {
     }
 }
 
+// A transport stream marks the START of a PES packet only: a packet is known to be
+// complete when the next one of the same PID begins. The packet in progress when the
+// file ends is complete too, and nothing will ever say so -- so the last access unit of
+// each view (in decoding order) never left the demuxer: one picture lost at the end of
+// every clip. Called when the reader reports the end of its file (M2TSReader::
+// atEndOfFile), this hands that packet over exactly as the start of a next one would.
+// It does nothing when no packet is in progress, so a reader that stays at the end of
+// its file may call it on every read.
+// The access unit it closes is the last of the file: it is handed out without the
+// end-of-sequence unit that ends each view's stream (see dropClosingEndOfSequence).
+void MVCSSIFDemuxer::finishPesAtEndOfFile(uint16_t pid, bool isBase) {
+    M2TSReader::TSPacket endOfStream{};
+    endOfStream.pid = pid;
+    endOfStream.payloadUnitStartIndicator = true;   // no payload: nothing starts
+    processVideoPacket(endOfStream, isBase);
+    auto& pending = isBase ? pendingBase_ : pendingDependent_;
+    if (pending.hasData) {
+        dropClosingEndOfSequence(pending.baseView);
+    }
+    if (isBase) {
+        pushPendingBaseFrame();
+    } else {
+        pushPendingDependentFrame();
+    }
+}
+
 bool MVCSSIFDemuxer::readNextFramePairStreaming(FramePair& framePair) {
     // STREAMING MODE: Read from interleaved SSIF file (fallback when the separate
     // dependent .m2ts is unavailable). Both PIDs arrive interleaved; buffer + match by PTS.
@@ -714,6 +741,17 @@ bool MVCSSIFDemuxer::readNextFramePairStreaming(FramePair& framePair) {
         }
     }
 
+    // End of the file: the last PES packet of each view is complete (see
+    // finishPesAtEndOfFile). The pair it closes is the last one of the clip.
+    if (!readSuccess && ssifReader_->atEndOfFile()) {
+        finishPesAtEndOfFile(basePid, true);
+        finishPesAtEndOfFile(mvcPid, false);
+        if (tryMatchFramePair(framePair, /*allowDropBase=*/false)) {
+            _logslow("eof-pair");
+            return true;
+        }
+    }
+
     if (!readSuccess) {
         sawEof_ = true;
         fprintf(stderr, "[SSIF-BUFFER] EOF reached: baseBuffer=%zu, depBuffer=%zu\n",
@@ -798,6 +836,8 @@ bool MVCSSIFDemuxer::readNextFramePairDualFile(FramePair& framePair) {
                 }
             } else {
                 baseEof = true;
+                // The base file ended: its last PES packet is complete.
+                if (baseReader_->atEndOfFile()) finishPesAtEndOfFile(basePid, true);
             }
         }
 
@@ -811,6 +851,8 @@ bool MVCSSIFDemuxer::readNextFramePairDualFile(FramePair& framePair) {
                 }
             } else {
                 depEof = true;
+                // The dependent file ended: its last PES packet is complete.
+                if (dependentReader_->atEndOfFile()) finishPesAtEndOfFile(mvcPid, false);
             }
         }
 

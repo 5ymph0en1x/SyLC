@@ -27,9 +27,7 @@ class PlayerMemoryMixin:
         return store
 
     def _memory_key_path(self):
-        """The stable identity of the current media: for a file living on a
-        mounted ISO, the ISO itself — mount letters change between sessions
-        (D: today, E: tomorrow) and must not fragment the memory."""
+        """Use the ISO path, the optical disc and clip, or the local file path."""
         path = getattr(self, 'current_file_path', None)
         if not path:
             return None
@@ -42,8 +40,12 @@ class PlayerMemoryMixin:
                 letter = str(m[1] or '').rstrip('\\').rstrip(':')[:1].upper()
                 if letter and drive == letter:
                     return m[0]
+            if os.name == 'nt':
+                from sylc.disc_archiver import optical_playback_key
+                return optical_playback_key(path)
         except Exception:
-            pass
+            logger.debug('[FILE-MEMORY] Media identity unavailable', exc_info=True)
+            return None
         return path
 
     def _recall_for_file(self):
@@ -52,8 +54,9 @@ class PlayerMemoryMixin:
         self._file_memory = {}
         self._file_memory_applied = set()
         self._file_memory_last_pos_save = 0.0
+        self._file_memory_key = None
         try:
-            path = self._memory_key_path()
+            path = self._file_memory_key = self._memory_key_path()
             if path:
                 self._file_memory = self._playback_memory_store().recall(path)
                 if self._file_memory:
@@ -65,10 +68,8 @@ class PlayerMemoryMixin:
     def _remember_for_file(self, **fields):
         """Persist per-file fields for the current media. Never raises."""
         try:
-            path = self._memory_key_path()
-            if not path:
+            if not self.current_file_path:
                 return
-            self._playback_memory_store().remember(path, **fields)
             mem = getattr(self, '_file_memory', None)
             if isinstance(mem, dict):
                 for name, value in fields.items():
@@ -76,6 +77,9 @@ class PlayerMemoryMixin:
                         mem.pop(name, None)
                     else:
                         mem[name] = value
+            path = getattr(self, '_file_memory_key', None)
+            if path:
+                self._playback_memory_store().remember(path, **fields)
         except Exception:
             logger.exception("[FILE-MEMORY] remember failed (ignored)")
 

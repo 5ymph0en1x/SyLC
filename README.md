@@ -9,7 +9,7 @@
 
 *Stereoscopic 3D Blu-ray (MVC) playback, decoded from scratch, rendered in native HDR — given to the community, no strings attached.*
 
-![Version](https://img.shields.io/badge/version-5.5.1-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-5.5.2-1f6feb?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-free%20%26%20open--source-2ea44f?style=for-the-badge)
@@ -160,6 +160,7 @@ Months of work hide inside a few one-line fixes. A taste:
 - **The 4K film that converted faster than the 1080p one.** A 4K HEVC master hit 24 depth maps per second; the *same film* in 1080p H.264 managed 19.5. Same inference grid, same engine — and the 1080p file's GPU inference was measured **2.3× faster** (9 ms vs 21 ms). A component that is faster inside a system that is slower is never a throughput problem; it is a *phase* problem. The depth engine turned out to be idle-waiting 45 % of every cycle: the readback copy it needs was being issued but **not submitted** — a 1080p frame carries so little GPU work that the driver never accumulated enough to flush its command buffer on its own, so the copy was still unreadable a whole frame later, no work was handed to the engine at all, and it lost 41.7 ms. On the 4K path the heavy per-frame work flushed it implicitly, which is precisely why the *harder* file never missed. One `Flush()` after the copy: stalled hand-offs went from 436 in 1991 to **1**, and the cycle locked to 41.7 ms.
 - **The cut that tore one frame, every time.** Every shot change produced a single wavy, "gravitational-lensing" frame. The cut *detection* was never at fault — it is reliable — and every piece of temporal state (flow, plate, EMA, history) was correctly re-primed. The culprit was the **advisory** that carries the news: it was refreshed by a **10 Hz** timer while frames present at **24 fps**, so it stayed frozen for up to 100 ms. On the first frame of a new shot it still read "a cut is coming in +δ ms" — so the renderer re-opened up to 55 % of the disparity budget and kept filling disocclusions from a background plate made entirely of *the previous shot's* pixels. Dead-reckoning the advisory against its own age puts the deadline back where it belongs.
 - **The seek that cost a second of depth.** Every seek deliberately bounced the adaptive selection back through the square inference grid so the new position could re-earn its verdict. Sound in principle — a film really can switch between Scope and IMAX reels — but on a natively wide master the selection comes from the **coded frame dimensions**, and those belong to the file, not to the position: no seek can invalidate them. The detour was protecting nothing, and charging ~1-3 s of flat-then-square-then-flat depth and two full temporal re-primes for it. Now only a selection derived from an encoded matte still takes the safe route.
+- **The handle that ended the film.** Dragging the range's OUT to the very end of a 3D disc asked the decoder, in pause, for the last picture the disc announces. The disc's stream ends just short of that time: the decoder met the end of the stream first and closed the film, and the Export button waited in grey for a picture that could no longer come. In pause, the end of the stream now keeps the last picture on screen.
 - **The picture that stopped while everything stayed healthy.** The image froze, the audio played on, both windows froze together — and every diagnostic in the log looked fine. It cost two evenings, most of them spent dissecting the depth engine, which turned out to be the *victim*. The blind spot was a single refusal that moved no counter: when the depth worker has not yet taken the previous frame, the service declines the next one and returns silently. So a stalled worker (renderer locked out) and a stalled renderer (worker starving) wrote **byte-identical logs** — every hypothesis built on those counters was unfalsifiable. Two counters split them apart in one reproduction, and the answer was somewhere else entirely: HEVC delivery is a **one-token credit**. The decoder marks a single presentation pending, emits, and waits for the GUI to acknowledge before emitting again. One acknowledgement out of 361 never came back. Over the following 26 seconds the decoder produced 582 frames and dropped **576** of them, while decode, audio and the cut scout all ran at full cadence. A token held past one second is now reclaimed — a permanent freeze becomes a one-second hiccup — and every reclaim is counted and logged, because a guard that hides the defect it works around is worse than the defect. One honest footnote on that deadline: the freeze run showed a healthy round-trip peaking at 276 ms, but a later 4K Scope run peaked at **557 ms** with every credit returned, so one second sits 1.8× above the worst legitimate delay observed rather than the comfortable multiple the first figure implied.
 
 This is the kind of work that doesn't show up in a feature list — but it's the difference between "plays MVC" and *plays MVC correctly, every frame, on every disc.*
@@ -171,7 +172,7 @@ This is the kind of work that doesn't show up in a feature list — but it's the
 - **3D MVC playback** — H.264 Stereo High (profile 128), both views decoded in-house.
 - **All H.264 through edge264** — MVC, plain 2D, and **Full-SBS (FSBS)** all decode in-house; **mpv is only a fallback** for non-H.264 codecs or if edge264 can't handle a stream.
 - **Full-SBS (FSBS) 3D** — one H.264 stream carrying both eyes is detected, split, and frame-packed (each eye **letterboxed, not stretched**); a contextual on-screen badge confirms the detected format.
-- **Native C++ Direct3D 11 rendering** with **HDR (PQ)** preservation and high-quality scaling — the sole render path (the legacy Qt/RHI engine was removed in 4.1.0).
+- **Native C++ Direct3D 11 rendering** with **HDR (PQ and HLG)** preservation and high-quality scaling — the sole render path (the legacy Qt/RHI engine was removed in 4.1.0). **5.5.2 shows HDR in HDR, at last:** the player used to misread Windows' answer and took every display for SDR; it now reads the HDR state of the screen the window is on. An HDR film's highlights are folded into what the panel can really do (ITU-R BT.2390) instead of being cut, and the Picture format menu gains an **HDR brightness**: *As mastered* for a dark room, *Brighter*, or *Like the desktop* (the default), the film at the brightness you gave the Windows desktop. On an SDR display, an HDR film is converted with the same BT.2390 curve, and SDR colours are now decoded exactly as the standard says (video range, BT.709 for HD).
 - **2D→3D AI synthesis** — turn a flat film into stereo 3D in real time. A
   bundled **Depth Anything V3** model estimates depth from the frames being
   played and the renderer synthesizes the second eye from it, with temporal
@@ -227,6 +228,22 @@ This is the kind of work that doesn't show up in a feature list — but it's the
   in 5.5.0, once a seek or a pause had interrupted the picture, a 23.976 Hz
   frame-packed output was given 23 pictures a second and skipped three frames
   every three seconds. Every frame is shown again.
+- **Export to Apple spatial video (MV-HEVC)** — a two-view `.mov` for Apple
+  Vision Pro, from a 3D Blu-ray (MVC), a full side-by-side or
+  top-bottom file, an MV-HEVC file (copied when it can be) or a film being
+  converted live in 2D→3D. **5.5.2 exports a part of the film:** *Export a
+  range…* opens a bar above the timeline. Drag its handles or press `I` / `O`:
+  each mark takes the very picture on screen, so what you see is what you get.
+  *Direct copy* cuts an MV-HEVC file without re-encoding (the handles snap to
+  its cut points); *Quality* and *Fast* re-encode the exact range, Blu-ray
+  playlists included. **And HDR stays HDR:** an HDR source (PQ or HLG) is
+  re-encoded in two-view 10-bit HEVC by NVIDIA's own encoder (it needs a GPU
+  that encodes two-view HEVC in 10 bits; elsewhere HDR is kept by the direct
+  copy only), or converted to SDR by the very function the screen uses.
+
+  <p align="center"><img src="assets/range_bar.png" alt="The range bar above the timeline: IN, OUT, duration, Quality | Fast, HDR | SDR, Export" width="900" /></p>
+  <p align="center"><img src="assets/hdr_menus.png" alt="The export menu with Keep HDR / Convert to SDR and Export a range, and the HDR brightness menu" width="560" /></p>
+
 - **Picture format for anamorphic lenses** *(5.5)* — independent horizontal and
   vertical scaling of the picture, on every output (2D, frame packing, SBS,
   Top-Bottom, Dual Projector, Glasses). Pick the **film format** (1.85 … 2.55)
@@ -258,6 +275,10 @@ This is the kind of work that doesn't show up in a feature list — but it's the
 | `Space` | Play / Pause |
 | `Esc` | Exit fullscreen |
 | `]` / `[` | Delay / advance the video for A/V sync (±50 ms) |
+| `I` / `O` | *Range bar open:* set IN / OUT on the picture shown |
+| `←` / `→` | *Range bar open:* move the last mark by a picture (`Shift`: a second; *Direct copy*: a cut point) |
+| `Enter` | *Range bar open:* export the range |
+| `Esc` | *Range bar open:* close the bar |
 
 ---
 
@@ -265,7 +286,7 @@ This is the kind of work that doesn't show up in a feature list — but it's the
 
 | Flavor | Asset | Notes |
 |---|---|---|
-| **Portable folder** | `SyLC_3D_Player_v5.5.1-portable_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
+| **Portable folder** | `SyLC_3D_Player_v5.5.2-portable_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
 
 Everything needed to play video — decoder, demuxer, audio, codecs, Python
 runtime — is bundled.
@@ -294,7 +315,7 @@ The Windows module requires **AVX2**. edge264 contains baseline, x86-64-v2 and
 x86-64-v3 implementations and dispatches to the best supported one at runtime. Its
 SIMD hot loop therefore runs natively on Zen 2/Z2 A and other supported AVX2 CPUs:
 real silicon, no translation layer.
-*(The ARM64/NEON port lives in the codebase, but **5.5.1 ships Windows x64 only**.)*
+*(The ARM64/NEON port lives in the codebase, but **5.5.2 ships Windows x64 only**.)*
 
 ---
 
@@ -315,7 +336,7 @@ Ryzen Z2 A / low-power Zen 2 qualification and tuning:
 ## Get started
 
 1. Download the asset for your platform from **Releases**.
-2. Unzip `SyLC_3D_Player_v5.5.1_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
+2. Unzip `SyLC_3D_Player_v5.5.2-portable_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
 3. For **2D→3D AI conversion**: open the **2D→3D menu → Depth models…** and pick
    a pack. Start with **Small** (960 MB) — every preset works on it. Skip this
    if you only play 3D content; nothing else needs it. On an NVIDIA card, the
@@ -344,15 +365,15 @@ cd ..
 scripts\build\build_exe_v530.bat
 ```
 
-`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.1** —
-the `v530` in its name is historical, the script stamps `--file-version=5.5.1`
+`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.2** —
+the `v530` in its name is historical, the script stamps `--file-version=5.5.2`
 and is the only script kept in step with the release. It produces a one-folder
 standalone build that bundles `onnxruntime.dll`,
 `DirectML.dll`, `models/MANIFEST.json` and `models/MATTE_MANIFEST.json` — the
 inference runtime and the two download manifests, but no model weights and no
 human-matte runtime.
 
-The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.1 release**. It is
+The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.2 release**. It is
 still stamped 5.0.0 and bundles none of the three files above, so a binary built
 from it reports `models/MANIFEST.json is missing from this install` and cannot
 do AI conversion at all. That is why the release ships one asset, the portable

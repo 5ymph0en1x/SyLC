@@ -117,8 +117,10 @@ completion payload and the UI warns when a file came back video-only.
 Windows-only; ctypes + PySide6.
 """
 import collections
+import errno
 import json
 import logging
+import math
 import os
 import shutil
 import struct
@@ -132,6 +134,11 @@ import numpy as np
 
 from PySide6.QtCore import QThread, Signal
 
+from sylc.export_range import (SEEK_GUARDS_S, ExportRange, RangeGate, TimedFrameReader,
+                               TimeOrigin, cfr_slots, probe_audio_start,
+                               ffmpeg_passthrough_args, probe_time_origin,
+                               seek_allowed, seek_enabled, tolerance_s,
+                               TimeJump, missing_slots, seek_start_allowed)
 from sylc.stereo_eye_order import UNKNOWN, effective_view_swap, normalise_eye_order
 
 logger = logging.getLogger(__name__)
@@ -215,6 +222,9 @@ _ALIAS = {'709': 'bt709', '601': 'smpte170m', 'bt601': 'smpte170m',
           'unspecified': None, 'reserved': None, 'n/a': None, '': None, None: None}
 
 
+_SPACE_PRIMARIES = {'bt2020nc': 'bt2020', 'bt2020c': 'bt2020', 'bt709': 'bt709', '709': 'bt709'}
+
+
 def _map_prim(v):
     v = _ALIAS.get(v, v)
     return v if v in _X265_PRIM else 'bt709'
@@ -230,8 +240,41 @@ def _map_matrix(v):
     return v if v in _X265_MATRIX else 'bt709'
 
 
+def _stream_rate(stream):
+    """Pictures per second of an ffprobe video stream, 0.0 when it has none."""
+    for key in ('avg_frame_rate', 'r_frame_rate'):
+        try:
+            n, d = str(stream.get(key) or '').split('/')
+            n, d = float(n), float(d)
+        except (TypeError, ValueError):
+            continue
+        if n > 0.0 and d > 0.0:
+            return n / d
+    return 0.0
+
+
+def _pick_video_stream(streams):
+    """Rank, among the video streams ffprobe lists, of the one that is the
+    film: the first that is not an attached picture, has a size and a rate a
+    film can have. Falls back to the first, which is what was always read.
+
+    The first video stream is not always the film. In a 3D Blu-ray .ssif it
+    can be the MVC dependent view, which ffprobe cannot describe (0x0,
+    r_frame_rate 90000/1): x265 was then run at 90000 pictures per second and
+    the export failed its validation after the whole encode."""
+    for rank, st in enumerate(streams or ()):
+        if int((st.get('disposition') or {}).get('attached_pic') or 0) == 1:
+            continue
+        if int(st.get('width') or 0) <= 0 or int(st.get('height') or 0) <= 0:
+            continue
+        if 1.0 <= _stream_rate(st) <= 1000.0:
+            return rank
+    return 0
+
+
 def probe_metadata(path):
-    """ffprobe the first video + audio stream. Returns a dict with the packed-
+    """ffprobe the film's video stream (see _pick_video_stream) + the first
+    audio stream. Returns a dict with the packed-
     canvas geometry-agnostic facts (per-view derivation is the adapter's job):
     width/height (as stored), pix_fmt, fps_str/fps_float, colour tokens (x265),
     the RAW source transfer/primaries (HDR policy needs the untranslated
@@ -244,11 +287,13 @@ def probe_metadata(path):
     ('adapter frame size 0 != 0') instead of naming the real cause."""
     exe = _ffprobe_path()
     v = subprocess.run(
-        [exe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-         'stream=width,height,pix_fmt,r_frame_rate,avg_frame_rate,'
+        [exe, '-v', 'error', '-select_streams', 'v', '-show_entries',
+         'stream=codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,'
          'color_primaries,color_transfer,color_space,color_range,nb_frames,duration:'
+         'stream_disposition=attached_pic:'
          'stream_tags=DURATION,DURATION-eng,NUMBER_OF_FRAMES,NUMBER_OF_FRAMES-eng:'
-         'format=duration',
+         'stream_side_data:'
+         'format=duration,format_name',
          '-of', 'json', path], capture_output=True, text=True,
          creationflags=_NO_WINDOW)
     if v.returncode != 0:
@@ -262,15 +307,25 @@ def probe_metadata(path):
     streams = video_probe.get('streams') or []
     if not streams:
         raise RuntimeError(f'no video stream found in {os.path.basename(path)}')
-    st = streams[0]
+    video_stream = _pick_video_stream(streams)
+    if video_stream:
+        logger.info('[EXPORT] probe: video stream %d of %s is the film '
+                    '(the first has no usable size or rate)',
+                    video_stream, os.path.basename(path))
+    st = streams[video_stream]
     fmt = video_probe.get('format') or {}
     tags = st.get('tags') or {}
     a = subprocess.run(
         [exe, '-v', 'error', '-select_streams', 'a:0', '-show_entries',
-         'stream=codec_name', '-of', 'json', path],
+         'stream=codec_name,channels,channel_layout', '-of', 'json', path],
         capture_output=True, text=True, creationflags=_NO_WINDOW)
     ast = (json.loads(a.stdout or '{}').get('streams') or [{}])
     audio_codec = ast[0].get('codec_name') if ast else None
+    try:
+        audio_channels = int(ast[0].get('channels') or 0) if ast else 0
+    except (TypeError, ValueError):
+        audio_channels = 0
+    audio_layout = (ast[0].get('channel_layout') or '').strip().lower() if ast else ''
 
     def _rate(s):
         try:
@@ -328,23 +383,162 @@ def probe_metadata(path):
         st.get('nb_frames'),
         tags.get('NUMBER_OF_FRAMES'),
         tags.get('NUMBER_OF_FRAMES-eng'))
+    hdr = _hdr_side_data(st.get('side_data_list'))
+    src_transfer = (st.get('color_transfer') or '').strip().lower()
+    if src_transfer in _HDR_TRANSFERS and (hdr['mastering'] is None or hdr['max_cll'] is None):
+        # Matroska and raw streams carry them in the first picture's SEI.
+        first = _first_picture_side_data(exe, path, video_stream)
+        for key in ('mastering', 'max_cll', 'max_fall'):
+            if hdr[key] is None:
+                hdr[key] = first[key]
+    # An HDR source whose matrix / primaries are not tagged is BT.2020, as the
+    # screen takes it (one assumption: sylc.export_sdr.untagged_hdr_bt2020).
+    from sylc.export_sdr import untagged, untagged_hdr_bt2020
+    assume = untagged_hdr_bt2020(src_transfer)
+    colorprim = ('bt2020' if assume and untagged(st.get('color_primaries'))
+                 else _map_prim(st.get('color_primaries')))
+    colormatrix = ('bt2020nc' if assume and untagged(st.get('color_space'))
+                   else _map_matrix(st.get('color_space')))
+    assumed = assume and (untagged(st.get('color_primaries')) or untagged(st.get('color_space')))
     return {
+        # rank of the stream read, among the video streams (ffmpeg's v:N)
+        'video_stream': video_stream,
         'width': int(st.get('width') or 0),
         'height': int(st.get('height') or 0),
+        # display rotation in degrees (width / height above are as stored;
+        # ffmpeg turns the pictures it decodes: see _BaseAdapter._shown_geometry)
+        'rotation': _rotation(st.get('side_data_list')),
         'pix_fmt': st.get('pix_fmt') or '',
         'fps_str': fps_str or '24/1',
         'fps_float': fps_float or 24.0,
-        'colorprim': _map_prim(st.get('color_primaries')),
+        'colorprim': colorprim,
         'transfer': _map_trc(st.get('color_transfer')),
-        'colormatrix': _map_matrix(st.get('color_space')),
+        'colormatrix': colormatrix,
+        # matrix / primaries taken as BT.2020 because the HDR source did not tag them
+        'colour_assumed': assumed,
         # untranslated, for the HDR verdict (see _hdr_transfer)
-        'src_transfer': (st.get('color_transfer') or '').strip().lower(),
+        'src_transfer': src_transfer,
         'src_primaries': (st.get('color_primaries') or '').strip().lower(),
+        'src_space': (st.get('color_space') or '').strip().lower(),
+        'codec_name': (st.get('codec_name') or '').strip().lower(),
         'range_full': (st.get('color_range') == 'pc'),
         'nb_frames': nbf,
         'duration_s': dur,
         'audio_codec': audio_codec,
+        'audio_channels': audio_channels,
+        'audio_layout': audio_layout,
+        # what libavformat opened the file as ('mov,mp4,m4a,3gp,3g2,mj2',
+        # 'matroska,webm', ...): the container, whatever the file is called
+        'format_name': (fmt.get('format_name') or '').strip().lower(),
+        # HDR facts (HDR export, lot 1): Dolby Vision configuration record,
+        # mastering display (x265 units: chromaticities in 0.00002, light in
+        # 0.0001 cd/m2) and content light levels; None when the source has none
+        **hdr,
     }
+
+
+def _ratio_units(value, scale):
+    """ffprobe rational ('34000/50000') -> integer in units of 1/scale."""
+    try:
+        num, _, den = str(value).partition('/')
+        v = float(num) / float(den or 1)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return int(round(v * scale)) if math.isfinite(v) else None
+
+
+def _rotation(side_data):
+    """Degrees of the display rotation an ffprobe side_data_list carries
+    (a portrait phone video: 90 or -90), 0 when none."""
+    for sd in side_data or ():
+        if 'rotation' in sd:
+            try:
+                return int(round(float(sd['rotation'])))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _hdr_side_data(side_data):
+    """Dolby Vision, mastering display and light levels from an ffprobe
+    side_data_list (a stream's, or a picture's)."""
+    out = {'dv_profile': None, 'dv_bl_compat': None, 'mastering': None,
+           'max_cll': None, 'max_fall': None}
+    for sd in side_data or ():
+        kind = (sd.get('side_data_type') or '').lower()
+        if kind == 'dovi configuration record':
+            try:
+                out['dv_profile'] = int(sd.get('dv_profile'))
+                out['dv_bl_compat'] = int(sd.get('dv_bl_signal_compatibility_id') or 0)
+            except (TypeError, ValueError):
+                pass
+        elif kind == 'mastering display metadata':
+            pts = {}
+            for name, key in (('r', 'red'), ('g', 'green'), ('b', 'blue'), ('wp', 'white_point')):
+                x, y = (_ratio_units(sd.get(f'{key}_x'), 50000),
+                        _ratio_units(sd.get(f'{key}_y'), 50000))
+                if x is None or y is None:
+                    break
+                pts[name] = (x, y)
+            hi = _ratio_units(sd.get('max_luminance'), 10000)
+            lo = _ratio_units(sd.get('min_luminance'), 10000)
+            if len(pts) == 4 and hi:
+                out['mastering'] = dict(pts, max_luma=hi, min_luma=lo or 0)
+        elif kind == 'content light level metadata':
+            try:
+                out['max_cll'] = int(sd.get('max_content'))
+                out['max_fall'] = int(sd.get('max_average'))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _first_picture_side_data(exe, path, video_stream):
+    try:
+        r = subprocess.run(
+            [exe, '-v', 'error', '-select_streams', f'v:{int(video_stream)}',
+             '-read_intervals', '%+#1', '-show_entries', 'frame_side_data',
+             '-of', 'json', path], capture_output=True, text=True, timeout=60,
+            creationflags=_NO_WINDOW)
+        frames = json.loads(r.stdout or '{}').get('frames') or [{}]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        frames = [{}]
+    return _hdr_side_data(frames[0].get('side_data_list'))
+
+
+def hdr_kind(meta):
+    """'pq', 'hlg' or None, from the raw source transfer."""
+    return {'smpte2084': 'pq', 'arib-std-b67': 'hlg'}.get(
+        (meta.get('src_transfer') or '').strip().lower())
+
+
+def dv_without_base(meta):
+    """A Dolby Vision source with no base layer a player can show (profile 5,
+    or a compatibility id of 0): nothing of it can be re-encoded."""
+    profile = meta.get('dv_profile')
+    if profile is None:
+        return False
+    return profile == 5 or not meta.get('dv_bl_compat')
+
+
+# ISO/IEC 23091-2 (CICP) codes for MP4Box's colr box: it refuses ffmpeg's
+# names ('bt2020nc' -> "Unknown CICP color matrix type").
+_CICP_PRIM = {'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7,
+              'film': 8, 'bt2020': 9, 'smpte428': 10, 'smpte431': 11, 'smpte432': 12}
+_CICP_TRC = {'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7,
+             'linear': 8, 'log100': 9, 'log316': 10, 'iec61966-2-4': 11, 'bt1361e': 12,
+             'iec61966-2-1': 13, 'bt2020-10': 14, 'bt2020-12': 15, 'smpte2084': 16,
+             'smpte428': 17, 'arib-std-b67': 18}
+_CICP_MATRIX = {'gbr': 0, 'bt709': 1, 'fcc': 4, 'bt470bg': 5, 'smpte170m': 6,
+                'smpte240m': 7, 'ycgco': 8, 'bt2020nc': 9, 'bt2020c': 10, 'smpte2085': 11,
+                'chroma-derived-nc': 12, 'chroma-derived-c': 13, 'ictcp': 14}
+
+
+def _colr_spec(meta):
+    """MP4Box import option for the nclx colour box, in CICP codes."""
+    return 'colr=nclx,%d,%d,%d,%s' % (
+        _CICP_PRIM.get(meta.get('colorprim'), 1), _CICP_TRC.get(meta.get('transfer'), 1),
+        _CICP_MATRIX.get(meta.get('colormatrix'), 1), 'on' if meta.get('range_full') else 'off')
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +557,8 @@ def probe_metadata(path):
 # the reason spelled out rather than emit the broken file.
 #
 # The remux fast-path is untouched by all of this: it never decodes, so an HDR
-# MV-HEVC source (an iPhone spatial video is HLG) is copied bit-exact as
-# always -- which is the correct handling and better than any conversion.
+# MV-HEVC source is copied bit-exact as always -- which is the correct
+# handling and better than any conversion.
 _HDR_TRANSFERS = {'smpte2084', 'arib-std-b67'}
 
 # Canonical ffmpeg HDR->SDR chain: linearise, tone-map in float, land in
@@ -379,6 +573,18 @@ _TONEMAP_FILTER = (
     'format=yuv420p'
 )
 _TONEMAP_FILTERS_REQUIRED = ('zscale', 'tonemap')
+def _tonemap_filter(m):
+    """_TONEMAP_FILTER for this source: when the export assumed the matrix /
+    primaries of an HDR source that did not tag them (BT.2020, see
+    sylc.export_sdr.untagged_hdr_bt2020), the pictures are tagged with them
+    first -- zscale has no path from 'unknown' and refused such a file (its
+    matrixin / primariesin options do not reach the later stages). Read
+    before _sdr_colour_tokens() rewrites them."""
+    if not m.get('colour_assumed'):
+        return _TONEMAP_FILTER
+    return ('setparams=color_primaries=%s:colorspace=%s,' % (m['colorprim'], m['colormatrix'])
+            + _TONEMAP_FILTER)
+
 
 _ffmpeg_filters_cache = {}
 
@@ -407,6 +613,9 @@ def _ffmpeg_has_filters(names):
         ok = False
     _ffmpeg_filters_cache[key] = ok
     return ok
+
+
+_UNSET = object()          # "argument not given" where None is a real value
 
 
 def _hdr_transfer(meta):
@@ -497,7 +706,7 @@ def _descend_boxes(f, start, end, path, chain=None):
     return cur_start, cur_end
 
 
-def probe_mv_hevc_container(path):
+def probe_mv_hevc_container(path, *, strict_io=False):
     """Bounded box-tree probe: does `path`'s video sample entry already carry
     hvc1 + hvcC + lhvC (Tier-1 conformant, per EX-1's reference dump of
     docs\\hevc_4k24P_main_multiview_1.mp4: hvc1 -> hvcC + lhvC + vexu)?
@@ -505,7 +714,8 @@ def probe_mv_hevc_container(path):
     Returns {'conformant': bool, 'sample_entry': 'hvc1'|'hev1'|None,
              'has_hvcC': bool, 'has_lhvC': bool, 'has_vexu': bool,
              'moov_found': bool}. Never raises for a well-formed file; a
-    missing/unreadable moov just yields conformant=False."""
+    missing/unreadable moov just yields conformant=False. With strict_io,
+    filesystem errors propagate so the exporter can report them."""
     result = {'conformant': False, 'sample_entry': None, 'has_hvcC': False,
               'has_lhvC': False, 'has_vexu': False, 'moov_found': False}
     try:
@@ -549,6 +759,8 @@ def probe_mv_hevc_container(path):
                         result['has_vexu'] = True
                 break     # first video sample entry found is enough
     except OSError:
+        if strict_io:
+            raise
         return result
     result['conformant'] = (result['sample_entry'] == 'hvc1'
                              and result['has_hvcC'] and result['has_lhvC'])
@@ -643,6 +855,49 @@ def _pack_i420(yl, ul, vl, yr, ur, vr, swap=False):
     return Y.tobytes() + U.tobytes() + V.tobytes()
 
 
+def _as_u10(p):
+    return p.astype('<u2') if p.dtype != np.uint8 else p.astype('<u2') << 2
+
+
+def _pack_i420_10(yl, ul, vl, yr, ur, vr, swap=False):
+    """Same canvas as _pack_i420, in 10 bits (yuv420p10le: little-endian,
+    values 0..1023): what the NVENC two-view tool reads (HDR export)."""
+    for name, a, b in (('Y', yl, yr), ('U', ul, ur), ('V', vl, vr)):
+        if a.shape != b.shape:
+            raise ValueError(f'left/right {name} plane shape mismatch: '
+                             f'{a.shape} vs {b.shape} (decoder view pair is inconsistent)')
+    if swap:
+        yl, ul, vl, yr, ur, vr = yr, ur, vr, yl, ul, vl
+    return b''.join(np.hstack([_as_u10(a), _as_u10(b)]).tobytes()
+                    for a, b in ((yl, yr), (ul, ur), (vl, vr)))
+
+
+def _split_packed(data, width, height, packing, depth=10):
+    """One packed I420 picture (`depth` bits, little-endian above 8) -> the
+    planes of its two views (yl, ul, vl, yr, ur, vr): the first view is the
+    left half (SBS) or the top half (TAB). Views into `data`, nothing copied.
+    HDR export lot 2: a packed HDR source is split, then laid side by side
+    in 10 bits (NVENC) or converted view by view (SDR)."""
+    dt = np.dtype('<u2') if depth > 8 else np.dtype(np.uint8)
+    expected = width * height * 3 // 2 * dt.itemsize
+    if len(data) != expected:
+        raise ValueError(f'packed frame size {len(data)} != {expected}')
+    if packing not in ('sbs', 'tab'):
+        raise ValueError(f'unsupported packed layout: {packing!r}')
+    a = np.frombuffer(data, dtype=dt)
+    y_size, c_w, c_h = width * height, width // 2, height // 2
+    planes = (a[:y_size].reshape(height, width),
+              a[y_size:y_size + c_w * c_h].reshape(c_h, c_w),
+              a[y_size + c_w * c_h:].reshape(c_h, c_w))
+    if packing == 'sbs':
+        first = [p[:, :p.shape[1] // 2] for p in planes]
+        second = [p[:, p.shape[1] // 2:] for p in planes]
+    else:
+        first = [p[:p.shape[0] // 2] for p in planes]
+        second = [p[p.shape[0] // 2:] for p in planes]
+    return (*first, *second)
+
+
 def _swap_packed_i420(data, canvas_w, canvas_h, packing):
     """Swap the two eye regions of one packed 8-bit I420 frame.
 
@@ -700,10 +955,30 @@ class _BaseAdapter:
     # True only for adapters whose frames travel through the ffmpeg CLI, where
     # an HDR->SDR tone-map filter can be inserted (see _apply_hdr_policy).
     supports_tonemap = False
+    # True only for adapters that can produce a RANGE of the film (see
+    # sylc.export_range). The exporter refuses a range to the others rather
+    # than let them export the whole film in its place.
+    supports_range = False
 
     def __init__(self, desc, opts):
         self.desc = desc
         self.opts = opts
+        # The range asked for, or None for the whole film. With None nothing
+        # below differs from what it was before ranges existed.
+        self.range = ExportRange.from_opts(opts)
+        # A disc played through a playlist (lot 4): its segments, read one
+        # after the other on the global timeline. None for any single file.
+        from sylc.export_playlist import segments_of
+        self._segments = (segments_of(desc) if (desc or {}).get('kind') in ('synth3d', 'mvc')
+                          else None)
+        # Timeline seconds of the first / last picture produced inside the
+        # range; filled by frames() on a range.
+        self.range_first_pts_s = None
+        self.range_last_pts_s = None
+        # Where the decode of a range started, for the adapters that decode by
+        # themselves: (timeline seconds, kind of start point). Read by
+        # tools_dev/export_range_check.py, which proves each kind apart.
+        self.range_start_point = None
         # Set by an adapter when its decode ended ABNORMALLY. frames() is a
         # generator, so it cannot raise a meaningful error at the point of
         # failure without fighting GeneratorExit during a cancel/slice teardown;
@@ -734,6 +1009,12 @@ class _BaseAdapter:
             if hint > 0.0:
                 m['duration_s'] = hint
                 m['duration_source'] = 'source descriptor'
+        if getattr(self, '_segments', None):
+            from sylc.export_playlist import total_s
+            self._check_playlist_clips(m)
+            m['duration_s'] = total_s(self._segments)
+            m['duration_source'] = 'playlist'
+            m['nb_frames'] = None            # the first clip's count says nothing
         if not m.get('nb_frames'):
             try:
                 hint_frames = int(self.desc.get('total_frames') or 0)
@@ -742,7 +1023,92 @@ class _BaseAdapter:
             if hint_frames > 0:
                 m['nb_frames'] = hint_frames
                 m['frame_count_source'] = 'source descriptor'
+        if self.range is not None:
+            # A range is two picture timestamps counted from the first picture
+            # of the video stream; ffmpeg counts `-ss` from the container's
+            # start. Both origins are needed, and only then.
+            origin = probe_time_origin(self.path, _ffprobe_path(), _NO_WINDOW,
+                                       video_stream=int(m.get('video_stream') or 0))
+            m['format_start_s'] = origin.format_start_s
+            m['video_start_s'] = origin.video_start_s
         return m
+
+    def _shown_geometry(self, m):
+        """The 2D->3D adapter reads pictures at the size ffmpeg hands them
+        over: it turns a picture that carries a rotation of 90 or 270 degrees (a portrait phone video, stored 1920x1080, shown
+        1080x1920). Read at the stored size, every picture was cut with the
+        wrong geometry -- same byte count, no error, a scrambled export."""
+        if int(m.get('rotation') or 0) % 180:
+            m['width'], m['height'] = m['height'], m['width']
+            logger.info('[EXPORT] source rotated %d degrees: pictures read at %dx%d',
+                        m['rotation'], m['width'], m['height'])
+        return m
+
+    # ---- a range of the source, for the adapters fed by the ffmpeg CLI ----
+    def _check_playlist_clips(self, m):
+        """One picture size and one frame rate for the whole playlist, said
+        before a single picture is encoded (final review, lot 4)."""
+        streams = {self.path: m.get('video_stream', 0)}
+        m['playlist_video_streams'] = streams
+        for i, s in enumerate(self._segments):
+            path = s.get('path')
+            if not path or path in streams:
+                continue
+            pm = probe_metadata(path)
+            streams[path] = pm.get('video_stream', 0)
+            name = os.path.basename(path)
+            if (pm.get('width'), pm.get('height')) != (m.get('width'), m.get('height')):
+                raise RuntimeError(
+                    f'segment {i + 1} ({name}) is {pm.get("width")}x{pm.get("height")}, '
+                    f'the first clip {m.get("width")}x{m.get("height")}: a playlist export '
+                    f'keeps one picture size')
+            if abs(float(pm.get('fps_float') or 0) - float(m.get('fps_float') or 0)) > 1e-3:
+                raise RuntimeError(
+                    f'segment {i + 1} ({name}) runs at {pm.get("fps_float")} pictures/s, the '
+                    f'first clip at {m.get("fps_float")}: a playlist export keeps one frame rate')
+
+    def _range_reader(self, frame_bytes, preroll_s=0.0, pix_fmt='yuv420p', autorotate=True):
+        m = self.metadata()
+        return TimedFrameReader(
+            pix_fmt=pix_fmt, autorotate=autorotate,
+            ffmpeg=_ffmpeg_path(), path=self.path, frame_bytes=frame_bytes,
+            video_stream=m.get('video_stream', 0),
+            origin=TimeOrigin(m['format_start_s'], m['video_start_s']),
+            frame_s=1.0 / float(m['fps_float']), rng=self.range,
+            preroll_s=preroll_s,
+            vf_prefix=(m.get('tonemap_filter') or _TONEMAP_FILTER) if m.get('tonemap') else '',
+            seek=seek_enabled(),
+            passthrough_args=ffmpeg_passthrough_args(_ffmpeg_path()),
+            creationflags=_NO_WINDOW, cancel=self._cancel,
+            on_proc=self._procs.append)
+
+    def _range_done(self, reader):
+        """Carry a finished range read's verdict over to the adapter."""
+        self.range_first_pts_s = reader.first_pts_s
+        self.range_last_pts_s = reader.last_pts_s
+        if reader.error and not self._cancel.is_set():
+            self.error = reader.error
+        logger.info('[EXPORT] range read: first=%s last=%s attempts=%s error=%s',
+                    reader.first_pts_s, reader.last_pts_s, reader.attempts,
+                    reader.error)
+
+    def _gate_done(self, gate, attempts):
+        """Same, for the adapters that decode by themselves and ask a
+        RangeGate what to do with each picture."""
+        self.range_first_pts_s = gate.first_pts_s
+        self.range_last_pts_s = gate.last_pts_s
+        if gate.error and not self.error and not self._cancel.is_set():
+            self.error = gate.error
+        logger.info('[EXPORT] range read: first=%s last=%s attempts=%s error=%s',
+                    gate.first_pts_s, gate.last_pts_s, attempts, self.error)
+
+    def _no_seek_reason(self, source_kind, container):
+        """Why this range will be read without seeking, or None when it may seek."""
+        if not seek_enabled():
+            return 'seek disabled'
+        if not seek_allowed(source_kind, container):
+            return f"container '{container}' has no seek proof"
+        return None
 
     # subclasses fill self._meta with the packed-canvas facts
     def metadata(self):
@@ -758,6 +1124,31 @@ class _BaseAdapter:
         for p in list(self._procs):
             _kill(p)
         self._procs.clear()
+        sdr, self._sdr = getattr(self, '_sdr', None), None
+        if sdr is not None:
+            sdr.close()
+
+    # ---- the picture of an HDR source (HDR export, lots 1 and 2) ----
+    hdr_pictures = False        # True: HDR or SDR on request (MV-HEVC lot 1, packed lot 2)
+    _pack_mode = None           # None: 8-bit as always; 'hdr10': 10-bit canvas; 'sdr_gpu'
+    _sdr = None                 # SdrConverter, created on the export thread when first used
+
+    def _pack(self, yl, ul, vl, yr, ur, vr):
+        """One view pair -> the canvas the encoder reads, per the picture chosen."""
+        if self._pack_mode == 'hdr10':
+            return _pack_i420_10(yl, ul, vl, yr, ur, vr, swap=self._swap_views)
+        if self._pack_mode == 'sdr_gpu':
+            m = self._meta
+            if self._sdr is None:
+                from sylc.export_sdr import SdrConverter
+                self._sdr = SdrConverter(m['per_view_w'], m['per_view_h'],
+                                         matrix_sel=m.get('sdr_matrix_sel', 2),
+                                         peak_nits=m.get('sdr_peak_nits'))
+            kind = m.get('src_hdr_kind') or 'pq'
+            left = self._sdr.convert(_as_u10(yl), _as_u10(ul), _as_u10(vl), kind)
+            right = self._sdr.convert(_as_u10(yr), _as_u10(ur), _as_u10(vr), kind)
+            return _pack_i420(*left, *right, swap=self._swap_views)
+        return _pack_i420(yl, ul, vl, yr, ur, vr, swap=self._swap_views)
 
     def cancel(self):
         self._cancel.set()
@@ -774,9 +1165,32 @@ class _BaseAdapter:
         hdr = _hdr_transfer(m)
         m['hdr_transfer'] = hdr
         m['tonemap'] = False
+        m['hdr_encode'] = m['sdr_convert'] = None
+        self._pack_mode = None
         if not hdr:
             return False
         label = 'PQ (HDR10)' if hdr == 'smpte2084' else 'HLG'
+        if dv_without_base(m):
+            raise RuntimeError(
+                'This Dolby Vision source has no HDR10 or HLG base layer to re-encode: '
+                'it can be exported by direct copy only.')
+        picture = self.opts.get('picture')
+        if self.hdr_pictures:
+            # HDR through NVENC, SDR through the screen's conversion; when
+            # nothing was asked, the adapter's default (_default_picture).
+            return self._picture_choice(m, picture or self._default_picture(label), label)
+        if picture == 'hdr' and self.supports_tonemap:
+            raise RuntimeError(
+                f'{label} HDR source: keeping HDR when re-encoding this kind of source '
+                f'is not available yet. Choose SDR.')
+        if not self.supports_tonemap and self.range is not None:
+            # The text below would lie here: a range is a third way in.
+            raise RuntimeError(
+                f'{label} HDR source: a range of it cannot be re-encoded. This '
+                f'source is decoded by our own decoder, which has no tone-mapping '
+                f'stage, and the bundled x265 is an 8-bit build. Export the range '
+                f'by direct copy (its bounds on cut points of the file), or the '
+                f'whole film (copied untouched).')
         if not self.supports_tonemap:
             raise RuntimeError(
                 f'{label} HDR source cannot be re-encoded: the bundled x265 is an '
@@ -786,17 +1200,65 @@ class _BaseAdapter:
                 f'devices). A native MV-HEVC HDR source is copied untouched by the '
                 f'no-re-encode path — only a forced re-encode or an eye-order swap '
                 f'reaches here.')
+        return self._tonemap_to_sdr(m, label, hdr)
+
+    def _tonemap_to_sdr(self, m, label, hdr):
+        """The ffmpeg chain (Hable): 2D->3D's SDR, and a packed source's
+        SDR when the screen's conversion is turned off (SYLC_EXPORT_SDR_GPU=0)."""
         if not _ffmpeg_has_filters(_TONEMAP_FILTERS_REQUIRED):
             raise RuntimeError(
                 f'{label} HDR source needs tone-mapping to SDR (the bundled x265 is '
                 f'an 8-bit build), but this ffmpeg build lacks the required filters '
                 f'({", ".join(_TONEMAP_FILTERS_REQUIRED)}; zscale needs libzimg). '
                 f'Install a full ffmpeg build, or export this title from an SDR source.')
+        m['tonemap_filter'] = _tonemap_filter(m)
         logger.warning('[EXPORT] %s HDR source -> tone-mapping to bt709 SDR before x265 '
                        '(8-bit encoder); output is signalled bt709, not %s', label, hdr)
         _sdr_colour_tokens(m)
         m['tonemap'] = True
         return True
+
+    _HDR_ELSE = 'Choose SDR, or Direct copy.'     # what else keeps the film (refusals)
+
+    def _default_picture(self, label):
+        """The picture of an HDR source when none was asked: HDR (an MV-HEVC
+        film is copied as it is)."""
+        return 'hdr'
+
+    def _picture_choice(self, m, picture, label):
+        m['src_hdr_kind'] = hdr_kind(m)
+        # the source's matrix as the display shader names it (before an SDR
+        # export rewrites the tokens): the 2D->3D depth prep reads it (lot 3)
+        from sylc.export_sdr import matrix_sel_for
+        m['src_matrix_sel'] = matrix_sel_for(m.get('colormatrix'))
+        if picture == 'sdr':
+            from sylc.export_sdr import GPU_ENV, gpu_allowed
+            if not gpu_allowed():
+                if self.supports_tonemap:
+                    logger.info('[EXPORT] %s=0: SDR by the ffmpeg chain', GPU_ENV)
+                    return self._tonemap_to_sdr(m, label, m['hdr_transfer'])
+                raise RuntimeError(f'{label} HDR source: the conversion to SDR is turned '
+                                   f'off ({GPU_ENV}=0)')
+            m['sdr_matrix_sel'] = m['src_matrix_sel']
+            m['sdr_peak_nits'] = sdr_peak_of(m)
+            logger.info('[EXPORT] %s HDR source -> SDR by the screen conversion, then x265', label)
+            _sdr_colour_tokens(m)
+            m['sdr_convert'] = 'gpu'
+            self._pack_mode = 'sdr_gpu'
+            return False
+        from sylc import nvenc_mvhevc as nv
+        if not nv.allowed():
+            raise RuntimeError(f'{label} HDR source: re-encoding in HDR is turned off '
+                               f'({nv.ENV}=0). {self._HDR_ELSE}')
+        ok, why = nv.available()
+        if not ok:
+            raise RuntimeError(
+                f'{label} HDR source: keeping HDR when re-encoding needs an NVIDIA GPU that '
+                f'encodes two-view HEVC in 10 bits ({why}). {self._HDR_ELSE}')
+        logger.info('[EXPORT] %s HDR source -> HDR by NVENC (10 bits, two views)', label)
+        m['hdr_encode'] = 'nvenc'
+        self._pack_mode = 'hdr10'
+        return False
 
     # ---- shared per-view/canvas geometry from base ffprobe facts ----
     def _finalise_meta(self, m, per_view_w, per_view_h, fmt):
@@ -828,17 +1290,64 @@ class _BaseAdapter:
         return m
 
 
+def source_peak_of(m):
+    """The peak light the SDR conversion of this source compresses from
+    (sylc.export_sdr.source_peak_nits: mastering peak / MaxCLL / 1000), read
+    from probe_metadata's facts (mastering in x265 units, the first picture's
+    SEI when the stream says nothing). Playback asks the same (review
+    2026-12-09: screen and export compress from one peak)."""
+    from sylc.export_sdr import source_peak_nits
+    mastering = (m.get('mastering') or {}).get('max_luma')
+    return source_peak_nits(mastering / 10000.0 if mastering else None, m.get('max_cll'),
+                            m.get('src_transfer'))
+
+
+def sdr_peak_of(m):
+    """source_peak_of, or 0 (the former curve) under SYLC_SDR_CURVE=0."""
+    from sylc.export_sdr import CURVE_ENV
+    return 0.0 if os.environ.get(CURVE_ENV, '1') == '0' else source_peak_of(m)
+
+
+def _default_reencoded_picture(label):
+    """No picture asked for an HDR source with no copy (side by side /
+    top-bottom, 2D->3D) -- the menu did not know the source was HDR, or an
+    API caller: as the range bar opens, HDR when this machine re-encodes it in
+    HDR, else SDR, said in the log, never silently."""
+    from sylc import nvenc_mvhevc as nv
+    if nv.allowed():
+        ok, why = nv.available()
+        if ok:
+            return 'hdr'
+    else:
+        why = f're-encoding in HDR is turned off ({nv.ENV}=0)'
+    logger.warning('[EXPORT] %s HDR source, no picture asked: SDR (%s)', label, why)
+    return 'sdr'
+
+
 class PackedAdapter(_BaseAdapter):
     """F-SBS / F-TAB (HEVC or H.264). ffmpeg CLI decodes to rawvideo on a pipe —
     out-of-process, fast, and packed sources need no pairing logic. F-TAB is fed
-    to x265 as native top-bottom (format=2, no re-pack). This is also the ONLY
-    adapter that can tone-map an HDR source (the frames pass through ffmpeg)."""
+    to x265 as native top-bottom (format=2, no re-pack).
+
+    An HDR source (HDR export, lot 2) is decoded in 10 bits, split into its
+    two views and laid side by side, whatever its packing: in 10 bits for the
+    NVENC tool (HDR), or converted view by view by the screen's function for
+    x265 (SDR). The ffmpeg tone-mapping chain stays for SYLC_EXPORT_SDR_GPU=0."""
 
     supports_tonemap = True
+    supports_range = True
+    hdr_pictures = True
+    _HDR_ELSE = 'Choose SDR.'
+
+    def _default_picture(self, label):
+        return _default_reencoded_picture(label)
 
     def metadata(self):
         if self._meta:
             return self._meta
+        # A rotated packed file is read as stored, as the player shows it and
+        # detects its packing (turned, each half would hold half of both eyes):
+        # ffmpeg is told not to turn it (_noautorotate).
         m = self._probe_metadata()
         packing = self.desc.get('packing')
         if packing not in ('sbs', 'tab'):
@@ -850,32 +1359,70 @@ class PackedAdapter(_BaseAdapter):
         else:
             per_w, per_h, fmt = m['width'] // 2, m['height'], 1
         self._apply_hdr_policy(m)
-        m = self._finalise_meta(m, per_w, per_h, fmt)
-        # The canvas we derived is what we will read from the pipe in
+        # An HDR source kept in HDR or converted by the screen's function is
+        # split into views and handed over side by side (format 1).
+        views = self._pack_mode is not None
+        m = self._finalise_meta(m, per_w, per_h, 1 if views else fmt)
+        # The frame we derived is what we will read from the pipe in
         # FIXED-SIZE blocks; ffmpeg emits the source's real geometry. If a
         # rounding-down (odd source dimension) made them disagree, every read
         # after the first would be offset by the difference and the export
         # would be shredded pixel soup that still muxes and still plays. The
         # per-view parity gate in _finalise_meta already rejects that, so this
         # is the belt to its braces — and it names the actual mismatch.
-        if (m['canvas_w'], m['canvas_h']) != (m['width'], m['height']):
+        src_w = per_w * (1 if packing == 'tab' else 2)
+        src_h = per_h * (2 if packing == 'tab' else 1)
+        if (src_w, src_h) != (m['width'], m['height']):
             raise RuntimeError(
-                f'packed canvas {m["canvas_w"]}x{m["canvas_h"]} does not match the '
+                f'packed canvas {src_w}x{src_h} does not match the '
                 f'source frame {m["width"]}x{m["height"]} for {packing.upper()} '
                 f'packing — raw frame reads would desynchronise')
+        if views:
+            m['src_pix_fmt'] = 'yuv420p10le'
+            m['src_frame_bytes'] = src_w * src_h * 3       # I420, two bytes a sample
+        else:
+            m['src_pix_fmt'] = 'yuv420p'
+            m['src_frame_bytes'] = m['frame_bytes']
         self._meta = m
         return self._meta
 
-    def frames(self):
+    def _packed_frame(self, data, m):
+        """One decoded picture -> the canvas the encoder reads."""
+        if self._pack_mode is not None:
+            return self._pack(*_split_packed(data, m['width'], m['height'], self._packing))
+        if self._swap_views:
+            data = _swap_packed_i420(data, m['canvas_w'], m['canvas_h'], self._packing)
+        return data
+
+    def _range_frames(self):
+        """The pictures of self.range, each known by its timestamp, laid on
+        the constant-rate grid the encoder is fed."""
         m = self.metadata()
-        fb = m['frame_bytes']
+        reader = self._range_reader(m['src_frame_bytes'], pix_fmt=m['src_pix_fmt'],
+                                    autorotate=not m.get('rotation'))
+        timed = reader.frames()
+        try:
+            for data in cfr_slots(timed, 1.0 / float(m['fps_float'])):
+                yield self._packed_frame(data, m)
+        finally:
+            timed.close()
+            self._range_done(reader)
+
+    def frames(self):
+        if self.range is not None:
+            yield from self._range_frames()
+            return
+        m = self.metadata()
+        fb = m['src_frame_bytes']
         max_frames = self.opts.get('max_frames')
-        cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-i', self.path, '-map', '0:v:0']
+        cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin',
+               *(('-noautorotate',) if m.get('rotation') else ()), '-i', self.path,
+               '-map', f"0:v:{m.get('video_stream', 0)}"]
         if max_frames:
             cmd += ['-frames:v', str(int(max_frames))]  # OUTPUT option — must follow -i
         if m.get('tonemap'):
-            cmd += ['-vf', _TONEMAP_FILTER]
-        cmd += ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-']
+            cmd += ['-vf', m.get('tonemap_filter') or _TONEMAP_FILTER]
+        cmd += ['-f', 'rawvideo', '-pix_fmt', m['src_pix_fmt'], '-']
         logger.info('[EXPORT] packed decode: %s', ' '.join(cmd))
         # stderr is CAPTURED, not discarded: it used to go to DEVNULL and the
         # return code was never checked, so an ffmpeg that died 30% into a
@@ -899,10 +1446,7 @@ class PackedAdapter(_BaseAdapter):
                     reached_eof = True
                     torn_bytes = len(data)
                     break
-                if self._swap_views:
-                    data = _swap_packed_i420(
-                        data, m['canvas_w'], m['canvas_h'], self._packing)
-                yield data
+                yield self._packed_frame(data, m)
         finally:
             try:
                 proc.stdout.close()
@@ -925,8 +1469,31 @@ class PackedAdapter(_BaseAdapter):
             _kill(proc)
 
 
+def mvhevc_container(path, format_name=None):
+    """Name of the container of an MV-HEVC file, as sylc.export_range.SEEK_PROVEN
+    lists them: one name per demuxer. `format_name` is what the probe says
+    libavformat opened it as; the file's extension only stands in for it
+    where there was no probe (a file can be named anything)."""
+    names = [n for n in str(format_name or '').lower().split(',') if n]
+    if names:
+        if 'mov' in names or 'mp4' in names:
+            return 'isobmff'
+        if 'matroska' in names:
+            return 'matroska'
+        return names[0]
+    ext = os.path.splitext(str(path))[1].lower().lstrip('.')
+    if ext in ('mov', 'mp4', 'm4v'):
+        return 'isobmff'
+    if ext in ('mkv', 'mk3d'):
+        return 'matroska'
+    return ext or 'unknown'
+
+
 class MVHEVCAdapter(_BaseAdapter):
     """Native MV-HEVC: OUR LavfHevcSource.read_view_pair (SW) -> hstack(L,R)."""
+
+    supports_range = True
+    hdr_pictures = True
 
     def __init__(self, desc, opts):
         super().__init__(desc, opts)
@@ -941,19 +1508,33 @@ class MVHEVCAdapter(_BaseAdapter):
         self._meta = self._finalise_meta(m, m['width'], m['height'], 1)
         return self._meta
 
-    def open(self):
+    def _open_source(self):
+        """A fresh reader on the file, at its first picture."""
         from sylc.lavf_hevc_source import LavfHevcSource
+        if self._src is not None:
+            try:
+                self._src.close()
+            except Exception:
+                pass
         self._src = LavfHevcSource()
         mi = self._src.open(self.path, allow_hw=False)
         if mi is None or not mi.multiview:
             raise RuntimeError(f'LavfHevcSource open/multiview failed: {mi}')
+        return mi
+
+    def open(self):
+        mi = self._open_source()
         # Prefer the decoder's own colour verdict when ffprobe said 'unknown'.
         m = self.metadata()
         if mi.color_space:
             cand = _map_matrix(mi.color_space)
             if cand != 'bt709' or m['colormatrix'] == 'bt709':
                 m['colormatrix'] = cand
-                m['colorprim'] = _map_prim(mi.color_space)
+                # the decoder names a colour SPACE ('bt2020nc'); its primaries
+                # are 'bt2020' (the x265 table has no 'bt2020nc' primaries and
+                # turned it into bt709)
+                m['colorprim'] = _SPACE_PRIMARIES.get(str(mi.color_space).lower(),
+                                                      _map_prim(mi.color_space))
         if mi.color_trc:
             # The decoder outranks ffprobe on transfer, so the HDR verdict has
             # to be re-taken here: ffprobe reporting 'unknown' on an HLG source
@@ -976,7 +1557,109 @@ class MVHEVCAdapter(_BaseAdapter):
             m['width'], m['height'] = dw, dh
             self._finalise_meta(m, dw, dh, 1)
 
+    def _range_frames(self):
+        """The pictures of the range. Our reader seeks to the key picture at
+        or before the entry and decodes silently up to it; where it landed is
+        checked on the first pair it gives, before anything is handed out: a
+        late landing is tried again further back, then the file is read from
+        its first picture by a fresh reader, with no seek at all."""
+        m = self.metadata()
+        rng = self.range
+        frame_s = 1.0 / float(m['fps_float'])
+        tol = tolerance_s(frame_s)
+        zero_s = float(m.get('video_start_s') or 0.0)
+        gate = RangeGate(rng, frame_s)
+        attempts = []
+
+        def time_of(pair):
+            pts_ms = pair[2]
+            if pts_ms is None or pts_ms < 0:
+                return None
+            return pts_ms / 1000.0 - zero_s
+
+        first = None                # the pair read to judge a landing
+        try:
+            if rng.start_s is not None:
+                reason = self._no_seek_reason(
+                    'mvhevc', mvhevc_container(self.path, m.get('format_name')))
+                landed = False
+                if reason is None:
+                    for guard in (0.0,) + tuple(SEEK_GUARDS_S):
+                        if self._cancel.is_set():
+                            return
+                        origin_ms = float(self._src.timeline_origin_ms or 0.0)
+                        target_ms = max(0.0, (rng.start_s + zero_s - guard) * 1000.0 - origin_ms)
+                        pair = self._src.read_view_pair() if self._src.seek(target_ms) else None
+                        t = None if pair is None else time_of(pair)
+                        if pair is not None and t is None:
+                            self.error = 'MV-HEVC decoder reported no timestamp for a picture'
+                            return
+                        if pair is not None and t <= rng.start_s + tol:
+                            attempts.append('seek -%.1f s: landed at %.3f s' % (guard, t))
+                            first, landed = pair, True
+                            self.range_start_point = (t, 'key')
+                            break
+                        attempts.append('seek -%.1f s: %s' % (
+                            guard, 'no picture' if pair is None else 'landed late at %.3f s' % t))
+                    if not landed:
+                        reason = 'landed late %d times' % len(attempts)
+                if not landed:
+                    logger.info('[EXPORT] range: MV-HEVC read from the first picture, '
+                                'without seeking (%s)', reason)
+                    attempts.append('linear')
+                    self.range_start_point = (0.0, 'first')
+                    if len(attempts) > 1:
+                        self._open_source()         # a reader that never sought
+            shown = None                # (time, pair) of the picture before
+            while not self._cancel.is_set():
+                pair, first = (first, None) if first is not None else (self._src.read_view_pair(), None)
+                if pair is None:
+                    if getattr(self._src, 'failed', False):
+                        self.error = 'MV-HEVC decode failed inside the range'
+                    else:
+                        gate.source_ended()
+                    return
+                t = time_of(pair)
+                if t is None:
+                    self.error = 'MV-HEVC decoder reported no timestamp for a picture'
+                    return
+                if shown is not None and not gate.before(t):
+                    # A time the reader gave no pair for (see missing_slots):
+                    # the slot holds the picture on screen then.
+                    try:
+                        holes = missing_slots(shown[0], t, frame_s)
+                    except TimeJump as e:
+                        self.error = f'MV-HEVC range: {e}'
+                        return
+                    for hole in holes:
+                        verdict = gate.admit(hole)
+                        if verdict == 'skip':
+                            continue
+                        if verdict == 'fail':
+                            return
+                        logger.warning('[EXPORT] MV-HEVC range: the source has no picture at '
+                                       '%.3f s -> the previous one is held', hole)
+                        (yl, ul, vl), (yr, ur, vr), _pts = shown[1]
+                        yield self._pack(yl, ul, vl, yr, ur, vr)
+                        if verdict == 'last':
+                            return
+                shown = (t, pair)
+                verdict = gate.admit(t)
+                if verdict == 'skip':
+                    continue
+                if verdict == 'fail':
+                    return
+                (yl, ul, vl), (yr, ur, vr), _pts = pair
+                yield self._pack(yl, ul, vl, yr, ur, vr)
+                if verdict == 'last':
+                    return
+        finally:
+            self._gate_done(gate, attempts)
+
     def frames(self):
+        if self.range is not None:
+            yield from self._range_frames()
+            return
         max_frames = self.opts.get('max_frames')
         n = 0
         while not self._cancel.is_set():
@@ -984,8 +1667,7 @@ class MVHEVCAdapter(_BaseAdapter):
             if o is None:
                 break
             (yl, ul, vl), (yr, ur, vr), _pts = o
-            yield _pack_i420(
-                yl, ul, vl, yr, ur, vr, swap=self._swap_views)
+            yield self._pack(yl, ul, vl, yr, ur, vr)
             n += 1
             if max_frames and n >= max_frames:
                 break
@@ -1000,6 +1682,40 @@ class MVHEVCAdapter(_BaseAdapter):
             self._src = None
 
 
+_STANDARD_RATES = ((24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1),
+                   (48000, 1001), (48, 1), (50, 1), (60000, 1001), (60, 1))
+
+
+def _snap_rate(fps):
+    """(fps_str, fps_float) for a rate known only as a decimal number: the
+    standard rate within 0.5 % of it, or the number itself in thousandths."""
+    fps = float(fps)
+    n, d = min(_STANDARD_RATES, key=lambda r: abs(r[0] / r[1] - fps))
+    if abs(n / d - fps) <= 0.005 * fps:
+        return '%d/%d' % (n, d), n / d
+    return '%d/1000' % int(round(fps * 1000.0)), fps
+
+
+def _after(skip, frames):
+    """`frames` without its first `skip` ones; returns what it returns."""
+    try:
+        while True:
+            try:
+                frame = next(frames)
+            except StopIteration as stop:
+                return stop.value
+            if skip > 0:
+                skip -= 1
+                continue
+            yield frame
+    finally:
+        frames.close()
+
+
+class _ViewsOutOfStep(Exception):
+    """The demuxer gave a base view and a dependent view of different times."""
+
+
 class MVCAdapter(_BaseAdapter):
     """MVC (MKV / SSIF / dual-file). A DEDICATED demuxer + a PRIVATE synchronous
     edge264 session (never the live player's). One Edge264Frame carries base
@@ -1008,15 +1724,24 @@ class MVCAdapter(_BaseAdapter):
     small sliding POC window before hstack. Output order = ascending base POC
     (display order)."""
 
+    supports_range = True
+
     def __init__(self, desc, opts):
         super().__init__(desc, opts)
         self._dmx = None
+        self._container = None      # name of the seek mechanism (container_kind)
+        self._session_fed = False   # the decoding session has taken an access unit
         self._dec = None            # ctypes.c_void_p edge264 session (ours)
         self._edge = None
         self._lock = None
         self._Frame = None
         self._find_nals = None
         self._keep = []             # NAL buffers kept alive across a drain
+        # A disc played through a playlist (lot 4): read by the player's own
+        # sequence reader on the global timeline. A file pair never carries one.
+        from sylc.export_playlist import segments_of
+        dual = desc.get('mvc_container') == 'dual' or bool(desc.get('dep_path'))
+        self._segments = None if dual else segments_of(desc)
 
     def metadata(self):
         if self._meta:
@@ -1033,9 +1758,7 @@ class MVCAdapter(_BaseAdapter):
     def open(self):
         import ctypes  # noqa
         from sylc.mvc_decoder import (edge264, Edge264Frame, find_nal_units,
-                                  create_demuxer, convert_avcc_to_annexb,
-                                  _apply_bd_seek_tables, edge264_session_lock)
-        import mvc_demuxer_cpp
+                                  convert_avcc_to_annexb, edge264_session_lock)
         self._ctypes = ctypes
         self._edge = edge264
         self._Frame = Edge264Frame
@@ -1044,10 +1767,83 @@ class MVCAdapter(_BaseAdapter):
         self._lock = edge264_session_lock
         if edge264 is None:
             raise RuntimeError('edge264.dll not loaded — MVC decode unavailable')
+        self._dmx, self._container = self._open_demuxer()
+        self._new_session()
+        self._reconcile_rate()
 
+    _EXIT_LOOKAHEAD = 8     # access units read past a segment's OUT (B pictures' references)
+
+    def _entry_segment(self, entry_ms, origin_ms=0):
+        """The playlist segment a range entry falls in (0 for a single file)."""
+        exits = self._segment_exits_ms()
+        if not exits or entry_ms is None:
+            return 0
+        t = entry_ms - origin_ms
+        return next((i for i, e in enumerate(exits) if t < e), len(exits) - 1)
+
+    def _segment_exits_ms(self):
+        """The global time of each segment's OUT, in ms (empty: no playlist)."""
+        if not self._segments:
+            return []
+        from sylc.export_playlist import offsets
+        return [1000.0 * (o + float(s['duration_s']))
+                for o, s in zip(offsets(self._segments), self._segments)]
+
+    def _clip_head_sets(self, segment):
+        """The parameter sets of a playlist clip's first access unit (both
+        views, Annex B): what a decoder entering the clip inside it needs."""
+        from sylc import export_range_mvc as mx
+        cache = self.__dict__.setdefault('_head_sets', {})
+        if segment in cache:
+            return cache[segment]
+        dmx = self._playlist_maker()()
+        out = b''
+        try:
+            if dmx.open(self._segments[segment]['path']):
+                ok, base, dep = dmx.read_next_frame_pair()
+                for d in ((base, dep) if ok else ()):
+                    if d is None or d.get('data') is None:
+                        continue
+                    buf = bytes(d['data'])
+                    for typ, begin, end in mx.nal_spans(buf):
+                        if typ in mx._PARAMETER_SETS:
+                            out += b'\x00\x00\x00\x01' + buf[begin:end]
+        finally:
+            try:
+                dmx.close()
+            except Exception:
+                pass
+        cache[segment] = out
+        return out
+
+    def _playlist_maker(self):
+        """The clip demuxer the player's sequence reader is given
+        (MVCDecoderThread._init_demuxer): SSIF or base-view M2TS."""
+        import mvc_demuxer_cpp
+        first = str(self._segments[0].get('path') or '').lower()
+        return (mvc_demuxer_cpp.MVCSSIFDemuxer if first.endswith('.ssif')
+                else mvc_demuxer_cpp.MVCM2TSDemuxer)
+
+    def _open_demuxer(self):
+        """A fresh demuxer on the source, at its first access unit, and the
+        name of its seek mechanism."""
+        from sylc.mvc_decoder import create_demuxer, _apply_bd_seek_tables
+        from sylc.export_range_mvc import container_kind
+        import mvc_demuxer_cpp
         kind = self.desc.get('mvc_container')
         dep = self.desc.get('dep_path')
-        if kind == 'dual' or (dep and os.path.isfile(dep)):
+        dual = bool(kind == 'dual' or (dep and os.path.isfile(dep)))
+        if self._segments and not dual:
+            from sylc.mvc_decoder import SequenceDemuxer
+            # The reader cuts a segment at its OUT in decoding order, which can
+            # cost a picture shown just before it (its reference follows the
+            # OUT); the exporter makes the exits itself (_range_pairs).
+            untrimmed = [dict(s, trim_tail_s=0.0) for s in self._segments]
+            dmx = SequenceDemuxer(untrimmed, self._playlist_maker())
+            if not dmx.open():
+                raise RuntimeError(f'playlist open failed: {self._segments[0].get("path")}')
+            return dmx, 'playlist'
+        if dual:
             dmx = mvc_demuxer_cpp.MVCSSIFDemuxer()
             if not dmx.open_dual(self.path, dep):
                 raise RuntimeError('MVCSSIFDemuxer.open_dual failed')
@@ -1056,16 +1852,34 @@ class MVCAdapter(_BaseAdapter):
             dmx, eff = create_demuxer(self.path)
             if not hasattr(dmx, 'read_next_frame_pair') or not dmx.open(eff):
                 raise RuntimeError(f'demuxer open failed: {eff}')
+        tables = None
         try:
-            _apply_bd_seek_tables(dmx, eff)
+            tables = _apply_bd_seek_tables(dmx, eff)
         except Exception:
             pass
-        self._dmx = dmx
+        return dmx, container_kind(dmx, dual, tables)
+
+    def _free_session(self):
+        if self._dec is not None and self._edge is not None:
+            try:
+                with self._lock:
+                    self._edge.edge264_free(self._ctypes.byref(self._dec))
+            except (OSError, RuntimeError):
+                pass
+        self._dec = None
+
+    def _new_session(self):
+        """A decoding session that has seen nothing but the stream headers."""
+        ctypes = self._ctypes
+        dmx = self._dmx
+        self._free_session()
+        self._keep = []
         with self._lock:
             ptr = self._edge.edge264_alloc(0, None, None, 0, None, None, None)  # n_threads=0
         if not ptr:
             raise RuntimeError('edge264_alloc failed')
         self._dec = ctypes.c_void_p(ptr)
+        self._session_fed = False
         # headers ONCE (MKV carries them only in codec-private; SSIF repeats them
         # in-stream too — feeding once is the universal safe path).
         cp = b''
@@ -1079,6 +1893,26 @@ class MVCAdapter(_BaseAdapter):
             hdr = self._convert(cp)
         if hdr:
             self._feed_au(hdr)
+
+    def _reconcile_rate(self):
+        """Take the demuxer's picture rate when the probe's is not one a film
+        can have. ffprobe can describe no stream at all in some containers
+        (see _pick_video_stream); x265 was then run at 90000 pictures a second."""
+        m = self.metadata()
+        try:
+            fps = float((self._dmx.get_video_info() or {}).get('fps') or 0.0)
+        except Exception:
+            fps = 0.0
+        probe = float(m.get('fps_float') or 0.0)
+        if fps <= 0.0 or abs(probe - fps) <= 0.01 * fps:
+            return
+        if 5.0 <= probe <= 300.0:
+            logger.warning('[EXPORT] MVC picture rate: ffprobe says %.3f, the demuxer '
+                           '%.3f; keeping ffprobe', probe, fps)
+            return
+        m['fps_str'], m['fps_float'] = _snap_rate(fps)
+        logger.warning('[EXPORT] MVC picture rate: ffprobe says %.3f, which no film has; '
+                       'using the demuxer rate %s', probe, m['fps_str'])
 
     def _feed_nal(self, nal):
         """Feed one start-code-prefixed NAL: strip start code, 2x0xFF head pad +
@@ -1148,7 +1982,467 @@ class MVCAdapter(_BaseAdapter):
                     except (OSError, RuntimeError):
                         pass
 
+    # ---- a range of the source (see sylc.export_range_mvc) ----
+    def _start_of(self, base, dep, is_keyframe, with_seek):
+        """What kind of start point this access unit is, or None. After a
+        seek: whatever the player itself starts from (a flagged key picture,
+        an IDR, a Blu-ray entry point unless SYLC_MVC_ENTRY_POINTS=0). Read
+        without seeking: a true IDR only, exact by the codec's own definition
+        and in need of no proof."""
+        from sylc import mvc_decoder as md
+        if with_seek:
+            start = md._native_start_decision(base, dep, is_keyframe,
+                                              entry_points=md._entry_points_enabled())
+            if start is None or seek_start_allowed('mvc', self._container, start):
+                return start
+            # A kind of start the proofs never entered in this container: only
+            # what the codec itself vouches for is left.
+        return 'idr' if md._annexb_has_idr(base) else None
+
+    def _range_pairs(self, head, mode, tol_ms, origin_ms, entry_ms):
+        """The access units from the demuxer, as export_range_mvc.Pair.
+        `head`: (base, dep) dicts already read; `mode`: 'seek' | 'sequential'
+        | 'reference'.
+
+        Parameter sets (see sylc.export_range_mvc): read from the first
+        access unit, a start point carries the sets in force before it, for
+        the session that will start there; after a seek nothing is known of
+        what came before, and a start point is one only if it carries what
+        its own slices use."""
+        from sylc import export_range_mvc as mx
+        from sylc.export_range_mvc import Pair
+        history = mx.ParameterSets() if mode == 'sequential' else None
+
+        exits = self._segment_exits_ms()
+
+        def reads():
+            yield from head
+            past = 0                # access units read past the current exit
+            while True:
+                ok, base, dep = self._dmx.read_next_frame_pair()
+                if not ok:
+                    return
+                if self._segments and isinstance(base, dict):
+                    seg = int(getattr(self._dmx, '_idx', 0))
+                    base['_segment'] = seg
+                    ts = base.get('timestamp')
+                    if ts is not None and ts >= exits[seg] - 2:
+                        # Past the segment's OUT in decoding order: a picture
+                        # shown before it may still need this access unit as
+                        # its reference. Read a few more, then go on to the
+                        # next clip; what is shown after the OUT is dropped.
+                        past += 1
+                        if past > self._EXIT_LOOKAHEAD:
+                            past = 0
+                            if not self._dmx._advance():
+                                return
+                            continue
+                    else:
+                        past = 0 if ts is None or ts < exits[seg] - 2 else past
+                yield base, dep
+
+        index, warned, past_entry = 0, False, False
+        seg_seen = None
+        entry_seg = self._entry_segment(entry_ms, origin_ms)
+        last_log = time.monotonic()
+        for base, dep in reads():
+            if self._cancel.is_set():
+                return
+            if not base or 'data' not in base:
+                continue
+            data = bytes(base['data'])
+            ts = int(base.get('timestamp') or 0)
+            dep_data = bytes(dep['data']) if dep and 'data' in dep else b''
+            dep_ts = dep.get('timestamp') if dep_data else None
+            start = None
+            seg = int(base.get('_segment', 0)) if self._segments else 0
+            if self._segments and seg != seg_seen:
+                # The first access unit of a playlist clip: where the reader
+                # landed for it (decoding can start there, with the clip's
+                # parameter sets) -- 'first' only for a clip read from its
+                # own beginning, whose leading pictures need nothing before.
+                seg_seen = seg
+                trimmed = float(self._segments[seg].get('trim_head_s') or 0.0) > 0.0
+                start = 'junction' if (seg or trimmed) else 'first'
+            elif index == 0 and mode != 'seek':
+                start = 'first'
+            elif mode != 'reference' and not past_entry:
+                start = self._start_of(data, dep_data or None,
+                                       bool(base.get('isKeyframe')), mode == 'seek')
+            index += 1
+            headers = b''
+            if mode == 'seek':
+                if start and not mx.self_sufficient(data, dep_data):
+                    start = None
+            elif history is not None and not past_entry:
+                if start and not self._segments:
+                    # (a playlist clip gets its own head's sets, _range_run)
+                    headers = history.replay()
+                history.note(data)
+                if dep_data:
+                    history.note(dep_data)
+            if entry_ms is not None and (seg, ts) > (entry_seg, entry_ms + tol_ms):
+                # No start point at or before the entry can follow a picture
+                # shown after it: stop looking for one.
+                past_entry = True
+            elif entry_ms is not None and time.monotonic() - last_log > 10.0:
+                last_log = time.monotonic()
+                logger.info('[EXPORT] MVC range: reaching the start, at %.1f s of %.1f s',
+                            (ts - origin_ms) / 1000.0, (entry_ms - origin_ms) / 1000.0)
+            if dep_ts is not None and abs(int(dep_ts) - ts) > tol_ms:
+                if mode == 'seek':
+                    raise _ViewsOutOfStep(f'base at {ts} ms, dependent at {int(dep_ts)} ms')
+                if not warned:
+                    warned = True
+                    logger.warning('[EXPORT] MVC range: the two views carry different times '
+                                   '(base %d ms, dependent %d ms), as in the whole export',
+                                   ts, int(dep_ts))
+            yield Pair(ts, data, dep_data, start, None if dep_ts is None else int(dep_ts),
+                       headers, int(base.get('_segment', 0)) if isinstance(base, dict) else 0)
+
+    def _range_run(self, pairs, entry_ms, tol_ms, origin_ms, gate, seeking):
+        """Decode `pairs` and hand out the pictures the gate takes. Returns
+        'done', 'failed', 'cancelled', 'retry' when a seek landed where the
+        range cannot be served and nothing was handed out yet, or 'resume'
+        when, after a seek, the stream needs what only a reading from its
+        first access unit has (a slice uses parameter sets sent before the
+        start point, or the two views stop arriving in step): the pictures
+        handed out so far (self._range_delivered of them) are right, the rest
+        takes that reading; self._range_resume_reason says which.
+
+        A picture time the stream never gives (an access unit its demuxer
+        lost) is not a shorter range: its slot holds the picture on screen
+        then, with a warning (sylc.export_range.missing_slots)."""
+        from sylc import export_range_mvc as mx
+        clock = mx.PictureClock()
+        audit = mx.ParameterAudit() if seeking else None
+        self._range_delivered = 0
+        self._range_resume_reason = None
+        frame_s = 1.0 / float(self.metadata()['fps_float'])
+        pending, dep_pool = [], {}  # as in frames(): bases by POC, dependents by POC
+        st = {'received': 0, 'last_poc': None, 'delivered': 0, 'no_dep': 0, 'shown': None}
+        self.range_start_point = None
+
+        def collect():
+            new = []
+            self._drain(new, dep_pool)
+            st['received'] += len(new)
+            pending.extend(new)
+            return len(new)
+
+        def pack(left, right):
+            return _pack_i420(left[0], left[1], left[2],
+                              right[0], right[1], right[2], swap=self._swap_views)
+
+        def leave(poc, left):
+            """The next picture in display order: its verdict and its frame,
+            after one (verdict, frame) per slot the stream skipped before it."""
+            if st['last_poc'] is not None and poc <= st['last_poc']:
+                raise mx.MvcRangeError(
+                    f"display order violated: picture order count {poc} after {st['last_poc']}")
+            st['last_poc'] = poc
+            if self._segments:
+                seg_of, t_ms = clock.out_with_segment()
+                t = (t_ms - origin_ms) / 1000.0
+            else:
+                seg_of, t = None, (clock.out() - origin_ms) / 1000.0
+            right = dep_pool.pop(poc, None)
+            if seg_of is not None and t * 1000.0 >= self._segment_exits_ms()[seg_of] - tol_ms:
+                return              # shown after its segment's OUT: decoded as a reference only
+            for k in [k for k in dep_pool if k < poc - 8]:
+                dep_pool.pop(k, None)
+            if self._segments and st['shown'] is not None and t <= st['shown'][0] + tol_ms / 1000.0:
+                # A playlist segment entered inside its clip: the sequence
+                # reader hands out the pictures from the key picture before
+                # its IN; they are shown before it, on time already exported.
+                return
+            if st['shown'] is not None and not gate.before(t):
+                try:
+                    holes = missing_slots(st['shown'][0], t, frame_s)
+                except TimeJump as e:
+                    raise mx.MvcRangeError(str(e))
+                for hole in holes:
+                    verdict = gate.admit(hole)
+                    if verdict == 'skip':
+                        continue
+                    if verdict == 'fail':
+                        yield verdict, None
+                        return
+                    logger.warning('[EXPORT] MVC range: the source has no picture at %.3f s '
+                                   '-> the previous one is held', hole)
+                    yield verdict, pack(*st['shown'][1])
+                    if verdict == 'last':
+                        return
+            st['shown'] = (t, (left, left if right is None else right))
+            verdict = gate.admit(t)
+            if verdict in ('skip', 'fail'):
+                yield verdict, None
+                return
+            if right is None:
+                st['no_dep'] += 1
+                right = left        # as the whole export does
+            yield verdict, pack(left, right)
+
+        def hand_out(poc, left):
+            """Run leave(); returns (frames to yield, 'failed' | 'last' | None)."""
+            frames = []
+            for verdict, frame in leave(poc, left):
+                if verdict == 'fail':
+                    return frames, 'failed'
+                if frame is not None:
+                    frames.append(frame)
+                if verdict == 'last':
+                    return frames, 'last'
+            return frames, None
+
+        def flush():
+            """Every picture the decoder still holds, handed out in display
+            order; returns 'failed' | 'last' | 'cancelled' | None."""
+            rounds = quiet = 0
+            while rounds < 64 and quiet < REORDER_DEPTH + 2:
+                quiet = 0 if collect() else quiet + 1
+                rounds += 1
+            pending.sort(key=lambda x: x[0])
+            while pending:
+                if self._cancel.is_set():
+                    return 'cancelled'
+                poc, left = pending.pop(0)
+                frames, end = hand_out(poc, left)
+                for frame in frames:
+                    st['delivered'] += 1
+                    yield frame
+                if end in ('failed', 'last'):
+                    return end
+            return None
+
+        # A playlist (lot 4): the segment being decoded, and the time of the
+        # first access unit read after a junction (the next clip's entry).
+        seg_now, seg_entry_ms = None, None
+        done = False
+        try:
+            for what, pair in mx.feed_plan(pairs, entry_ms, tol_ms,
+                                           entry_segment=self._entry_segment(entry_ms, origin_ms)):
+                if self._cancel.is_set():
+                    return 'cancelled'
+                if what != 'reset' and self._segments:
+                    if seg_now is not None and pair.segment != seg_now:
+                        # A junction: the previous clip's pictures all leave,
+                        # then a fresh decoding session takes the next clip
+                        # from its entry point (the sequence reader landed on
+                        # one before the IN), as at the start of a range.
+                        end = yield from flush()
+                        if end in ('failed', 'cancelled'):
+                            return end
+                        if end == 'last':
+                            done = True
+                            break
+                        # Same decoding session, as the player keeps it; the
+                        # next clip's parameter sets first (its landing need
+                        # not carry them, the dependent view's in particular).
+                        dep_pool.clear()
+                        st['last_poc'] = None
+                        seg_entry_ms = pair.ts_ms
+                        logger.info('[EXPORT] MVC playlist: segment %d from %.3f s',
+                                    pair.segment + 1, (pair.ts_ms - origin_ms) / 1000.0)
+                        self._feed_au(self._clip_head_sets(pair.segment))
+                    elif seg_entry_ms is not None and pair.ts_ms < seg_entry_ms:
+                        # Shown before the entry point it follows: it needs the
+                        # pictures before the landing, which were never read.
+                        continue
+                    seg_now = pair.segment
+                if what == 'reset':
+                    if self._session_fed:
+                        self._new_session()
+                    clock.reset()
+                    pending.clear()
+                    dep_pool.clear()
+                    st['received'], st['last_poc'], st['shown'] = 0, None, None
+                    if audit is not None:
+                        audit.reset()
+                    continue
+                self._keep.clear()  # previous AU consumed (synchronous decode)
+                if clock.fed_count == 0:
+                    if self._segments:
+                        self._feed_au(self._clip_head_sets(pair.segment))
+                    self.range_start_point = ((pair.ts_ms - origin_ms) / 1000.0, pair.start)
+                    logger.info('[EXPORT] MVC range: decoding from %.3f s (start point: %s)',
+                                *self.range_start_point)
+                    if pair.headers:
+                        self._feed_au(pair.headers)
+                if audit is not None:
+                    audit.feed(pair.base)
+                    if pair.dep:
+                        audit.feed(pair.dep)
+                clock.fed(pair.ts_ms, pair.segment)
+                self._session_fed = True
+                self._feed_au(pair.base + pair.dep)
+                collect()
+                if len(pending) > REORDER_DEPTH:
+                    pending.sort(key=lambda x: x[0])
+                    while len(pending) > REORDER_DEPTH and not done:
+                        poc, left = pending.pop(0)
+                        frames, end = hand_out(poc, left)
+                        for frame in frames:
+                            st['delivered'] += 1
+                            yield frame
+                        if end == 'failed':
+                            return 'failed'
+                        done = end == 'last'
+                if done:
+                    break
+            if self._cancel.is_set():
+                return 'cancelled'
+            # The decoder still holds pictures of the access units it was given:
+            # take them all, the last ones of the range may be among them, and
+            # the count below needs every one.
+            rounds = quiet = 0
+            while rounds < 64 and quiet < REORDER_DEPTH + 2:
+                quiet = 0 if collect() else quiet + 1
+                rounds += 1
+            if not done:
+                pending.sort(key=lambda x: x[0])
+                while pending and not done:
+                    if self._cancel.is_set():
+                        return 'cancelled'
+                    poc, left = pending.pop(0)
+                    frames, end = hand_out(poc, left)
+                    for frame in frames:
+                        st['delivered'] += 1
+                        yield frame
+                    if end == 'failed':
+                        return 'failed'
+                    done = end == 'last'
+                if not done:
+                    gate.source_ended()
+            if st['received'] != clock.fed_count:
+                # One access unit, one picture: without that a picture took
+                # the time of another and every later one is off.
+                self.error = (f"MVC decoder returned {st['received']} pictures for "
+                              f'{clock.fed_count} access units: picture times cannot '
+                              f'be trusted on this stream')
+                return 'failed'
+            return 'done'
+        except mx.StaleParameters as e:
+            self._range_delivered = st['delivered']
+            self._range_resume_reason = ('a picture uses parameter sets sent before the '
+                                         'start point')
+            logger.info('[EXPORT] MVC range: %s is used but was not sent since the start '
+                        'point', e)
+            return 'resume'
+        except (mx.LateLanding, _ViewsOutOfStep) as e:
+            if seeking and st['delivered'] == 0:
+                return 'retry'
+            if seeking and isinstance(e, _ViewsOutOfStep):
+                # After a seek the two views are paired by their times; read
+                # from the first access unit they are paired by their order,
+                # which nothing can put out of step.
+                self._range_delivered = st['delivered']
+                self._range_resume_reason = f'the two views stopped arriving in step ({e})'
+                logger.info('[EXPORT] MVC range: views out of step after a seek (%s)', e)
+                return 'resume'
+            self.error = ('MVC range: no start point at or before the range start'
+                          if isinstance(e, mx.LateLanding)
+                          else f'MVC range: views out of step ({e})')
+            return 'failed'
+        except mx.MvcRangeError as e:
+            self.error = f'MVC range: {e}'
+            return 'failed'
+        finally:
+            if st['no_dep']:
+                logger.warning('[EXPORT] MVC range: %d picture(s) had no dependent view '
+                               '(left eye duplicated, as the whole export does)', st['no_dep'])
+
+    def _range_frames(self):
+        """The pictures of the range, three readings from the fastest to the
+        surest: with a demuxer seek (containers proven only), without seek
+        but decoding from the last IDR before the entry, and -- on
+        SYLC_EXPORT_RANGE_MVC_SKIP=0 -- decoding everything from the first
+        access unit."""
+        from sylc import export_range_mvc as mx
+        m = self.metadata()
+        rng = self.range
+        frame_s = 1.0 / float(m['fps_float'])
+        tol_ms = 1000.0 * tolerance_s(frame_s)
+        gate = RangeGate(rng, frame_s)
+        attempts = []
+        skip = 0                    # pictures a reading with a seek handed out
+        try:
+            ok, base, dep = self._dmx.read_next_frame_pair()
+            if not ok or not base or 'data' not in base:
+                self.error = 'MVC demuxer returned no access unit'
+                return
+            # Zero of the timeline: the first access unit of a demuxer that
+            # has just been opened -- for a playlist, the global timeline's
+            # own zero (the first segment's IN; what comes before is pre-roll).
+            origin_ms = 0 if self._segments else int(base.get('timestamp') or 0)
+            entry_ms = (None if rng.start_s is None
+                        else origin_ms + int(round(rng.start_s * 1000.0)))
+            head = [(base, dep)]    # None once the demuxer has sought
+            if not mx.skip_enabled():
+                mode, reason = 'reference', f'{mx.SKIP_ENV}=0, every access unit is decoded'
+            elif entry_ms is None:
+                mode, reason = 'sequential', None
+            else:
+                reason = self._no_seek_reason('mvc', self._container)
+                mode = 'sequential' if reason else 'seek'
+            if mode == 'seek':
+                for guard in SEEK_GUARDS_S:
+                    if self._cancel.is_set():
+                        return
+                    head = None
+                    target_ms = max(0, int(entry_ms - origin_ms - guard * 1000.0))
+                    gate = RangeGate(rng, frame_s)
+                    try:
+                        sought = self._dmx.seek(target_ms) is not False
+                    except Exception as e:
+                        logger.warning('[EXPORT] MVC range: demuxer seek failed: %s', e)
+                        sought = False
+                    outcome = 'seek refused'
+                    if sought:
+                        outcome = yield from self._range_run(
+                            self._range_pairs((), 'seek', tol_ms, origin_ms, entry_ms),
+                            entry_ms, tol_ms, origin_ms, gate, True)
+                    attempts.append('seek -%.0f s: %s' % (guard, outcome))
+                    if outcome in ('done', 'failed', 'cancelled'):
+                        return
+                    if outcome == 'resume':
+                        # No other landing changes what the stream sent before
+                        # the start point: only a reading from its first
+                        # access unit knows.
+                        skip = self._range_delivered
+                        reason = ('%s; the %d picture(s) already handed out are not '
+                                  'read again' % (self._range_resume_reason, skip))
+                        break
+                else:
+                    reason = 'no usable landing in %d seeks' % len(SEEK_GUARDS_S)
+                mode = 'sequential'
+            if reason:
+                logger.info('[EXPORT] range: MVC read without seeking (%s)', reason)
+            if head is None:
+                # A demuxer that never sought, at its first access unit.
+                try:
+                    self._dmx.close()
+                except Exception:
+                    pass
+                self._dmx, self._container = self._open_demuxer()
+                head = ()
+            gate = RangeGate(rng, frame_s)
+            outcome = yield from _after(skip, self._range_run(
+                self._range_pairs(head, mode, tol_ms, origin_ms, entry_ms),
+                None if mode == 'reference' else entry_ms, tol_ms, origin_ms, gate, False))
+            attempts.append(f'{mode}: {outcome}')
+        finally:
+            self._gate_done(gate, attempts)
+
     def frames(self):
+        if self.range is None and self._segments:
+            # A whole playlist is the range of its whole timeline: the reading
+            # that knows each picture's time, so the pre-roll before an IN
+            # stays out.
+            self.range = ExportRange(0.0, None)
+        if self.range is not None:
+            yield from self._range_frames()
+            return
         max_frames = self.opts.get('max_frames')
         pending = []                # [(poc_base, (yl,ul,vl))] sorted lazily
         dep_pool = {}               # poc_mvc -> (yr,ur,vr)
@@ -1206,13 +2500,7 @@ class MVCAdapter(_BaseAdapter):
 
     def close(self):
         super().close()
-        if self._dec is not None and self._edge is not None:
-            try:
-                with self._lock:
-                    self._edge.edge264_free(self._ctypes.byref(self._dec))
-            except (OSError, RuntimeError):
-                pass
-            self._dec = None
+        self._free_session()
         if self._dmx is not None:
             try:
                 self._dmx.close()
@@ -1252,24 +2540,79 @@ class Synth3DAdapter(_BaseAdapter):
     included), not the previous one."""
 
     supports_tonemap = True
+    supports_range = True
 
     _WARMUP_S = 12.0       # ORT/TRT session build + first map (verified cache)
     _INFER_WAIT_S = 0.05   # one worker cycle (33-41ms measured) + margin
+    # A range does not start cold: the pictures of this long BEFORE the entry
+    # go through the conversion and are thrown away, so the depth at the first
+    # exported picture carries the history it would have had in the film.
+    # PROVISIONAL value, not measured yet (tools_dev/export_range_check.py
+    # preroll). SYLC_EXPORT_RANGE_PREROLL_S overrides it; 0 switches it off.
+    _RANGE_PREROLL_S = 3.0
+    _RANGE_PREROLL_ENV = 'SYLC_EXPORT_RANGE_PREROLL_S'
+
+    # HDR export lot 3: an HDR film is synthesized and read back in 10 bits
+    # (HDR by NVENC, or SDR by the screen's conversion of each eye); the ffmpeg
+    # chain stays for SYLC_EXPORT_SDR_GPU=0
+    hdr_pictures = True
+    _HDR_ELSE = 'Choose SDR.'
+
+    def _default_picture(self, label):
+        return _default_reencoded_picture(label)
 
     def __init__(self, desc, opts):
         super().__init__(desc, opts)
         self._renderer = None
         self._hwnd = None
+        self._ten_bits = False      # the renderer is fed 10-bit planes (an HDR film)
+        self._colour_set = False    # the source's colour selectors were given to it
 
     def metadata(self):
         if self._meta:
             return self._meta
-        m = self._probe_metadata()
+        m = self._shown_geometry(self._probe_metadata())
         per_w, per_h = m['width'], m['height']
         self._apply_hdr_policy(m)
         m = self._finalise_meta(m, per_w, per_h, 1)   # FSBS canvas, L then R
+        self._ten_bits = self._pack_mode is not None
+        m['src_pix_fmt'] = 'yuv420p10le' if self._ten_bits else 'yuv420p'
+        m['src_frame_bytes'] = per_w * per_h * 3 // 2 * (2 if self._ten_bits else 1)
         self._meta = m
         return self._meta
+
+    _DEPTH_ENV = 'SYLC_EXPORT_DEPTH_AS_SCREEN'
+
+    def _apply_colour_selectors(self):
+        """The renderer is told the colour selectors the screen gives the same
+        film, so the depth model sees the picture the screen shows:
+        - an HDR film (10 bits, lot 3): its matrix and transfer (PQ: canonical
+          prep; HLG: untouched);
+        - an SDR film: what the display paths give it (matrix by its tag, or
+          by size: HD BT.709, SD BT.601; transfer 0) -- HEVC, and since the SDR
+          colour fix the edge264 / MVC path too (SYLC_HD_MATRIX=0: a non-HEVC
+          film gets nothing, as that path kept the legacy 0/0);
+        - the ffmpeg-chain rollback: nothing.
+        SYLC_EXPORT_DEPTH_AS_SCREEN=0: an SDR film gets nothing, as before."""
+        m = self._meta
+        if not m:
+            return
+        from sylc.export_sdr import matrix_sel_for, transfer_sel_for
+        if self._pack_mode is not None:
+            matrix_sel = int(m.get('src_matrix_sel', 2))
+            transfer_sel = transfer_sel_for(m.get('src_transfer'), False)
+        elif (m.get('tonemap') or os.environ.get(self._DEPTH_ENV, '1') == '0'
+              or (m.get('codec_name') != 'hevc' and os.environ.get('SYLC_HD_MATRIX', '1') == '0')):
+            return
+        else:
+            from sylc.lavf_hevc_source import resolve_color_names
+            coded_w = m['height'] if int(m.get('rotation') or 0) % 180 else m['width']
+            space, _trc = resolve_color_names(m.get('src_space') or None,
+                                              m.get('src_transfer') or None, coded_w)
+            matrix_sel, transfer_sel = matrix_sel_for(space), 0
+        self._renderer.set_color_params(matrix_sel, transfer_sel)
+        logger.info('[EXPORT] synth3d: colour selectors matrix=%d transfer=%d (as on screen)',
+                    matrix_sel, transfer_sel)
 
     def open(self):
         s3d = self.desc.get('synth3d') or {}
@@ -1308,26 +2651,173 @@ class Synth3DAdapter(_BaseAdapter):
 
     def _synthesize(self, y, u, v, wait_s):
         r = self._renderer
-        r.set_yuv_frame(y, u, v)
+        if not self._colour_set:
+            self._colour_set = True
+            self._apply_colour_selectors()
+        if self._ten_bits:
+            from sylc.export_sdr import PLANE_SCALE
+            r.set_yuv_frame16(y, u, v, None, None, None, PLANE_SCALE)
+        else:
+            r.set_yuv_frame(y, u, v)
         r.present(0)
         if wait_s > 0:
             time.sleep(wait_s)
         r.present(0)   # consume THIS frame's map (per-frame inference)
 
-    def frames(self):
+    def _range_preroll_s(self):
+        raw = os.environ.get(self._RANGE_PREROLL_ENV)
+        if raw is not None:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = -1.0
+            if value >= 0.0:        # also rejects NaN
+                return value
+        return self._RANGE_PREROLL_S
+
+    def _range_frames(self):
+        """The pictures of self.range, converted. The pre-roll pictures the
+        reader hands out first are converted too and not read back."""
         import numpy as np
         m = self.metadata()
         w, h = m['width'], m['height']
         y_sz, c_sz = w * h, (w // 2) * (h // 2)
-        fb_in = y_sz + 2 * c_sz
+        if self._segments:
+            reader = timed = None
+            source = self._playlist_timed(m['src_frame_bytes'], preroll_s=self._range_preroll_s())
+        else:
+            reader = self._range_reader(m['src_frame_bytes'],
+                                        preroll_s=self._range_preroll_s(),
+                                        pix_fmt=m['src_pix_fmt'])
+            timed = reader.frames()
+            source = ((t, data, reader.in_range(t)) for t, data in timed)
+        state = {'cold': True, 'preroll': 0}
+        sample = '<u2' if self._ten_bits else np.uint8
+
+        def convert(data):
+            buf = np.frombuffer(data, sample)
+            y = buf[:y_sz].reshape(h, w)
+            u = buf[y_sz:y_sz + c_sz].reshape(h // 2, w // 2)
+            v = buf[y_sz + c_sz:].reshape(h // 2, w // 2)
+            if state['cold']:
+                # Session warm-up, as on the whole-film path: keep feeding the
+                # first picture until the depth service has published a map.
+                state['cold'] = False
+                deadline = time.monotonic() + self._WARMUP_S
+                while (time.monotonic() < deadline
+                       and not self._cancel.is_set()):
+                    self._synthesize(y, u, v, self._INFER_WAIT_S)
+                    time.sleep(0.05)
+            self._synthesize(y, u, v, self._INFER_WAIT_S)
+
+        def inside():
+            for t, data, wanted in source:
+                if self._cancel.is_set():
+                    return
+                if wanted:
+                    yield t, data
+                else:
+                    convert(data)
+                    state['preroll'] += 1
+
+        try:
+            for data in cfr_slots(inside(), 1.0 / float(m['fps_float'])):
+                if self._cancel.is_set():
+                    break
+                convert(data)
+                yield self._read_back()
+        finally:
+            source.close()
+            if timed is not None:
+                timed.close()
+            logger.info('[EXPORT] synth3d range: %d pre-roll picture(s) converted '
+                        'and not exported', state['preroll'])
+            if reader is not None:
+                self._range_done(reader)
+
+    def _playlist_timed(self, frame_bytes, preroll_s=0.0):
+        """(global time, picture, inside the range) of the playlist's
+        windows, clip after clip, each read by the exact reader of lot 1 (the
+        HDR -> SDR filter kept). Sets error / range_first_pts_s / last."""
+        from sylc import export_playlist as xp
+        m = self.metadata()
+        frame_s = 1.0 / float(m['fps_float'])
+        origins = {}
+
+        def origin(path):
+            if path not in origins:
+                origins[path] = probe_time_origin(path, _ffprobe_path(), _NO_WINDOW,
+                                                  video_stream=m['playlist_video_streams'][path])
+            return origins[path]
+
+        rng = self.range or ExportRange(0.0, None)
+        try:
+            windows = xp.windows(self._segments, lambda p: origin(p).video_start_s,
+                                 rng.start_s, rng.end_s, frame_s)
+        except xp.PlaylistError as e:
+            self.error = str(e)
+            return
+        first = last = None
+        tol = tolerance_s(frame_s)
+        for k, w in enumerate(windows):
+            # A window that reaches its segment's natural end is read to the
+            # clip's end: a clip a picture shorter than its playlist entry
+            # then leaves a hole the CFR slots hold, instead of failing.
+            seg = self._segments[w.index]
+            open_end = w.to_segment_end and not float(seg.get('trim_tail_s') or 0.0)
+            reader = TimedFrameReader(
+                ffmpeg=_ffmpeg_path(), path=w.path, frame_bytes=frame_bytes,
+                video_stream=m['playlist_video_streams'][w.path],
+                origin=origin(w.path), frame_s=frame_s,
+                rng=ExportRange(w.local_start_s, None if open_end else w.local_end_s),
+                preroll_s=preroll_s if k == 0 else 0.0,
+                vf_prefix=(m.get('tonemap_filter') or _TONEMAP_FILTER) if m.get('tonemap') else '',
+                seek=seek_enabled(),
+                passthrough_args=ffmpeg_passthrough_args(_ffmpeg_path()),
+                creationflags=_NO_WINDOW, cancel=self._cancel,
+                on_proc=self._procs.append, pix_fmt=m['src_pix_fmt'])
+            timed = reader.frames()
+            try:
+                for t, data in timed:
+                    if self._cancel.is_set():
+                        return
+                    if open_end and t > w.local_end_s + tol:
+                        break                   # past the segment's OUT
+                    yield w.global_start_s + (t - w.local_start_s), data, reader.in_range(t)
+            finally:
+                timed.close()
+            if reader.error:
+                if not self._cancel.is_set():
+                    self.error = f'segment {w.index + 1} ({os.path.basename(w.path)}): {reader.error}'
+                return
+            if first is None and reader.first_pts_s is not None:
+                first = w.global_start_s + reader.first_pts_s - w.local_start_s
+            if reader.last_pts_s is not None:
+                last = w.global_start_s + reader.last_pts_s - w.local_start_s
+            logger.info('[EXPORT] playlist segment %d (%s): %.3f .. %.3f s of the clip',
+                        w.index + 1, os.path.basename(w.path), w.local_start_s, w.local_end_s)
+        self.range_first_pts_s, self.range_last_pts_s = first, last
+
+    def frames(self):
+        if self.range is None and self._segments:
+            self.range = ExportRange(0.0, None)     # a whole playlist: every window
+        if self.range is not None:
+            yield from self._range_frames()
+            return
+        import numpy as np
+        m = self.metadata()
+        w, h = m['width'], m['height']
+        y_sz, c_sz = w * h, (w // 2) * (h // 2)
+        fb_in = m['src_frame_bytes']
+        sample = '<u2' if self._ten_bits else np.uint8
         max_frames = self.opts.get('max_frames')
         cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-i', self.path,
-               '-map', '0:v:0']
+               '-map', f"0:v:{m.get('video_stream', 0)}"]
         if max_frames:
             cmd += ['-frames:v', str(int(max_frames))]
         if m.get('tonemap'):
-            cmd += ['-vf', _TONEMAP_FILTER]
-        cmd += ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-']
+            cmd += ['-vf', m.get('tonemap_filter') or _TONEMAP_FILTER]
+        cmd += ['-f', 'rawvideo', '-pix_fmt', m['src_pix_fmt'], '-']
         logger.info('[EXPORT] synth3d decode: %s', ' '.join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0,
@@ -1347,7 +2837,7 @@ class Synth3DAdapter(_BaseAdapter):
                     reached_eof = True
                     torn_bytes = len(data)
                     break
-                buf = np.frombuffer(data, np.uint8)
+                buf = np.frombuffer(data, sample)
                 y = buf[:y_sz].reshape(h, w)
                 u = buf[y_sz:y_sz + c_sz].reshape(h // 2, w // 2)
                 v = buf[y_sz + c_sz:].reshape(h // 2, w // 2)
@@ -1364,13 +2854,7 @@ class Synth3DAdapter(_BaseAdapter):
                 if self._cancel.is_set():
                     break
                 self._synthesize(y, u, v, self._INFER_WAIT_S)
-                r = self._renderer
-                yl, ul, vl = (r.synth3d_read_plane(0), r.synth3d_read_plane(1),
-                              r.synth3d_read_plane(2))
-                yr, ur, vr = (r.synth3d_read_plane(3), r.synth3d_read_plane(4),
-                              r.synth3d_read_plane(5))
-                yield _pack_i420(yl, ul, vl, yr, ur, vr,
-                                 swap=self._swap_views)
+                yield self._read_back()
         finally:
             try:
                 proc.stdout.close()
@@ -1388,6 +2872,12 @@ class Synth3DAdapter(_BaseAdapter):
                                   f'{fb_in} bytes) — truncated or corrupt'
                                   + (f': {tail}' if tail else ''))
             _kill(proc)
+
+    def _read_back(self):
+        """The six warped planes of the picture just synthesized -> the
+        canvas the encoder reads (8-bit as before, or lot 1's picture modes)."""
+        r = self._renderer
+        return self._pack(*(r.synth3d_read_plane(k) for k in range(6)))
 
     def close(self):
         super().close()
@@ -1423,13 +2913,20 @@ def build_adapter(desc, opts):
 # subprocess helpers
 # ---------------------------------------------------------------------------
 def _read_exact(pipe, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = pipe.read(n - len(buf))
-        if not chunk:
+    """n bytes from the pipe, fewer only at its end. readinto one buffer per
+    picture: pipe.read(k) allocates k bytes for every chunk the pipe hands
+    over (64 KiB on Windows), however small -- ~190 allocations of what was
+    left of a 10-bit 4K picture made a whole-film export ~7x slower."""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        k = pipe.readinto(view[got:])
+        if not k:
             break
-        buf += chunk
-    return bytes(buf)
+        got += k
+    view.release()
+    return bytes(buf) if got == n else bytes(buf[:got])
 
 
 def _drain_stream(stream, sink, chunk=1024):
@@ -1522,6 +3019,13 @@ class MVHEVCExporter(QThread):
         self.source_desc = dict(source_desc)
         self.out_path = out_path
         self.opts = dict(opts or {})
+        # The range of the film to export (sylc.export_range), None for the
+        # whole film. A range that makes no sense is refused here, before any
+        # thread or tool is started (ValueError).
+        self.range = ExportRange.from_opts(self.opts)
+        # Timeline seconds of the first / last picture of an exported range.
+        self.range_first_pts_s = None
+        self.range_last_pts_s = None
         self._cancelled = threading.Event()
         self._workdir = None
         self._adapter = None
@@ -1531,6 +3035,14 @@ class MVHEVCExporter(QThread):
         # for Tier 2, the layer-NAL survival counts (vcl_total, vcl_layer_gt0).
         self.mode = None
         self.layer_nal_counts = None
+        # Why a requested direct copy of a range was given up for a re-encode
+        # (None while the copy was not given up).
+        self.copy_fallback_reason = None
+        # HDR export: 'hdr' / 'sdr' for an HDR source once decided, None for SDR
+        self.picture = None
+        self._src_hdr = None
+        self._src_meta = None
+        self._remux_failure = None      # why the whole-film copy could not be made
         # Readable after completion. audio_status is 'copy'/'transcode->aac'/
         # 'none'/'failed' — 'failed' used to be a log line only, so a movie
         # could come back silent with the export still reported as a success.
@@ -1622,7 +3134,10 @@ class MVHEVCExporter(QThread):
     def _preflight_space(self):
         src_size = self._source_bytes()
         remux = (self.source_desc.get('kind') == 'mvhevc'
-                 and not self.opts.get('force_reencode'))
+                 and not self.opts.get('force_reencode')
+                 and self.range is None        # a range is always re-encoded
+                 # an HDR film asked in SDR is converted, never copied
+                 and not (self.opts.get('picture') == 'sdr' and self._source_hdr()))
         if remux:
             # Tier 1 stages a full copy in the workdir, plus a second full-size
             # file when the audio has to be transcoded; the destination then
@@ -1648,12 +3163,35 @@ class MVHEVCExporter(QThread):
                 self.source_desc.get('eye_order'),
                 self.source_desc.get('swap_eyes'),
                 self.opts.get('swap_eyes'))
-            if (self.source_desc.get('kind') == 'mvhevc'
+            # An HDR source asked in SDR is converted: no copy path keeps it.
+            to_sdr = (self.opts.get('picture') == 'sdr'
+                      and self.source_desc.get('kind') == 'mvhevc' and self._source_hdr())
+            if self.source_desc.get('kind') == 'mvhevc' and self._source_hdr():
+                self.picture = 'sdr' if to_sdr else 'hdr'
+            if to_sdr:
+                logger.info('[EXPORT] HDR source asked in SDR -> converted and re-encoded '
+                            '(a copy would keep it HDR)')
+            if self.range is not None:
+                # A range is cut on exact pictures; the container copy paths
+                # cut on whole GOPs, so a range never takes them. The direct
+                # copy of a range (`range_copy`, lot 3) copies the samples
+                # between two cut points of the file; when it cannot, the
+                # same range is re-encoded (never an HDR source).
+                if self.opts.get('range_copy') and not to_sdr:
+                    self._ck()
+                    if self._attempt_range_copy(eye_swap_requested):
+                        return
+                logger.info('[EXPORT] range requested -> reencode (%s .. %s s)',
+                            self.range.start_s, self.range.end_s)
+            elif (self.source_desc.get('kind') == 'mvhevc'
                     and not self.opts.get('force_reencode')
-                    and not eye_swap_requested):
+                    and not eye_swap_requested and not to_sdr):
                 self._ck()
                 if self._attempt_remux():
                     return
+                if self._remux_failure:
+                    # said, never silent: the menu promised a copy
+                    self._copy_fallback(self._remux_failure, scope='film')
             elif self.source_desc.get('kind') == 'mvhevc' and eye_swap_requested:
                 logger.info(
                     '[EXPORT] MV-HEVC eye swap requested -> reencode required '
@@ -1681,6 +3219,7 @@ class MVHEVCExporter(QThread):
             probe = probe_mv_hevc_container(path)
         except Exception as e:
             logger.warning('[EXPORT] remux impossible (box-probe failed: %s) -> reencodage', e)
+            self._remux_failure = f'box probe failed: {e}'
             return False
         self._ck()
         mode = 'remux-tier1' if probe['conformant'] else 'remux-tier2'
@@ -1697,9 +3236,183 @@ class MVHEVCExporter(QThread):
             raise
         except Exception as e:
             logger.warning('[EXPORT] remux impossible (%s) -> reencodage', e)
+            self._remux_failure = str(e) or type(e).__name__
             self.mode = None
             self.layer_nal_counts = None
             return False
+
+    # ---- lot 3: direct copy of a range (export_range_copy) ----------------
+    # Returns True when the copy finished (exportFinished emitted); False when
+    # the range is to be re-encoded instead, the reason in
+    # copy_fallback_reason, the log and a 'fallback' progress message. A
+    # cancellation propagates; so does a lack of room (a re-encode would need
+    # it too); an HDR source is never re-encoded: its failure is announced.
+    def _attempt_range_copy(self, eye_swap_requested):
+        from sylc import export_range_copy as xc
+        src = self.source_desc['path']
+        if self.source_desc.get('kind') != 'mvhevc':
+            return self._copy_fallback('direct copy of a range applies to MV-HEVC sources only')
+        if not xc.copy_allowed():
+            return self._copy_fallback(f'direct copy is turned off ({xc.COPY_ENV}=0)')
+        hdr = None
+        cut = os.path.join(self._workdir, 'range_cut.mov')
+        try:
+            meta = probe_metadata(src)
+            hdr = _hdr_transfer(meta)
+            origin = probe_time_origin(src, _ffprobe_path(), _NO_WINDOW,
+                                       video_stream=int(meta.get('video_stream') or 0))
+            meta['format_start_s'] = origin.format_start_s
+            meta['video_start_s'] = origin.video_start_s
+            if eye_swap_requested:
+                raise xc.CopyUnavailable('swapping the eyes needs the pictures re-encoded')
+            track, points = xc.track_and_points(src, check_cancel=self._ck)
+            plan = xc.plan_copy(track, points, self.range)
+            mode = 'range-copy' if track.conformant else 'range-copy-tier2'
+        except _Cancelled:
+            raise
+        except Exception as e:
+            return self._copy_failed(e, hdr)
+        # Room, refused before a byte is copied. B: the pictures, A: the
+        # sound (decoded to AAC 384 kb/s, or ALAC up to ~1.2 MB/s). Peak in
+        # the working folder: the cut and the assembled file during the mux
+        # (2B + A), then the assembled file and the vexu rewrite once the
+        # cut is gone (2B + 2A); the elementary-stream chain holds the cut,
+        # the stream and its mux at once (3B + A). One more copy of the
+        # file at the destination (a move across volumes copies it).
+        B = plan.bytes
+        codec = meta.get('audio_codec')
+        A = 0 if not codec else int(plan.span_s * (1_200_000 if codec == 'alac' else 53_000))
+        peak = 2 * B + 2 * A if mode == 'range-copy' else 3 * B + 2 * A
+        self._require_free(self._workdir, int(peak * 1.05), 'temporary working folder')
+        dest_dir = os.path.dirname(os.path.abspath(self.out_path)) or '.'
+        os.makedirs(dest_dir, exist_ok=True)
+        self._require_free(dest_dir, int((B + A) * 1.05), 'destination folder')
+        logger.info('[EXPORT] range copy (%s): %d pictures, %.6f .. %.6f s, %d bytes',
+                    mode, plan.pictures, plan.first_s, plan.last_s, plan.bytes)
+        self.mode = mode
+        try:
+            hashes = self._write_range_cut(xc, track, plan, cut, mode)
+            self._ck()
+            audio = self._extract_audio(meta, mode=mode, entry_s=plan.first_s,
+                                        span_s=plan.span_s)
+            self._ck()
+            if track.conformant:
+                out = self._mux_range_copy(cut, audio, mode, track.movie_timescale)
+                if out != cut:
+                    os.remove(cut)
+                    if plan.trimmed_tail:
+                        xc.restore_cut_duration(out, plan.span_s)
+                self._ck()
+                xc.restore_sample_entry(out, track.entry)
+                if xc.verify_allowed():
+                    self._emit_step('validating', mode)
+                    xc.verify_copy(out, plan, hashes, self._cancelled.is_set)
+            else:
+                out = self._remux_tier2(None, src=cut, mode=mode, audio=audio)
+                if plan.trimmed_tail:
+                    xc.restore_cut_duration(out, plan.span_s)
+                for done_with in (cut, os.path.join(self._workdir, 'tier2_video.hevc')):
+                    if os.path.exists(done_with):
+                        os.remove(done_with)
+            self._ck()
+            self.range_first_pts_s, self.range_last_pts_s = plan.first_s, plan.last_s
+            self._finalize(out, mode, done_extra={'pictures': plan.pictures})
+            return True
+        except xc.Cancelled:
+            raise _Cancelled() from None
+        except _Cancelled:
+            raise
+        except Exception as e:
+            return self._copy_failed(e, hdr)
+
+    def _source_hdr(self):
+        """The source's HDR transfer ('smpte2084' / 'arib-std-b67') or None,
+        read once; None when it cannot be read (the adapter will say why)."""
+        if self._src_hdr is None:
+            try:
+                self._src_meta = probe_metadata(self.source_desc['path'])
+                self._src_hdr = _hdr_transfer(self._src_meta) or ''
+            except Exception:
+                self._src_meta, self._src_hdr = None, ''
+        return self._src_hdr or None
+
+    def _hdr_reencode_refusal(self):
+        """Why an HDR source cannot be re-encoded in HDR here, or None."""
+        from sylc import nvenc_mvhevc as nv
+        if self._src_meta and dv_without_base(self._src_meta):
+            return 'this Dolby Vision source has no HDR10 or HLG base layer'
+        if not nv.allowed():
+            return f're-encoding in HDR is turned off ({nv.ENV}=0)'
+        ok, why = nv.available()
+        return None if ok else (f'keeping HDR when re-encoding needs an NVIDIA GPU that '
+                                f'encodes two-view HEVC in 10 bits ({why})')
+
+    def _copy_fallback(self, reason, scope='range'):
+        self.copy_fallback_reason = reason
+        logger.warning('[EXPORT] %s copy impossible (%s) -> reencode', scope, reason)
+        self.progress.emit({'step': 'fallback', 'mode': 'reencode', 'reason': reason,
+                            'scope': scope})
+        return False
+
+    def _copy_failed(self, error, hdr):
+        reason = str(error) or type(error).__name__
+        if _storage_failure(error):
+            raise error
+        if hdr:
+            self._source_hdr()
+            refusal = self._hdr_reencode_refusal()
+            if refusal:
+                raise RuntimeError(f'direct copy of the range failed ({reason}) and this '
+                                   f'HDR source cannot be re-encoded in HDR here: '
+                                   f'{refusal}') from error
+        # Anything else -- a refused cut, a check of the copied file (ours or
+        # our decoder's), a tool that failed -- gives the range to the re-encode.
+        self.mode = None
+        self.layer_nal_counts = None
+        self.audio_status = None
+        self.audio_error = None
+        self.range_first_pts_s = self.range_last_pts_s = None
+        for name in os.listdir(self._workdir):          # leave the room to the re-encode
+            try:
+                os.remove(os.path.join(self._workdir, name))
+            except OSError:
+                pass
+        return self._copy_fallback(reason)
+
+    def _write_range_cut(self, xc, track, plan, cut, mode):
+        last = [0.0]
+
+        def progress(done, total):
+            now = time.monotonic()
+            if done >= total or now - last[0] >= 0.25:
+                last[0] = now
+                self.progress.emit({'step': 'copy', 'mode': mode,
+                                    'bytes_done': done, 'bytes_total': total})
+        try:
+            return xc.write_cut(track, plan, cut, self._cancelled.is_set, progress)
+        except xc.Cancelled:
+            raise _Cancelled() from None
+
+    def _mux_range_copy(self, cut, audio, mode, movie_timescale):
+        """Mux the cut video with its audio, retaining the edit's time base."""
+        if not audio:
+            return cut
+        self._emit_step('muxing', mode)
+        out = os.path.join(self._workdir, 'range_copy.mov')
+        cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y', '-i', cut, '-i', audio,
+               '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-tag:v', 'hvc1',
+               '-use_editlist', '1', '-movie_timescale', str(movie_timescale), '-f', 'mov', out]
+        logger.info('[EXPORT] range copy mux: %s', ' '.join(cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                creationflags=_NO_WINDOW)
+        self._register(proc)
+        _, err = proc.communicate()
+        if self._cancelled.is_set():
+            raise _Cancelled()
+        if proc.returncode != 0 or not (os.path.isfile(out) and os.path.getsize(out) > 0):
+            raise RuntimeError(f'range copy mux failed (rc={proc.returncode}): '
+                               f'{(err or b"").decode("utf-8", "replace")[-400:]}')
+        return out
 
     def _emit_step(self, step, mode):
         self.progress.emit({'step': step, 'mode': mode})
@@ -1772,11 +3485,13 @@ class MVHEVCExporter(QThread):
         return out_mov
 
     # ---- Tier 2: extract the video ES (layer NALs intact) -> MP4Box mux ----
-    def _remux_tier2(self, probe):
-        src = self.source_desc['path']
-        meta = probe_metadata(src)
+    def _remux_tier2(self, probe, src=None, mode='remux-tier2', audio=_UNSET):
+        """`src`: the file whose video is extracted (default: the source);
+        `audio` given: the sound already prepared, none extracted here."""
+        meta = probe_metadata(self.source_desc['path'])
+        src = src or self.source_desc['path']
 
-        self._emit_step('extracting', 'remux-tier2')
+        self._emit_step('extracting', mode)
         hevc_path = os.path.join(self._workdir, 'tier2_video.hevc')
         cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y', '-i', src,
                '-map', '0:v:0', '-c:v', 'copy', '-bsf:v', 'hevc_mp4toannexb',
@@ -1795,21 +3510,20 @@ class MVHEVCExporter(QThread):
         vcl_total, vcl_layer1 = _count_layer_nals(hevc_path)
         self.layer_nal_counts = (vcl_total, vcl_layer1)
         if vcl_total <= 0:
-            raise RuntimeError('tier-2 extraction produced no VCL NALs')
+            raise _IncompatibleVideo('tier-2 extraction produced no VCL NALs')
         ratio = vcl_layer1 / vcl_total
         if ratio < 0.35:      # expect ~0.5 (base+dependent view); generous floor
-            raise RuntimeError(f'tier-2 layer-NAL survival check failed: '
-                               f'{vcl_layer1}/{vcl_total} ({ratio:.2f}) — dependent view lost')
+            raise _IncompatibleVideo(f'tier-2 layer-NAL survival check failed: '
+                                     f'{vcl_layer1}/{vcl_total} ({ratio:.2f}) — dependent view lost')
 
-        audio = self._extract_audio(meta, mode='remux-tier2')
+        if audio is _UNSET:
+            audio = self._extract_audio(meta, mode=mode)
         self._ck()
 
-        self._emit_step('muxing', 'remux-tier2')
+        self._emit_step('muxing', mode)
         tmp_mov = os.path.join(self._workdir, 'tier2_mux.mov')
-        rng = 'on' if meta['range_full'] else 'off'
-        colr = 'colr=nclx,%s,%s,%s,%s' % (meta['colorprim'], meta['transfer'],
-                                          meta['colormatrix'], rng)
-        vspec = '%s:fps=%s:%s' % (hevc_path.replace('\\', '/'), meta['fps_str'], colr)
+        vspec = '%s:fps=%s:%s' % (hevc_path.replace('\\', '/'), meta['fps_str'],
+                                  _colr_spec(meta))
         cmd = [MP4BOX, '-add', vspec]
         if audio:
             cmd += ['-add', audio.replace('\\', '/')]
@@ -1849,19 +3563,23 @@ class MVHEVCExporter(QThread):
         # destination and swapping with os.replace() means the previous file
         # survives every failure, and no reader can ever observe a half-written
         # .mov at the final path.
-        staged = self.out_path + '.sylc-part'
         try:
-            if os.path.exists(staged):
-                os.remove(staged)
-            shutil.move(tmp_mov, staged)
-            os.replace(staged, self.out_path)
-        except BaseException:
+            self._ck()
+            os.replace(tmp_mov, self.out_path)
+        except OSError as e:
+            if e.errno != errno.EXDEV and getattr(e, 'winerror', None) != 17:
+                raise
+            fd, staged = tempfile.mkstemp(suffix='.sylc-part', dir=dst_dir)
+            os.close(fd)
             try:
-                if os.path.exists(staged):
+                self._copy_cancelable(tmp_mov, staged)
+                self._ck()
+                os.replace(staged, self.out_path)
+            finally:
+                try:
                     os.remove(staged)
-            except OSError:
-                pass
-            raise
+                except FileNotFoundError:
+                    pass
         logger.info('[EXPORT] mode=%s audio=%s output=%s', mode, self.audio_status,
                     self.out_path)
         payload = {'step': 'done', 'mode': mode, 'audio_status': self.audio_status}
@@ -1890,7 +3608,18 @@ class MVHEVCExporter(QThread):
     def _run_reencode(self):
         self.mode = 'reencode'
         self._adapter = build_adapter(self.source_desc, self.opts)
+        if self.range is not None and not self._adapter.supports_range:
+            # Refused before any probe or decode: an adapter that ignores the
+            # range would export the whole film under the range's name.
+            raise RuntimeError(
+                'range export is not available for this kind of source yet '
+                f"(kind={self.source_desc.get('kind')})")
         meta = self._adapter.metadata()
+        if meta.get('hdr_transfer'):
+            # what the adapter made of an HDR source, for the validation
+            # (10 bits and the transfer kept, or 8-bit SDR) and the caller
+            self._src_hdr = meta['hdr_transfer']
+            self.picture = 'hdr' if meta.get('hdr_encode') == 'nvenc' else 'sdr'
         self._ck()
         self._adapter.open()
         self._ck()
@@ -1934,6 +3663,9 @@ class MVHEVCExporter(QThread):
         # artifact-free (A/B-proven per burst on real scene-cut content).
         fpsf = float(meta.get('fps_float') or 24.0)
         keyint = max(24, int(round(2.0 * fpsf)))
+        nvenc = meta.get('hdr_encode') == 'nvenc'
+        if nvenc:
+            return self._encode_frames(meta, out_hevc, keyint, nvenc=True)
         cmd = [X265, '--multiview-config', cfg, '--num-views', '2',
                '--input-res', f"{meta['per_view_w']}x{meta['per_view_h']}",
                '--fps', meta['fps_str'], '--input-csp', 'i420', '--input-depth', '8',
@@ -1944,7 +3676,28 @@ class MVHEVCExporter(QThread):
                '--colormatrix', meta['colormatrix'],
                '--range', 'full' if meta['range_full'] else 'limited',
                '--preset', preset, '--crf', crf, '--output', out_hevc]
-        logger.info('[EXPORT] x265: %s', ' '.join(cmd))
+        return self._encode_frames(meta, out_hevc, keyint, cmd=cmd)
+
+    def _encode_frames(self, meta, out_hevc, keyint, cmd=None, nvenc=False):
+        """Feed the adapter's canvases to the encoder: x265 (8 bits, `cmd`),
+        or the NVENC two-view tool (10 bits, HDR export) whose stream then
+        gets its second layer declared as Apple's profile reads it."""
+        encoder = 'x265'
+        nvenc_raw = None
+        if nvenc:
+            from sylc import hevc_layers
+            from sylc import nvenc_mvhevc as nv
+            encoder = 'NVENC'
+            nvenc_raw = out_hevc + '.nvenc'
+            cmd = nv.command(
+                meta['per_view_w'], meta['per_view_h'], meta['fps_str'], nvenc_raw,
+                preset='fast' if self.opts.get('quality') == 'fast' else 'quality',
+                transfer=meta.get('src_hdr_kind') or 'pq',
+                primaries=_CICP_PRIM.get(meta.get('colorprim'), 9),
+                matrix=_CICP_MATRIX.get(meta.get('colormatrix'), 9),
+                full_range=bool(meta.get('range_full')), mastering=meta.get('mastering'),
+                max_cll=meta.get('max_cll'), max_fall=meta.get('max_fall'), keyint=keyint)
+        logger.info('[EXPORT] %s: %s', encoder, ' '.join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, bufsize=0, creationflags=_NO_WINDOW)
         self._register(proc)
@@ -1954,6 +3707,11 @@ class MVHEVCExporter(QThread):
         total = meta.get('nb_frames') or 0
         if not total and meta.get('duration_s') and meta.get('fps_float'):
             total = int(round(meta['duration_s'] * meta['fps_float']))
+        if self.range is not None:
+            # The range, not the film: a closed range has an exact picture
+            # count, an open end runs to the last picture of the source.
+            total = self.range.expected_frames(
+                float(meta.get('fps_float') or 24.0), meta.get('duration_s'))
         if max_frames:
             total = min(total, max_frames) if total else max_frames
         self._total = total or 0
@@ -1975,11 +3733,11 @@ class MVHEVCExporter(QThread):
 
         self._frames_done = 0
         self.progress.emit({
-            'step': 'encoding', 'mode': self.mode,
+            'step': 'encoding', 'mode': self.mode, 'encoder': encoder,
             'frames_done': 0, 'total_frames': self._total,
             'fps': 0.0, 'eta_s': -1,
         })
-        fb = meta['frame_bytes']
+        fb = meta['frame_bytes'] * (2 if nvenc else 1)       # 10-bit samples: two bytes
         t0 = time.monotonic()
         last_emit = 0.0
         broken = False
@@ -2002,7 +3760,7 @@ class MVHEVCExporter(QThread):
                     fps = self._x265_fps or (self._frames_done / el if el > 0 else 0.0)
                     eta = ((self._total - self._frames_done) / fps
                            if fps > 0 and self._total else -1)
-                    self.progress.emit({'step': 'encoding', 'mode': self.mode,
+                    self.progress.emit({'step': 'encoding', 'mode': self.mode, 'encoder': encoder,
                                         'frames_done': self._frames_done,
                                         'total_frames': self._total, 'fps': round(fps, 2),
                                         'eta_s': int(eta) if eta >= 0 else -1})
@@ -2016,8 +3774,18 @@ class MVHEVCExporter(QThread):
         if self._cancelled.is_set():
             raise _Cancelled()
         log = ''.join(self._x265_log)
-        if broken or rc != 0 or not (os.path.isfile(out_hevc) and os.path.getsize(out_hevc) > 0):
-            raise RuntimeError(f'x265 failed (rc={rc}, frames={self._frames_done})\n{log[-800:]}')
+        written = nvenc_raw or out_hevc
+        if broken or rc != 0 or not (os.path.isfile(written) and os.path.getsize(written) > 0):
+            raise RuntimeError(f'{encoder} failed (rc={rc}, frames={self._frames_done})\n{log[-800:]}')
+        if nvenc:
+            try:
+                n = hevc_layers.fix_secondary_profile(nvenc_raw, out_hevc, 10,
+                                                      cancelled=self._cancelled.is_set)
+            except hevc_layers.Cancelled:
+                raise _Cancelled() from None
+            os.remove(nvenc_raw)
+            logger.info('[EXPORT] NVENC stream: second layer declared Multiview Main10 '
+                        '(%d parameter set(s))', n)
         # The encoder is happy — but the SOURCE side may have died quietly.
         # Checked BEFORE the frame-count check: when the decoder failed outright
         # its own message ("ffmpeg decode of the source failed (rc=...)") tells
@@ -2028,11 +3796,15 @@ class MVHEVCExporter(QThread):
             raise RuntimeError(f'source decode failed after {self._frames_done} '
                                f'frame(s): {adapter_error}')
         if self._frames_done <= 0:
+            if self.range is not None:
+                raise RuntimeError('range export produced no picture in the range')
             raise RuntimeError('adapter produced no frames')
         self._check_completeness(max_frames)
+        self.range_first_pts_s = getattr(self._adapter, 'range_first_pts_s', None)
+        self.range_last_pts_s = getattr(self._adapter, 'range_last_pts_s', None)
         self.frames_done = self._frames_done
         self.frames_expected = self._total
-        self.progress.emit({'step': 'encoded', 'mode': self.mode, 'frames_done': self._frames_done,
+        self.progress.emit({'step': 'encoded', 'mode': self.mode, 'encoder': encoder, 'frames_done': self._frames_done,
                             'total_frames': self._total, 'fps': round(self._x265_fps, 2),
                             'eta_s': 0})
 
@@ -2050,6 +3822,19 @@ class MVHEVCExporter(QThread):
         few frames can never block a good export."""
         if max_frames:
             return                       # deliberate slice (preview / tests)
+        if self.range is not None and self.range.end_s is not None:
+            # The 90 % rule measures against an estimate of the film's length.
+            # A closed range needs no estimate: the reader itself fails the
+            # export when the start or the end picture never arrives, and a
+            # dead decoder shows as its return code (both raised before this).
+            if self._frames_done != self._total:
+                logger.warning('[EXPORT] range: %d pictures written for %d computed '
+                               '(source timestamps are not on a constant grid)',
+                               self._frames_done, self._total)
+            return
+        # An open-ended range ("from here to the end") has no exit picture to
+        # wait for: it keeps the whole export's check, against what is left of
+        # the film after its entry (self._total).
         expected, done = self._total, self._frames_done
         if expected <= 0 or done >= expected:
             return
@@ -2110,7 +3895,29 @@ class MVHEVCExporter(QThread):
             pass
 
     # ---- stage 4: audio extraction/transcode from the ORIGINAL source ----
-    def _extract_audio(self, meta, mode=None):
+    # How long before the entry picture the sound of a range starts decoding.
+    _RANGE_SOUND_GUARD_S = 1.0
+
+    # ffmpeg's own default layout for a number of channels (what it guesses
+    # for a stream that names none).
+    _DEFAULT_LAYOUTS = {1: 'mono', 2: 'stereo', 3: '2.1', 4: '4.0', 5: '5.0',
+                        6: '5.1', 7: '6.1', 8: '7.1'}
+
+    @classmethod
+    def _layout_filter(cls, meta):
+        """The filter that names the channel layout of a sound that has none,
+        or None. A decoder can hand its samples out as "6 channels" with no
+        layout (seen: AAC 5.1 described by its own channel table); the AAC
+        encoder refuses that. The channels keep their order (measured: each
+        one comes back in its own place) and take the layout ffmpeg itself
+        assumes for that count -- the one a player hears."""
+        layout = (meta.get('audio_layout') or '').strip().lower()
+        if layout and layout != 'unknown' and not layout.endswith('channels'):
+            return None
+        name = cls._DEFAULT_LAYOUTS.get(int(meta.get('audio_channels') or 0))
+        return 'channelmap=channel_layout=%s' % name if name else None
+
+    def _extract_audio(self, meta, mode=None, entry_s=None, span_s=None):
         codec = meta.get('audio_codec')
         if not codec:
             self.audio_status = 'none'
@@ -2128,6 +3935,21 @@ class MVHEVCExporter(QThread):
             dur = max_frames / meta['fps_float']
         src_path = self.source_desc['path']
         cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y']
+        rng = self.range
+        if self._playlist_segments():
+            return self._playlist_audio(meta, codec)
+        if rng is not None:
+            # First the short way, with a seek; when ffmpeg cannot decode the
+            # sound from there (a stream that describes its channels in its
+            # first packets only: every seek-and-decode fails), the sure way,
+            # decoded from the first sample and cut at the same place.
+            window = {'entry_s': entry_s, 'span_s': span_s}
+            out = self._range_audio(meta, codec, src_path, seek=True, last=False, **window)
+            if out is None and self._range_audio_sought:
+                logger.info('[EXPORT] range sound: not decodable after a seek -> decoded '
+                            'from its first sample')
+                out = self._range_audio(meta, codec, src_path, seek=False, last=True, **window)
+            return out
         if dur:
             cmd += ['-t', f'{dur:.6f}']
         cmd += ['-i', src_path, '-map', '0:a:0', '-vn']
@@ -2137,9 +3959,205 @@ class MVHEVCExporter(QThread):
             cmd += ['-c:a', 'copy', '-f', fmt, out]
             action = 'copy'
         else:
+            named = self._layout_filter(meta)
+            if named:
+                cmd += ['-af', named]
             out = os.path.join(self._workdir, 'audio.aac')
             cmd += ['-c:a', 'aac', '-b:a', '384k', '-f', 'adts', out]
             action = 'transcode->aac'
+        return self._run_audio(cmd, codec, action, out)
+
+    def _playlist_segments(self):
+        """The playlist this export reads (lot 4), or None."""
+        from sylc.export_playlist import segments_of
+        d = self.source_desc
+        if (d.get('kind') not in ('mvc', 'synth3d') or d.get('mvc_container') == 'dual'
+                or d.get('dep_path')):
+            return None
+        return segments_of(d)
+
+    _PLAYLIST_RATE = 48000
+
+    def _playlist_audio(self, meta, codec):
+        """The sound of the playlist's windows (or of the range's), each cut
+        on its pictures to the sample, end to end, one AAC encode. A Blu-ray
+        sound is never copied: the junctions are made on decoded samples."""
+        from sylc import export_playlist as xp
+        segs = self._playlist_segments()
+        frame_s = 1.0 / float(meta.get('fps_float') or 24.0)
+        origins = {}
+
+        def origin(path):
+            if path not in origins:
+                streams = meta.get('playlist_video_streams', {})
+                rank = streams.get(path)
+                if rank is None:
+                    clip = meta if path == self.source_desc['path'] else probe_metadata(path)
+                    rank = clip.get('video_stream', 0)
+                origins[path] = probe_time_origin(path, _ffprobe_path(), _NO_WINDOW,
+                                                  video_stream=rank)
+            return origins[path]
+
+        rng = self.range or ExportRange(None, None)
+        windows = xp.windows(segs, lambda p: origin(p).video_start_s,
+                             rng.start_s, rng.end_s, frame_s)
+        rate = self._PLAYLIST_RATE
+        channels = int(meta.get('audio_channels') or 2)
+        out = os.path.join(self._workdir, 'audio.aac')
+        enc_cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y', '-f', 'f32le', '-ar', str(rate),
+                   '-ac', str(channels), '-i', '-']
+        named = self._layout_filter(meta)
+        if named:
+            enc_cmd += ['-af', named]
+        enc_cmd += ['-c:a', 'aac', '-b:a', '384k', '-f', 'adts', out]
+        logger.info('[EXPORT] playlist sound encoder: %s', ' '.join(enc_cmd))
+        enc_err = tempfile.TemporaryFile()
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=enc_err, creationflags=_NO_WINDOW)
+        self._register(enc)
+
+        def give_up(why):
+            self.audio_error = why
+            self.audio_status = 'failed'
+            logger.warning('[EXPORT] playlist sound failed -> video only: %s', why)
+            _kill(enc)
+            return None
+
+        try:
+            for w in windows:
+                self._ck()
+                o = origin(w.path)
+                n = int(round((w.local_end_s - w.local_start_s + frame_s) * rate))
+                entry_rel = o.video_start_s + w.local_start_s - o.format_start_s
+                seek_in = max(0.0, entry_rel - self._RANGE_SOUND_GUARD_S)
+                cut = entry_rel - seek_in
+                start = probe_audio_start(w.path, _ffprobe_path(), _NO_WINDOW)
+                silence = ((start - o.format_start_s - seek_in) - cut
+                           if start is not None else 0.0)
+                chain = ([f'adelay=delays={silence * 1000.0:.3f}:all=1'] if silence > 0.0005
+                         else [f'atrim=start={cut:.6f}'] if cut > 0.0 else [])
+                chain += ['asetpts=PTS-STARTPTS', f'aresample={rate}', 'apad',
+                          f'atrim=end_sample={n}']
+                cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y']
+                if seek_in > 0.0:
+                    cmd += ['-ss', f'{seek_in:.6f}']
+                cmd += ['-i', w.path, '-map', '0:a:0', '-vn', '-af', ','.join(chain),
+                        '-ac', str(channels), '-ar', str(rate), '-f', 'f32le', '-']
+                logger.info('[EXPORT] playlist sound, segment %d: %s', w.index + 1, ' '.join(cmd))
+                err_file = tempfile.TemporaryFile()
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_file,
+                                        creationflags=_NO_WINDOW)
+                self._register(proc)
+                got, want = 0, n * channels * 4
+                try:
+                    while True:            # 1 MiB at a time: never a whole window in memory
+                        chunk = proc.stdout.read(1 << 20)
+                        if not chunk:
+                            break
+                        got += len(chunk)
+                        enc.stdin.write(chunk)
+                except OSError as e:
+                    _kill(proc)
+                    return give_up(f'segment {w.index + 1}: the encoder stopped ({e})')
+                proc.wait()
+                if self._cancelled.is_set():
+                    _kill(enc)
+                    raise _Cancelled()
+                if proc.returncode != 0 or got != want:
+                    err_file.seek(0)
+                    why = err_file.read().decode('utf-8', 'replace').strip()[-300:]
+                    return give_up(why or f'segment {w.index + 1}: {got} bytes of sound, '
+                                          f'{want} wanted')
+            enc.stdin.close()
+            enc.wait()
+        except _Cancelled:
+            raise
+        except BaseException:
+            _kill(enc)
+            raise
+        if self._cancelled.is_set():
+            raise _Cancelled()
+        if enc.returncode != 0 or not (os.path.isfile(out) and os.path.getsize(out) > 0):
+            enc_err.seek(0)
+            return give_up(enc_err.read().decode('utf-8', 'replace').strip()[-300:]
+                           or 'the sound encoder failed')
+        self.audio_status = 'transcode->aac'
+        return out
+
+    def _range_audio(self, meta, codec, src_path, seek, last, entry_s=None, span_s=None):
+        """The sound of the range, decoded after a seek (`seek`) or from the
+        first sample of the file. Sets self._range_audio_sought: whether a
+        seek was really made (a range from the first picture has none). With
+        `last` false a failure is not the final word and is not reported.
+        `entry_s` / `span_s` replace the range's own entry and length (a
+        direct copy starts on its cut point and lasts as its pictures do)."""
+        cmd = [_ffmpeg_path(), '-v', 'error', '-nostdin', '-y']
+        rng = self.range
+        # The sound of a range is cut on the picture's own timestamps.
+        # `-ss` before `-i` counts from the container's start; when the
+        # sound is DECODED ffmpeg trims it to the sample (measured: the
+        # cut is within 2 ms). A stream COPY cannot be used here: it is
+        # cut on the video keyframe, 100 ms to 2 s early (measured). So a
+        # range always decodes: ALAC back to ALAC (lossless), everything
+        # else to AAC.
+        #
+        # The cut follows the PICTURE: the sound starts at the timestamp
+        # of the entry picture, an open start being the first picture of
+        # the film. Where the sound stream itself starts later than that
+        # picture, the missing stretch is silence -- without it the sound
+        # would play early by as much.
+        #
+        # The seek aims a guard BEFORE the entry and the cut itself is
+        # made on the decoded samples (atrim). A seek straight to the
+        # entry loses the whole first block of the file when the entry
+        # falls inside it (measured on MKV/AC-3, whose sound starts 5 ms
+        # before the picture: every "from the first picture" range came
+        # out 26 ms early), and a guard also absorbs a late landing.
+        frame_s = 1.0 / float(meta['fps_float'])
+        fmt_start = float(meta['format_start_s'])
+        entry = float(meta['video_start_s']) + (
+            entry_s if entry_s is not None else (rng.start_s or 0.0))
+        entry_rel = entry - fmt_start          # counted from the container's start
+        seek_in = max(0.0, entry_rel - self._RANGE_SOUND_GUARD_S) if seek else 0.0
+        self._range_audio_sought = seek_in > 0.0
+        if seek_in > 0.0:
+            cmd += ['-ss', f'{seek_in:.6f}']
+        cmd += ['-i', src_path, '-map', '0:a:0', '-vn']
+        # From here the clock is the decoder's: 0 is the seek point (or
+        # the container's start).
+        cut = entry_rel - seek_in
+        sound_start = probe_audio_start(src_path, _ffprobe_path(), _NO_WINDOW)
+        silence = ((sound_start - fmt_start - seek_in) - cut
+                   if sound_start is not None else 0.0)
+        chain = []
+        if silence > 0.0005:
+            chain.append(f'adelay=delays={silence * 1000.0:.3f}:all=1')
+            logger.info('[EXPORT] range sound: the sound stream starts %.3f s after '
+                        'the entry picture -> silence added', silence)
+        elif cut > 0.0:
+            chain.append(f'atrim=start={cut:.6f}')
+        if chain:
+            chain.append('asetpts=PTS-STARTPTS')
+        named = self._layout_filter(meta)
+        if named:
+            chain.append(named)
+        if chain:
+            cmd += ['-af', ','.join(chain)]
+        span = span_s if span_s is not None else rng.span_s(frame_s)
+        if span is not None:
+            cmd += ['-t', f'{span:.6f}']
+        if codec == 'alac':
+            out = os.path.join(self._workdir, 'audio.m4a')
+            cmd += ['-c:a', 'alac', '-f', 'ipod', out]
+            action = 'transcode->alac'
+        else:
+            out = os.path.join(self._workdir, 'audio.aac')
+            cmd += ['-c:a', 'aac', '-b:a', '384k', '-f', 'adts', out]
+            action = 'transcode->aac'
+        return self._run_audio(cmd, codec, action, out,
+                               final=last or not self._range_audio_sought)
+
+    def _run_audio(self, cmd, codec, action, out, final=True):
         logger.info('[EXPORT] audio %s (%s): %s', action, codec, ' '.join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                 creationflags=_NO_WINDOW)
@@ -2152,8 +4170,15 @@ class MVHEVCExporter(QThread):
             # cost the user a whole re-encode — but it is no longer SILENT:
             # audio_status is surfaced in the completion payload, so a movie
             # never comes back mute while the export claims total success.
+            diagnostic = (err or b'').decode('utf-8', 'replace').strip()
+            self.audio_error = diagnostic[-300:]
+            if self.range is not None and (
+                    proc.returncode in (-errno.ENOSPC, (-errno.ENOSPC) % 256, (-errno.ENOSPC) % 2**32)
+                    or 'no space left on device' in diagnostic.lower()):
+                raise OSError(errno.ENOSPC, self.audio_error or 'no space left on device', out)
+            if not final:
+                return None             # the caller has another way to try
             self.audio_status = 'failed'
-            self.audio_error = (err or b'').decode('utf-8', 'replace').strip()[-300:]
             logger.warning('[EXPORT] audio extraction failed (%s) — muxing video-only: %s',
                            codec, self.audio_error)
             return None
@@ -2164,10 +4189,7 @@ class MVHEVCExporter(QThread):
     def _mux(self, meta, hevc, audio, out_mov):
         self.progress.emit({'step': 'muxing', 'mode': self.mode, 'frames_done': self._frames_done,
                             'total_frames': self._total, 'fps': 0.0, 'eta_s': -1})
-        rng = 'on' if meta['range_full'] else 'off'
-        colr = 'colr=nclx,%s,%s,%s,%s' % (meta['colorprim'], meta['transfer'],
-                                          meta['colormatrix'], rng)
-        vspec = '%s:fps=%s:%s' % (hevc.replace('\\', '/'), meta['fps_str'], colr)
+        vspec = '%s:fps=%s:%s' % (hevc.replace('\\', '/'), meta['fps_str'], _colr_spec(meta))
         cmd = [MP4BOX, '-add', vspec]
         if audio:
             cmd += ['-add', audio.replace('\\', '/')]
@@ -2195,18 +4217,18 @@ class MVHEVCExporter(QThread):
         # MP4Box writing lhvC and inject_vexu writing vexu are the two steps
         # that make this an Apple spatial file rather than "some HEVC", so both
         # are asserted on the FINAL bytes, not assumed from their own return.
-        probe = probe_mv_hevc_container(mov)
+        probe = probe_mv_hevc_container(mov, strict_io=True)
         if probe['sample_entry'] != 'hvc1':
-            raise RuntimeError(f"post-export validation: video sample entry is "
-                               f"{probe['sample_entry']!r}, expected 'hvc1'")
+            raise _IncompatibleVideo(f"post-export validation: video sample entry is "
+                                     f"{probe['sample_entry']!r}, expected 'hvc1'")
         if not probe['has_hvcC'] or not probe['has_lhvC']:
-            raise RuntimeError(
+            raise _IncompatibleVideo(
                 f"post-export validation: missing "
                 f"{'hvcC' if not probe['has_hvcC'] else 'lhvC'} box — the second view's "
                 f"parameter sets are not described, so this is not a valid MV-HEVC file")
         if not probe['has_vexu']:
-            raise RuntimeError('post-export validation: no vexu box — the file would '
-                               'not be recognised as Apple spatial video')
+            raise _IncompatibleVideo('post-export validation: no vexu box — the file would '
+                                     'not be recognised as Apple spatial video')
         try:
             from sylc.vexu_injector import read_vexu
             vexu = read_vexu(mov)
@@ -2214,8 +4236,8 @@ class MVHEVCExporter(QThread):
             raise RuntimeError(f'post-export validation: vexu box present but '
                                f'unreadable: {e}') from None
         if not (vexu.get('stri', 0) & 0x03) == 0x03:
-            raise RuntimeError(f'post-export validation: vexu stri=0x{vexu.get("stri", 0):02x} '
-                               f'does not declare both eye views present')
+            raise _IncompatibleVideo(f'post-export validation: vexu stri=0x{vexu.get("stri", 0):02x} '
+                                     f'does not declare both eye views present')
         # hfov: hard requirement on the paths where WE wrote the spatial
         # signalling (reencode / tier-2 mux + injection). Tier-1 keeps an
         # authored file's own metadata untouched, so absence there is the
@@ -2223,8 +4245,8 @@ class MVHEVCExporter(QThread):
         want_hfov = self._vexu_kwargs().get('hfov_mdeg')
         if want_hfov is not None:
             got_hfov = vexu.get('hfov_mdeg')
-            if mode in ('reencode', 'remux-tier2') and got_hfov != want_hfov:
-                raise RuntimeError(
+            if mode in ('reencode', 'remux-tier2', 'range-copy-tier2') and got_hfov != want_hfov:
+                raise _IncompatibleVideo(
                     f'post-export validation: hfov box missing or wrong '
                     f'(got {got_hfov}, wanted {want_hfov}) — the Vision Pro '
                     f'would fall back to a default field of view')
@@ -2234,12 +4256,28 @@ class MVHEVCExporter(QThread):
         logger.info('[EXPORT] validation: sample_entry=hvc1 hvcC+lhvC+vexu ok, vexu=%s', vexu)
         j = subprocess.run(
             [_ffprobe_path(), '-v', 'error', '-select_streams', 'v:0',
-             '-show_entries', 'stream=view_ids_available', '-of', 'json', mov],
+             '-show_entries', 'stream=view_ids_available,pix_fmt,color_transfer', '-of', 'json', mov],
             capture_output=True, text=True, creationflags=_NO_WINDOW)
+        if j.returncode:
+            raise RuntimeError(f'post-export ffprobe failed (rc={j.returncode}): {j.stderr[-400:]}')
         st = (json.loads(j.stdout or '{}').get('streams') or [{}])[0]
         if st.get('view_ids_available') != '0,1':
-            raise RuntimeError(f"post-export validation: view_ids_available="
-                               f"{st.get('view_ids_available')!r} (expected '0,1')")
+            raise _IncompatibleVideo(f"post-export validation: view_ids_available="
+                                     f"{st.get('view_ids_available')!r} (expected '0,1')")
+        if mode == 'reencode':
+            # what the second layer declares: Apple's HEVC Stereo Video Profile
+            from sylc import hevc_layers
+            ten = self.picture == 'hdr'
+            ok, why = hevc_layers.stereo_profile_ok(hevc_layers.layer_profiles(mov), 10 if ten else 8)
+            if not ok:
+                raise _IncompatibleVideo(f'post-export validation: {why}')
+            if ten:
+                want = self._src_hdr
+                if st.get('pix_fmt') != 'yuv420p10le' or (want and st.get('color_transfer') != want):
+                    raise _IncompatibleVideo(
+                        f"post-export validation: an HDR export came out as "
+                        f"{st.get('pix_fmt')} / {st.get('color_transfer')} (expected "
+                        f"yuv420p10le / {want})")
         self._validate_dogfood(mov)
 
     def _validate_dogfood(self, mov, max_pairs=60):
@@ -2283,6 +4321,24 @@ class MVHEVCExporter(QThread):
         if wd and os.path.isdir(wd):
             shutil.rmtree(wd, ignore_errors=True)
         self._workdir = None
+
+
+class _IncompatibleVideo(RuntimeError):
+    """The candidate file's video did not pass a structural or stereo check."""
+
+
+# How the tools say the disk is full (ffmpeg, MP4Box, Windows' own wording).
+_DISK_FULL = ('no space left on device', 'not enough space on the disk', 'disk full')
+
+
+def _storage_failure(error):
+    """True when a failure of the direct copy is the storage's: an OS error
+    (room, drive, rights) or a tool reporting a full disk. A re-encode of the
+    range would hit the same wall, so the export stops there instead."""
+    if isinstance(error, OSError):
+        return True
+    text = str(error).lower()
+    return any(marker in text for marker in _DISK_FULL)
 
 
 class _Cancelled(Exception):

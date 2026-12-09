@@ -281,6 +281,14 @@ class ArchiveExportMixin:
         h = info.get('height') or 0
         return (sm == 'sbs' and 0 < w < 2560) or (sm == 'tab' and 0 < h < 1600)
 
+    def _with_playlist(self, desc):
+        """A disc the player plays through a playlist exports as it plays:
+        every segment, entered and left where the playlist says (lot 4)."""
+        segs = getattr(self, '_pending_feature_segments', None)
+        if segs:
+            desc['segments'] = [dict(s) for s in segs]
+        return desc
+
     def _current_export_source_desc(self):
         """Derive the MV-HEVC exporter `source_desc` for the media currently
         loaded, or None if it is not an exportable 3D source.
@@ -307,7 +315,7 @@ class ArchiveExportMixin:
                 model, side = self._synth3d_model_path()
             except Exception:
                 model, side = None, 0
-            return {
+            return self._with_playlist({
                 'path': self.current_file_path,
                 'kind': 'synth3d',
                 'eye_order': LEFT_FIRST,      # synthesized: base view IS left
@@ -322,7 +330,7 @@ class ArchiveExportMixin:
                     'ort_dir': str(self._synth3d_ort_dir(model) or '') if model else '',
                     'side': int(side or 0),
                 },
-            }
+            })
         if not self._content_is_3d():
             return None
         path = getattr(self, 'current_file_path', None)
@@ -359,8 +367,8 @@ class ArchiveExportMixin:
                         mvc_order, mvc_source)
             if not path:
                 return None
-            return self._export_desc_with_eye_order(
-                {'path': path, 'kind': 'mvc'}, mvc_order, mvc_source)
+            return self._with_playlist(self._export_desc_with_eye_order(
+                {'path': path, 'kind': 'mvc'}, mvc_order, mvc_source))
 
         # 3) packed Full-SBS / Full-TAB (H.264 or HEVC) — HALF-packed sources are
         # refused (v1 export spec is Full only; see _is_half_packed_source).
@@ -451,6 +459,11 @@ class ArchiveExportMixin:
                     title = "Export to MV-HEVC (2D→3D AI)"
             sub.setTitle(title)
             sub.setEnabled(enabled)
+            # HDR export (lots 1-2): Keep HDR / Convert to SDR for an HDR source,
+            # known from what is already loaded (never probed on this thread)
+            set_pictures = getattr(ov, 'set_export_pictures', None)
+            if set_pictures is not None:
+                set_pictures(*self._export_pictures_state(desc))
             eye_menu = getattr(ov, 'export_eye_order_menu', None)
             if eye_menu is not None:
                 order = normalise_eye_order(
@@ -532,6 +545,102 @@ class ArchiveExportMixin:
             return None
         return os.path.join(out_dir, name)
 
+    # ---- HDR export (lot 1): HDR or SDR, said in the name and the window ----
+    @staticmethod
+    def _export_picture_name(out_path, picture):
+        """An HDR source exported in SDR carries _SDR before its extension."""
+        if picture != 'sdr':
+            return out_path
+        root, ext = os.path.splitext(out_path)
+        return root + '_SDR' + ext
+
+    def _export_picture_label(self, desc, picture):
+        if picture == 'sdr':
+            return 'SDR (converted from HDR)'
+        if picture != 'hdr':
+            return None
+        info = getattr(self, 'video_3d_info', None) or {}
+        trc = (getattr(getattr(self, 'hevc_media_info', None), 'color_trc', None)
+               or info.get('video_transfer') or info.get('hevc_transfer') or '')
+        return 'HDR (HLG)' if str(trc).lower() in ('arib-std-b67', 'hlg') else 'HDR (PQ)'
+
+    _export_nvenc_asked = False
+    _export_hdr_asked = None        # paths whose HDR status the menu asked ffprobe for
+
+    def _export_pictures_state(self, desc):
+        """(offered, why Keep HDR is greyed, why Quality / Fast wait) for the
+        menu pair. Offered for an HDR source the export can keep HDR or
+        convert: MV-HEVC (lot 1: HDR is at least copied) and side by side /
+        top-bottom (lot 2) and 2D->3D (lot 3): HDR only by NVENC. Nothing here blocks: an HDR
+        status the analysis did not give, and the NVENC answer when the probe
+        has not run, are asked off the GUI thread and the menu is refreshed
+        on the answer; meanwhile Keep HDR stays the choice and waits."""
+        is_hdr = getattr(self, '_range_source_is_hdr', None)
+        kind = (desc or {}).get('kind')
+        if kind not in ('mvhevc', 'packed', 'synth3d') or not callable(is_hdr):
+            return False, None, None
+        hdr = is_hdr(desc)
+        if hdr is None:
+            self._export_check_hdr(desc.get('path'))
+        if hdr is not True:
+            return False, None, None
+        if kind == 'mvhevc':
+            return True, None, None
+        from sylc import nvenc_mvhevc as nv
+        from sylc.range_bar_mixin import _WHY_NVENC_CHECK, nvenc_why
+        why = nvenc_why(nv.known())
+        if why != _WHY_NVENC_CHECK:
+            return True, why, None
+        load = getattr(self, '_range_load_nvenc', None)
+        if load is not None and not self._export_nvenc_asked:
+            self._export_nvenc_asked = True
+            load(lambda _answer: self._update_export_menu_state())
+        return True, None, why
+
+    def _export_check_hdr(self, path):
+        """Ask once per file whether it is HDR (off the GUI thread); the
+        answer joins the range bar's, and the menu is refreshed."""
+        asked = self._export_hdr_asked
+        if asked is None:
+            asked = self._export_hdr_asked = set()
+        if not path or path in asked:
+            return
+        asked.add(path)
+
+        def answered(hdr):
+            if hdr is None:
+                return                  # unreadable: the pair stays hidden, said in the log
+            known = dict(getattr(self, '_range_hdr_known', None) or {})
+            known[path] = hdr
+            self._range_hdr_known = known
+            self._update_export_menu_state()
+
+        self._export_load_hdr(path, answered)
+
+    def _export_load_hdr(self, path, done):
+        import threading
+        from PySide6.QtCore import QTimer
+        owner_of = getattr(self, 'controls_overlay_owner', None)
+        owner = owner_of() if callable(owner_of) else self
+
+        def work():
+            try:
+                from sylc.mvhevc_exporter import _hdr_transfer, probe_metadata
+                hdr = _hdr_transfer(probe_metadata(path)) is not None
+            except Exception as e:
+                logger.info('[EXPORT] HDR status of %s not readable: %s', path, e)
+                hdr = None
+            try:
+                QTimer.singleShot(0, owner, lambda: done(hdr))
+            except RuntimeError:
+                pass  # The Qt owner was destroyed during shutdown.
+
+        threading.Thread(target=work, name='export-hdr-check', daemon=True).start()
+
+    def _whole_export_picture(self):
+        picture = getattr(self.controls_overlay, 'export_picture', None)
+        return picture() if callable(picture) else None
+
     def _resolve_unknown_export_eye_order(self, desc):
         """Require an explicit decision when the source carries no eye mapping."""
         if normalise_eye_order(desc.get('eye_order')) != UNKNOWN:
@@ -568,7 +677,7 @@ class ArchiveExportMixin:
         logger.info("[EXPORT] ambiguous source eye order resolved by user: %s", order)
         return True
 
-    def start_mvhevc_export(self, quality='quality'):
+    def start_mvhevc_export(self, quality='quality', range_spec=None):
         """EX-4 entry point: launch a background MV-HEVC export of the CURRENT 3D
         media. Isolation invariant: this NEVER stops/pauses playback — the
         exporter runs on the file's paths with its own detached decode instances,
@@ -602,6 +711,15 @@ class ArchiveExportMixin:
         out_path = self._resolve_export_out_path(desc['path'])
         if not out_path:
             return  # user cancelled the destination dialog
+        if range_spec:
+            # A range carries its bounds in its name: never a whole export's file.
+            from sylc.export_range_marks import out_name
+            out_path = os.path.join(os.path.dirname(out_path), os.path.basename(
+                out_name(desc['path'], range_spec['start'], range_spec['end'])))
+            picture = range_spec.get('picture')
+        else:
+            picture = self._whole_export_picture()
+        out_path = self._export_picture_name(out_path, picture)
         if os.path.exists(out_path):
             # Fix #3: the export silently overwrote an existing out_path — confirm first.
             reply = QMessageBox.question(
@@ -617,10 +735,19 @@ class ArchiveExportMixin:
             self.show_3d_notification(f"Export unavailable: {e}", success=False)
             return
         opts = {'quality': 'fast' if quality == 'fast' else 'quality'}
+        if range_spec:
+            opts.update(range_spec['opts'])
+        elif picture:
+            opts['picture'] = picture
         job = me.MVHEVCExporter(desc, out_path, opts)
         self._export_job = job
         reencode_hint = desc.get('kind') != 'mvhevc'
         dlg = MVHEVCExportDialog(self, out_path, reencode_hint=reencode_hint, parent=self)
+        label = ' · '.join(t for t in (
+            range_spec.get('label') if range_spec else None,
+            self._export_picture_label(desc, picture)) if t)
+        if label:
+            dlg.set_range_label(label)
         self._export_dialog = dlg
         job.progress.connect(dlg.on_progress)
         job.exportFinished.connect(self._on_export_finished)
@@ -633,6 +760,7 @@ class ArchiveExportMixin:
             desc.get('kind'), opts['quality'], desc.get('eye_order'),
             desc.get('eye_order_source'), out_path)
         self._update_export_menu_state()
+        return True                     # started (the range bar closes on it)
 
     def _on_export_finished(self, out_path):
         if self._export_dialog is not None:

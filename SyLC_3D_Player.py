@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 """
-HDR/3D Video Player - Premium Edition V7b
+HDR/3D Video Player
 Description: A luxurious, high-quality HDR and 3D video player using PySide6 and libmpv.
              Optimized for 3D Framepacking output with Nvidia 3D Vision support.
              Compatible with Sony VPL-HW55ES projector.
@@ -628,7 +628,7 @@ APP_STYLE = """
         border-radius: 6px;
         padding: 6px;
         color: #FFFFFF;
-        font-size: 12px;
+        font-size: 9pt;
     }
     QPushButton:hover {
         background-color: rgba(255, 255, 255, 0.1);
@@ -758,6 +758,7 @@ from sylc.audio_passthrough_mixin import AudioPassthroughMixin
 from sylc.picture_format_mixin import PictureFormatMixin
 from sylc.cast_mixin import CastMixin
 from sylc.archive_export_mixin import ArchiveExportMixin
+from sylc.range_bar_mixin import RangeBarMixin
 from sylc.window_presentation_mixin import WindowPresentationMixin
 from sylc.synth3d_coordination_mixin import (
     Synth3DCoordinationMixin, configure_synth3d_support,
@@ -797,7 +798,7 @@ configure_media_loading_support(
 class PlayerWindow(
         WindowPresentationMixin, Synth3DCoordinationMixin, NativeDecoderMixin,
         MediaSessionMixin, PlaybackTimelineMixin, MediaLoadingMixin, CastMixin,
-        ArchiveExportMixin, SubtitleTrackMixin, AudioPassthroughMixin,
+        ArchiveExportMixin, RangeBarMixin, SubtitleTrackMixin, AudioPassthroughMixin,
         PictureFormatMixin, PlayerMemoryMixin, QMainWindow):
     """Main window."""
 
@@ -832,7 +833,8 @@ class PlayerWindow(
         print("[STARTUP] Initializing PlayerWindow...")
         super().__init__(parent)
         print("[STARTUP] QMainWindow.__init__() finished")
-        self.setWindowTitle("SyLC 3D Player - Premium Edition")
+        from sylc.version import APP_TITLE
+        self.setWindowTitle(APP_TITLE)
         _icon_path = _find_asset('icon.png')
         if _icon_path:
             self.setWindowIcon(QIcon(_icon_path))
@@ -988,6 +990,7 @@ class PlayerWindow(
         self._init_audio_passthrough()
         # Picture format for anamorphic lenses (a plain picture unless set).
         self._init_picture_format()
+        self._init_hdr_brightness()
 
         # 2D->3D AI synthesis (real-time depth-based stereo synthesis on the
         # native decode path): state + persisted strength/convergence.
@@ -1352,6 +1355,7 @@ class PlayerWindow(
         self.controls_overlay.audio_passthrough_toggled.connect(self.set_audio_passthrough)
         self.controls_overlay.picture_format_selected.connect(self.set_picture_format)
         self.controls_overlay.picture_lens_selected.connect(self.set_picture_lens)
+        self.controls_overlay.hdr_brightness_selected.connect(self.set_hdr_brightness)
         self.controls_overlay.picture_scale_preview.connect(self.preview_picture_scale)
         self.controls_overlay.picture_scale_changed.connect(self.set_picture_scale)
 
@@ -1379,6 +1383,7 @@ class PlayerWindow(
         self.controls_overlay.archive_requested.connect(self.open_archive_dialog)
         # EX-4: MV-HEVC export entries of the unified « Sauvegarde / Export » menu.
         self.controls_overlay.export_mvhevc_requested.connect(self.start_mvhevc_export)
+        self._install_range_bar()       # export-range lot 6: "Export a range…"
         self.controls_overlay.export_menu.aboutToShow.connect(self._update_export_menu_state)
         # SyLC Cast (Task 13): « Diffuser vers Quest » (Wi-Fi/USB-C) toggles a cast session.
         self.controls_overlay.cast_requested.connect(self._on_cast_requested)
@@ -2157,6 +2162,7 @@ class PlayerWindow(
         # Armed before the first blocking call, so it can still fire if one of
         # them never returns.
         self._arm_exit_watchdog()
+        self.close_range_bar()
         # Vanish FIRST, tear down after: the synchronous teardown below can
         # block this thread for seconds (decoder joins up to 5 s, hot mpv
         # terminate ~0.7-2.7 s measured). With the windows still visible that

@@ -208,12 +208,6 @@ class _OldRenderer(_Renderer):
     set_picture_scale = None
 
 
-@pytest.fixture(scope="module")
-def qt_app():
-    from PySide6.QtWidgets import QApplication
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def widget(qt_app):
     from sylc.native_renderer.native_framepack_widget import NativeFramepackWidget
@@ -221,7 +215,6 @@ def widget(qt_app):
     w._r = _Renderer()
     yield w
     w._r = None
-    w.deleteLater()
 
 
 def _planes():
@@ -268,7 +261,6 @@ def test_a_scale_set_before_any_renderer_exists_follows_the_first_frame(qt_app):
     w.set_frame_yuv_views(_planes(), _planes())
     assert w._r.scales == [(0.75, 1.0)]
     w._r = None
-    w.deleteLater()
 
 
 def test_a_rebuilt_renderer_is_given_the_scale_again(widget):
@@ -295,7 +287,6 @@ def test_an_older_native_module_keeps_playing_unscaled(qt_app, caplog):
     assert sum('set_picture_scale unavailable' in r.getMessage()
                for r in caplog.records) == 1
     w._r = None
-    w.deleteLater()
 
 
 def test_hud_hit_testing_follows_the_scaled_picture(widget):
@@ -569,11 +560,7 @@ def test_the_player_window_is_wired_to_the_feature():
 @pytest.fixture
 def overlay(qt_app):
     from sylc.premium_controls_overlay import PremiumControlsOverlay
-    widget = PremiumControlsOverlay()
-    yield widget
-    widget.close()
-    widget.deleteLater()
-    qt_app.processEvents()
+    return PremiumControlsOverlay()
 
 
 def _record(overlay):

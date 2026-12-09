@@ -784,6 +784,11 @@ class SubtitleTrackMixin:
         owner = self._media_session_id if session_id is None else session_id
         if not self._session_is_current(owner):
             return
+        # A late mpv enumeration must not reset the native menu or stop a
+        # PGS stream the viewer has just selected. Before native enumeration,
+        # mpv still supplies the fallback menu for sources without tracks.
+        if self.mvc_mode_active and self.mvc_decoder_thread and self._streaming_subtitle_tracks:
+            return
         try:
             if not self.player:
                 logger.info("[SUBTITLE] player is None, returning")
@@ -860,6 +865,18 @@ class SubtitleTrackMixin:
         if not tracks:
             return
 
+        selected_number = getattr(self, '_active_streaming_track', None)
+        remembered = getattr(self, '_file_memory', None) or {}
+        if (selected_number is None and self.mvc_mode_active and
+                remembered.get('subtitle_track_kind') == 'mpv' and remembered.get('subtitle_track')):
+            # mpv may enumerate first on a slow optical drive. A Blu-ray
+            # subtitle's src-id is its PID; the mpv sid is menu-local.
+            try:
+                selected_number = next((t.get('src-id') for t in self.player.track_list
+                                        if t.get('type') == 'sub'
+                                        and t.get('id') == remembered['subtitle_track']), None)
+            except Exception:
+                logger.debug('[STREAMING-SUBS] mpv subtitle PID unavailable', exc_info=True)
         self._streaming_subtitle_tracks = tracks
         pgs_tracks = [t for t in tracks if t.get('isPGS', False)]
 
@@ -895,9 +912,17 @@ class SubtitleTrackMixin:
             # Per-file memory: re-apply the remembered subtitle pick for this
             # title (streaming enumeration is stable per media).
             _art = getattr(self, '_apply_remembered_track', None)
-            sid = None
-            if _art and (getattr(self, '_file_memory', None) or {}).get(
-                    'subtitle_track_kind') == 'streaming':
+            sid = next((i for i, t in enumerate(tracks, 1)
+                        if selected_number is not None and t.get('trackNumber') == selected_number), None)
+            if sid is not None:
+                combo = self.controls_overlay.subtitle_track_combo
+                blocked = combo.blockSignals(True)
+                try:
+                    combo.setCurrentIndex(combo.findData(sid))
+                finally:
+                    combo.blockSignals(blocked)
+                self.change_subtitle_track(sid)
+            elif _art and remembered.get('subtitle_track_kind') == 'streaming':
                 sid = _art(self.controls_overlay.subtitle_track_combo,
                            'subtitle_track')
                 if sid:

@@ -65,6 +65,7 @@ void M2TSReader::close() {
     bufFileStart_ = 0;
     programs_.clear();
     pesBuffers_.clear();
+    endOfFile_ = false;
 }
 
 bool M2TSReader::detectPacketSize() {
@@ -128,7 +129,13 @@ bool M2TSReader::readBuffered(uint8_t* dst, size_t n) {
                 bufFileStart_, reinterpret_cast<uint8_t*>(io_buffer_.data()),
                 io_buffer_.size());
             bufPos_ = 0;
-            if (bufLen_ == 0) return false;                 // genuine EOF
+            if (bufLen_ == 0) {
+                // The end of the file, reached between two packets: the stream is over.
+                // (got > 0 is a packet cut short, a read below the file size an error:
+                // neither says that what was being assembled is whole.)
+                if (got == 0 && bufFileStart_ >= fileSize_) endOfFile_ = true;
+                return false;                               // genuine EOF
+            }
             // Cast-audio stream tap: tee the freshly read chunk, in file
             // order. One append per 4 MB refill — negligible next to the
             // disk read it mirrors; the buffer bounds itself (drop-oldest).
@@ -287,7 +294,12 @@ bool M2TSReader::resyncToNextPacket() {
         buf.resize(old + CHUNK);
         const size_t n = source_->readAt(
             bufBase + old, buf.data() + old, CHUNK);
-        if (n == 0) break;  // EOF before a resync point was found
+        if (n == 0) {       // EOF before a resync point was found
+            // No packet from the lost sync to the end of the file: the stream ended
+            // with the last packet read before it.
+            if (bufBase + old >= fileSize_) endOfFile_ = true;
+            break;
+        }
         buf.resize(old + n);
     }
     return false;
@@ -518,6 +530,7 @@ bool M2TSReader::seek(uint64_t bytePosition) {
     bufPos_ = 0;
     bufLen_ = 0;
     bufFileStart_ = alignedPos;
+    endOfFile_ = false;
 
     // Cast-audio stream tap: drop the pre-seek backlog — the tee must only
     // ever carry bytes from the CURRENT playback position onward (ffmpeg's

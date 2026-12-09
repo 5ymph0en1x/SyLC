@@ -22,7 +22,7 @@ import threading
 import time
 import numpy as np
 from PySide6.QtWidgets import QWidget
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 
 from sylc import picture_format
 
@@ -120,58 +120,207 @@ def _pct(sorted_vals, q):
     return sorted_vals[idx]
 
 
-def query_sdr_white_level():
-    """Windows SDR white level as an scRGB multiplier (1.0 = SDR display, ~2.0-3.5
-    for HDR). Extracted from the Qt widget so the native renderer path is
-    self-sufficient for HDR brightness (no dependency on the Qt widget)."""
+def query_display_hdr(hwnd=None):
+    """(Windows HDR on, SDR white level in scRGB units) of the monitor that
+    holds `hwnd` -- the primary display when there is no window yet.
+
+    HDR on = DISPLAYCONFIG advanced colour ENABLED for that monitor's target;
+    the SDR white level is SDRWhiteLevel / 1000 (1000 = 80 cd/m2 = scRGB 1.0).
+    A display path is DISPLAYCONFIG_PATH_INFO: sourceInfo (uint32 0..4: adapter
+    LUID, source id, ...) then targetInfo (uint32 5..16: adapter LUID, target
+    id, ...). Until 2026-12-09 the target was read from uint32 8..10 (mode
+    index, output technology, rotation): Windows answered "invalid parameter"
+    and every display was taken for SDR. (False, 1.0) when Windows does not
+    answer."""
     import ctypes
-    from ctypes import Structure, c_uint32, c_int32, byref, sizeof
+    from ctypes import Structure, byref, c_int32, c_uint32, c_ulong, sizeof
     try:
-        class DISPLAYCONFIG_DEVICE_INFO_HEADER(Structure):
-            _fields_ = [("type", c_uint32), ("size", c_uint32),
-                        ("adapterId_LowPart", c_uint32), ("adapterId_HighPart", c_int32),
-                        ("id", c_uint32)]
+        class HEADER(Structure):
+            _fields_ = [("type", c_uint32), ("size", c_uint32), ("lo", c_uint32),
+                        ("hi", c_int32), ("id", c_uint32)]
 
-        class DISPLAYCONFIG_SDR_WHITE_LEVEL(Structure):
-            _fields_ = [("header", DISPLAYCONFIG_DEVICE_INFO_HEADER), ("SDRWhiteLevel", c_uint32)]
+        class SOURCE_NAME(Structure):
+            _fields_ = [("header", HEADER), ("name", ctypes.c_wchar * 32)]
 
-        QDC_ONLY_ACTIVE_PATHS = 0x00000002
-        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL = 0x0B
-        user32 = ctypes.windll.user32
+        class ADVANCED_COLOR(Structure):
+            _fields_ = [("header", HEADER), ("value", c_uint32), ("encoding", c_uint32),
+                        ("bpc", c_uint32)]
 
-        num_paths = c_uint32(0)
-        num_modes = c_uint32(0)
-        if (user32.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, byref(num_paths),
-                                               byref(num_modes)) != 0 or num_paths.value == 0):
-            return 1.0
+        class WHITE_LEVEL(Structure):
+            _fields_ = [("header", HEADER), ("level", c_uint32)]
 
-        class DISPLAYCONFIG_PATH_INFO(Structure):
+        class PATH(Structure):
             _fields_ = [("data", c_uint32 * 18)]
 
-        class DISPLAYCONFIG_MODE_INFO(Structure):
+        class MODE(Structure):
             _fields_ = [("data", c_uint32 * 16)]
 
-        paths = (DISPLAYCONFIG_PATH_INFO * num_paths.value)()
-        modes = (DISPLAYCONFIG_MODE_INFO * num_modes.value)()
-        if user32.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, byref(num_paths), paths,
-                                     byref(num_modes), modes, None) != 0:
-            return 1.0
-        if num_paths.value > 0:
-            pd = paths[0].data
-            sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL()
-            sdr.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
-            sdr.header.size = sizeof(DISPLAYCONFIG_SDR_WHITE_LEVEL)
-            sdr.header.adapterId_LowPart = pd[8]
-            sdr.header.adapterId_HighPart = pd[9]
-            sdr.header.id = pd[10]
-            if user32.DisplayConfigGetDeviceInfo(byref(sdr)) == 0:
-                mult = (sdr.SDRWhiteLevel / 1000.0) / 80.0   # scRGB 1.0 = 80 nits
-                logger.info(f"[NATIVE-WIDGET] SDR white level multiplier: {mult:.2f}")
-                return mult
-        return 1.0
+        class RECT(Structure):
+            _fields_ = [("l", c_int32), ("t", c_int32), ("r", c_int32), ("b", c_int32)]
+
+        class MONITORINFOEX(Structure):
+            _fields_ = [("cbSize", c_ulong), ("rcMonitor", RECT), ("rcWork", RECT),
+                        ("dwFlags", c_ulong), ("szDevice", ctypes.c_wchar * 32)]
+
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, c_uint32]
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        # MONITOR_DEFAULTTONEAREST for a window; the primary monitor without one
+        monitor = user32.MonitorFromWindow(ctypes.c_void_p(int(hwnd or 0)), 2 if hwnd else 1)
+        wanted = None
+        if monitor:
+            info = MONITORINFOEX()
+            info.cbSize = sizeof(MONITORINFOEX)
+            if user32.GetMonitorInfoW(ctypes.c_void_p(monitor), byref(info)):
+                wanted = info.szDevice
+        n_paths, n_modes = c_uint32(0), c_uint32(0)
+        if (user32.GetDisplayConfigBufferSizes(2, byref(n_paths), byref(n_modes)) != 0
+                or n_paths.value == 0):        # 2 = QDC_ONLY_ACTIVE_PATHS
+            return False, 1.0
+        paths, modes = (PATH * n_paths.value)(), (MODE * n_modes.value)()
+        if user32.QueryDisplayConfig(2, byref(n_paths), paths, byref(n_modes), modes, None) != 0:
+            return False, 1.0
+        chosen = paths[0].data
+        for i in range(n_paths.value):
+            d = paths[i].data
+            name = SOURCE_NAME()
+            name.header.type, name.header.size = 1, sizeof(SOURCE_NAME)   # GET_SOURCE_NAME
+            name.header.lo, name.header.hi, name.header.id = d[0], d[1], d[2]
+            if user32.DisplayConfigGetDeviceInfo(byref(name)) == 0 and name.name == wanted:
+                chosen = d
+                break
+        colour = ADVANCED_COLOR()
+        colour.header.type, colour.header.size = 9, sizeof(ADVANCED_COLOR)  # GET_ADVANCED_COLOR_INFO
+        colour.header.lo, colour.header.hi, colour.header.id = chosen[5], chosen[6], chosen[7]
+        white = WHITE_LEVEL()
+        white.header.type, white.header.size = 11, sizeof(WHITE_LEVEL)     # GET_SDR_WHITE_LEVEL
+        white.header.lo, white.header.hi, white.header.id = chosen[5], chosen[6], chosen[7]
+        enabled = (user32.DisplayConfigGetDeviceInfo(byref(colour)) == 0
+                   and hdr_from_advanced_color(colour.value))
+        level = (white.level / 1000.0
+                 if user32.DisplayConfigGetDeviceInfo(byref(white)) == 0 and white.level else 1.0)
+        logger.info(f"[NATIVE-WIDGET] display {wanted or '(first path)'}: HDR "
+                    f"{'on' if enabled else 'off'}, SDR white x{level:.2f}")
+        return enabled, level
     except Exception as e:
-        logger.debug(f"[NATIVE-WIDGET] SDR white level query failed: {e}")
-        return 1.0
+        logger.debug(f"[NATIVE-WIDGET] display HDR query failed: {e}")
+        return False, 1.0
+
+
+def hdr_from_advanced_color(value):
+    """HDR from DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO's bit field: advanced
+    colour enabled (bit 1) and NOT wide colour enforced (bit 2) -- an SDR
+    display under Windows 11's automatic colour management has advanced colour
+    on with wide colour enforced, and is not HDR."""
+    return bool(value & 2) and not bool(value & 4)
+
+
+def query_display_peak(hwnd=None):
+    """Peak light (cd/m2) the monitor holding `hwnd` declares to DXGI
+    (IDXGIOutput6::GetDesc1 MaxLuminance; the primary monitor without a
+    window); 0.0 when unknown. The HDR output is compressed to it."""
+    import ctypes
+    from ctypes import POINTER, Structure, byref, c_float, c_long, c_uint32, c_void_p
+    try:
+        class GUID(Structure):
+            _fields_ = [("d1", c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16),
+                        ("d4", ctypes.c_ubyte * 8)]
+
+        class DESC1(Structure):
+            _fields_ = [("name", ctypes.c_wchar * 32), ("rect", c_long * 4), ("attached", ctypes.c_int),
+                        ("rotation", c_uint32), ("monitor", c_void_p), ("bpc", c_uint32),
+                        ("colorspace", c_uint32), ("primaries", c_float * 8), ("min_lum", c_float),
+                        ("max_lum", c_float), ("max_full_frame", c_float)]
+
+        def guid(text):
+            import uuid
+            u = uuid.UUID(text)
+            g = GUID(u.fields[0], u.fields[1], u.fields[2])
+            for i, b in enumerate(u.bytes[8:]):
+                g.d4[i] = b
+            return g
+
+        def method(obj, index, *argtypes):
+            vtbl = ctypes.cast(ctypes.cast(obj, POINTER(c_void_p))[0], POINTER(c_void_p))
+            return ctypes.WINFUNCTYPE(c_long, c_void_p, *argtypes)(vtbl[index])
+
+        def release(obj):
+            if obj:
+                ctypes.WINFUNCTYPE(c_uint32, c_void_p)(
+                    ctypes.cast(ctypes.cast(obj, POINTER(c_void_p))[0], POINTER(c_void_p))[2])(obj)
+
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.restype = c_void_p
+        user32.MonitorFromWindow.argtypes = [c_void_p, c_uint32]
+        wanted = user32.MonitorFromWindow(c_void_p(int(hwnd or 0)), 2 if hwnd else 1)
+        factory = c_void_p()
+        if ctypes.windll.dxgi.CreateDXGIFactory1(
+                byref(guid('770aae78-f26f-4dba-a829-253c83d1b387')), byref(factory)) != 0:
+            return 0.0
+        iid6 = guid('068346e8-aaec-4b84-add7-137f513f77a1')
+        found = 0.0
+        try:
+            a = 0
+            while not found:
+                adapter = c_void_p()
+                if method(factory, 12, c_uint32, POINTER(c_void_p))(factory, a, byref(adapter)) != 0:
+                    break                                   # EnumAdapters1: no more adapters
+                try:
+                    o = 0
+                    while not found:
+                        output = c_void_p()
+                        if method(adapter, 7, c_uint32, POINTER(c_void_p))(adapter, o, byref(output)) != 0:
+                            break                           # EnumOutputs: no more outputs
+                        out6 = c_void_p()
+                        try:
+                            if method(output, 0, POINTER(GUID), POINTER(c_void_p))(
+                                    output, byref(iid6), byref(out6)) == 0:
+                                desc = DESC1()
+                                if (method(out6, 27, POINTER(DESC1))(out6, byref(desc)) == 0
+                                        and desc.monitor == wanted):
+                                    found = float(desc.max_lum)
+                        finally:
+                            release(out6)
+                            release(output)
+                        o += 1
+                finally:
+                    release(adapter)
+                a += 1
+        finally:
+            release(factory)
+        return found
+    except Exception as e:
+        logger.debug(f"[NATIVE-WIDGET] display peak query failed: {e}")
+        return 0.0
+
+
+def query_sdr_white_level():
+    """Windows SDR white level of the primary display as an scRGB multiplier
+    (1.0 = 80 cd/m2)."""
+    return query_display_hdr(None)[1]
+
+
+def hdr_output(display_hdr, source_hdr, environ=None):
+    """True when the HDR (scRGB FP16) swap chain is wanted: an HDR source on a
+    display where Windows HDR is on. An SDR source keeps the SDR swap chain on
+    every display -- Windows composes it as it always did. SYLC_NATIVE_HDR=1/0
+    forces it on / off."""
+    env = os.environ if environ is None else environ
+    forced = env.get("SYLC_NATIVE_HDR")
+    if forced is not None:
+        return forced == "1"
+    return bool(display_hdr and source_hdr)
+
+
+def _retarget_transfer(transfer_sel, hdr):
+    """A display transfer selector for the other swap chain: PQ 1 (HDR) / 2
+    (SDR), HLG 3 / 4; anything else is not about the display."""
+    if transfer_sel in (1, 2):
+        return 1 if hdr else 2
+    if transfer_sel in (3, 4):
+        return 3 if hdr else 4
+    return transfer_sel
 
 
 class _PresentWorker:
@@ -301,6 +450,10 @@ class _PresentWorker:
 
 
 class NativeFramepackWidget(QWidget):
+    # The output really drawn changed: True = HDR (scRGB) swap chain, False =
+    # SDR. The 3D window's title follows it (2026-12-09).
+    outputChanged = Signal(bool)
+
     def __init__(self, parent=None, sdr_white=None):
         super().__init__(parent)
         # Own native HWND for the D3D11 swapchain; don't let Qt paint over it.
@@ -336,15 +489,18 @@ class NativeFramepackWidget(QWidget):
         self._deferred_calls = []
         # Self-sufficient HDR: query the display's SDR white level when not given,
         # so we no longer depend on the Qt widget having done it.
-        self._sdr_white = float(sdr_white) if sdr_white is not None else query_sdr_white_level()
+        # The display: Windows HDR on or off, and its SDR white level (scRGB), for
+        # the primary display until the window exists (_ensure reads its own).
+        if sdr_white is not None:
+            self._display_hdr, self._sdr_white = float(sdr_white) > 1.01, float(sdr_white)
+        else:
+            self._display_hdr, self._sdr_white = query_display_hdr(None)
         self._sdr_white_level = self._sdr_white   # alias: some call sites read _sdr_white_level
-        # Decide SDR vs HDR from the display's SDR white level (>1.01 => HDR), with the
-        # SYLC_NATIVE_HDR override, AT CONSTRUCTION so the player can read _hdr BEFORE the
-        # first frame (HEVC transfer_sel selection). _ensure() recomputes it identically.
-        self._hdr = self._sdr_white > 1.01
-        _env_hdr = os.environ.get("SYLC_NATIVE_HDR")
-        if _env_hdr is not None:
-            self._hdr = _env_hdr == "1"
+        # The swap chain: HDR for an HDR source on an HDR display only
+        # (set_source_hdr), decided AT CONSTRUCTION so the player can read _hdr
+        # BEFORE the first frame (HEVC transfer_sel selection).
+        self._source_hdr = False
+        self._hdr = hdr_output(self._display_hdr, self._source_hdr)
         self._gamma = 0.0
         self._rendering_paused = False
         self._sub = None               # (rgba_ndarray, (x,y,w,h) normalized, disparity) or None
@@ -389,6 +545,18 @@ class NativeFramepackWidget(QWidget):
         # (byte-identical for MVC/H.264/8-bit). Reset to 0/0 in _stop_hevc_decoder.
         self.yuv_matrix_sel = 0
         self.transfer_sel = 0
+        # The source's peak light for its conversion to SDR (the player sets it).
+        self.tone_peak_nits = 1000.0
+        self._have_tone_params = True
+        # HDR output adapted to the display: its peak (read with the HDR state)
+        # and the HDR brightness the viewer chose (the player sets it).
+        self._display_peak = query_display_peak(None) if self._display_hdr else 0.0
+        self._have_range_mode = True
+        self._tone_peak_shown = None     # the peak the renderer has now (_tone_peak_now)
+        self._tone_peak_at = 0.0
+        from sylc.export_sdr import HDR_BRIGHTNESS_DEFAULT
+        self.hdr_brightness = HDR_BRIGHTNESS_DEFAULT
+        self._have_hdr_params = True
         self._have_color_params = True         # False after an old .pyd rejects set_color_params
         self._color_params_unsupported_logged = False
         # Exact media PTS of the frame currently being delivered. The player
@@ -628,6 +796,40 @@ class NativeFramepackWidget(QWidget):
                 self._invalidate_renderer("resize exception", exc)
 
     # --- native renderer lifecycle -------------------------------------------
+    def _forget_renderer_caches(self):
+        """A new renderer instance has received nothing yet: everything pushed on
+        change only is pushed again on the next delivered frame."""
+        if self._sub is not None:
+            self._sub_dirty = True
+        if self._hud is not None:
+            self._hud_dirty = True
+        self._hud_state_dirty = True
+        # The rebuilt instance has never received the synth3d state -- force a
+        # re-push on the next delivered frame instead of trusting the stale cache
+        # from the old (now-discarded) renderer object. _have_synth3d (the old-.pyd
+        # verdict) stays as-is: it describes this .pyd build, not this instance.
+        self._synth3d_pushed = None
+        self._synth3d_prewarm_done = False
+        self._synth3d_human_matte_uploaded = object()
+        self._synth3d_output_eye_pushed = None
+        # Same for the picture format: a new instance starts unscaled.
+        self._picture_scale_pushed = (1.0, 1.0)
+
+    def _rebuild_if_chain_changed(self):
+        """The source or the display wants the other swap chain (set_source_hdr,
+        refresh_sdr_white_level): rebuild now, with a frame in hand -- never in
+        between two films, where a window without a renderer shows white."""
+        if self._r and getattr(self, '_r_hdr', self._hdr) != self._hdr:
+            logger.info(f"[NATIVE-WIDGET] rebuilding the renderer for the "
+                        f"{'HDR' if self._hdr else 'SDR'} swap chain")
+            self.shutdown()
+
+    def _uniform_white(self):
+        """The SDR white the shader multiplies an SDR picture by: Windows' SDR
+        white on the HDR (scRGB) chain, 1.0 on the SDR chain -- there the code
+        values are shown as they are (×6 at 480 cd/m2 would clip to white)."""
+        return float(self._sdr_white) if self._hdr else 1.0
+
     def _invalidate_renderer(self, operation, exception=None, renderer=None):
         """Release a failed D3D11 instance and retry later with backoff.
 
@@ -644,21 +846,7 @@ class NativeFramepackWidget(QWidget):
         self.has_video = False
         self._lookahead_held = None
         self._lookahead_native_armed = False
-        if self._sub is not None:
-            self._sub_dirty = True
-        if self._hud is not None:
-            self._hud_dirty = True
-        self._hud_state_dirty = True
-        # The rebuilt instance has never received the synth3d state -- force a
-        # re-push on the next delivered frame instead of trusting the stale cache
-        # from the old (now-discarded) renderer object. _have_synth3d (the old-.pyd
-        # verdict) stays as-is: it describes this .pyd build, not this instance.
-        self._synth3d_pushed = None
-        self._synth3d_prewarm_done = False
-        self._synth3d_human_matte_uploaded = object()
-        self._synth3d_output_eye_pushed = None
-        # Same for the picture format: a new instance starts unscaled.
-        self._picture_scale_pushed = (1.0, 1.0)
+        self._forget_renderer_caches()
         error = str(exception) if exception is not None else ""
         if not error and r and r is not False:
             try:
@@ -691,11 +879,15 @@ class NativeFramepackWidget(QWidget):
                 self._r = False
                 return False
 
-            # SDR vs HDR from the display's SDR white level (>1.01 => HDR).
-            self._hdr = self._sdr_white > 1.01
-            env_hdr = os.environ.get("SYLC_NATIVE_HDR")
-            if env_hdr is not None:
-                self._hdr = env_hdr == "1"
+            # The display the window is on now, then the swap chain for this
+            # source; a selector the player chose for the other chain follows.
+            self._display_hdr, self._sdr_white = query_display_hdr(int(self.winId()))
+            self._sdr_white_level = self._sdr_white
+            self._display_peak = query_display_peak(int(self.winId())) if self._display_hdr else 0.0
+            self._set_output_hdr(hdr_output(self._display_hdr, self._source_hdr))
+            # always: a selector copied from another widget (an eye window seeded
+            # from the preview) may have been chosen for the other chain
+            self.transfer_sel = _retarget_transfer(int(self.transfer_sel), self._hdr)
             self._gamma = 2.4 if self._hdr else 0.0
             try:
                 self._gamma = float(os.environ.get("SYLC_NATIVE_GAMMA", str(self._gamma)))
@@ -709,6 +901,7 @@ class NativeFramepackWidget(QWidget):
                 return self._invalidate_renderer("initialize", renderer=r)
             logger.info(f"[NATIVE-WIDGET] {r.backend_info()} | hdr={self._hdr} gamma={self._gamma} sdr_white={self._sdr_white}")
             self._r = r
+            self._r_hdr = self._hdr         # the chain this instance was built for
             self._present_sync_proven = False
             # A rebuilt D3D instance starts with transparent/default HUD state.
             # Re-push both the texture and its rect on the next frame.
@@ -923,6 +1116,7 @@ class NativeFramepackWidget(QWidget):
         if self._stereo_mode == 0 or (self.synth3d_enabled and self._have_synth3d):
             yr = ur = vr = None
 
+        self._rebuild_if_chain_changed()
         if not self._ensure():
             return False
         (lookahead_skip, yl, ul, vl, display_time_ms,
@@ -964,14 +1158,14 @@ class NativeFramepackWidget(QWidget):
                 try:
                     self._r.set_uniforms(self._stereo_mode, 1 if self._sub else 0,
                                          rect[0], rect[1], rect[2], rect[3],
-                                         self._sdr_white, self._gamma, disp)
+                                         self._uniform_white(), self._gamma, disp)
                 except TypeError:
                     # renderer built before the subtitle_disparity uniform
                     self._uniforms_take_disparity = False
             if not self._uniforms_take_disparity:
                 self._r.set_uniforms(self._stereo_mode, 1 if self._sub else 0,
                                      rect[0], rect[1], rect[2], rect[3],
-                                     self._sdr_white, self._gamma)
+                                     self._uniform_white(), self._gamma)
             # C2: forward the display-aspect override each frame (next to the uniforms). An
             # old .pyd without set_source_aspect raises AttributeError/TypeError -> disable
             # it (logged once); geometry then derives the aspect from planes as before.
@@ -989,6 +1183,7 @@ class NativeFramepackWidget(QWidget):
             # HDR10/PQ: forward the two color selectors each frame (same old-.pyd probe
             # idiom). An old .pyd without set_color_params raises AttributeError/TypeError
             # -> disable it (logged once); rendering then stays on the legacy 0/0 path.
+            self._push_tone_state(self._r)
             if self._have_color_params:
                 try:
                     self._r.set_color_params(int(self.yuv_matrix_sel), int(self.transfer_sel))
@@ -1800,8 +1995,140 @@ class NativeFramepackWidget(QWidget):
     def set_frame_fast(self, *args, **kwargs):
         pass  # legacy packed-array path; unused in the YUV pipeline
 
+    def _range_mode(self):
+        """0: video range decoded as the standard says; 1: the former decoding of
+        SDR pictures (SYLC_LIMITED_RANGE=0)."""
+        return 1 if os.environ.get('SYLC_LIMITED_RANGE', '1') == '0' else 0
+
+    def set_hdr_brightness(self, level):
+        """The HDR brightness, shown at once -- also on a paused picture, as
+        set_picture_scale does (review 2026-12-09)."""
+        if level == self.hdr_brightness:
+            return
+        self.hdr_brightness = level
+        if not self._r or self._r is False or self._rendering_paused:
+            return                      # forwarded with the next delivered frame
+        self._settle_present(self._PRESENT_DRAIN_S)
+        if not self._r or self._r is False:
+            return
+        try:
+            self._r.set_hdr_params(*self._hdr_args())
+            self._r.set_tone_params(*self._tone_args())
+        except (AttributeError, TypeError):
+            return                      # an older module: with the next frame
+        if self.has_video:
+            try:
+                if not self._r.present(0):
+                    self._invalidate_renderer("HDR brightness Present")
+            except Exception as exc:
+                self._invalidate_renderer("HDR brightness exception", exc)
+
+    def _hdr_args(self):
+        """(display peak for the HDR output, 0 = absolute light; brightness
+        gain) for the renderer. SYLC_HDR_DISPLAY_ADAPT=0: absolute light."""
+        from sylc.export_sdr import hdr_brightness_gain
+        peak = 0.0 if os.environ.get('SYLC_HDR_DISPLAY_ADAPT', '1') == '0' else float(self._display_peak or 0.0)
+        if peak <= 0.0:
+            # no display peak to fit the picture into (unknown, or the switch):
+            # the absolute light, as before -- a gain alone would only clip more
+            return 0.0, 1.0
+        return peak, hdr_brightness_gain(self.hdr_brightness, self._sdr_white)
+
+    _TONE_PEAK_TAU_S = 0.12    # a late peak reaches ~95 % in 0.36 s
+
+    def _tone_peak_now(self):
+        """The film's peak handed to the renderer. Before the first picture it
+        is the player's value at once; once pictures show, a new value (the
+        peak refined off the GUI thread, a moment after the start) is reached
+        smoothly instead of jumping the fitting (review 2026-12-09)."""
+        import math
+        target = float(self.tone_peak_nits or 1000.0)
+        now = time.monotonic()
+        if self._tone_peak_shown is None or not self.has_video:
+            self._tone_peak_shown, self._tone_peak_at = target, now
+            return target
+        dt = max(now - self._tone_peak_at, 1.0 / 60.0)     # at least one frame's step
+        self._tone_peak_at = now
+        self._tone_peak_shown += (target - self._tone_peak_shown) * (
+            1.0 - math.exp(-dt / self._TONE_PEAK_TAU_S))
+        if abs(self._tone_peak_shown - target) < 1e-3 * target:
+            self._tone_peak_shown = target
+        return self._tone_peak_shown
+
+    def _tone_args(self):
+        """(the film's peak for the conversions -- NEGATIVE asks the former SDR
+        curve, SYLC_SDR_CURVE=0, while the HDR output keeps the real peak;
+        scRGB white of subtitles in the HDR outputs: the graphics white x the
+        HDR brightness gain, through the film's own fitting to the display)
+        for the renderer."""
+        import numpy as np
+        from sylc.export_sdr import CURVE_ENV, GRAPHICS_WHITE, HDR_REFERENCE_WHITE, eetf
+        display_peak, gain = self._hdr_args()
+        peak = self._tone_peak_now()
+        white = GRAPHICS_WHITE * gain
+        if display_peak > 0.0:
+            white = float(eetf(np.array([HDR_REFERENCE_WHITE * gain]), peak * gain,
+                               display_peak)[0]) / 80.0
+        if os.environ.get(CURVE_ENV, '1') == '0':
+            return -peak, white
+        return peak, white
+
+    def _push_tone_state(self, r):
+        """Hand the renderer its tone, range and HDR parameters; each one
+        switched off alone if this module lacks it (review 2026-12-09: one try
+        block for the three turned the SDR curve off with a missing
+        set_hdr_params)."""
+        if self._have_tone_params:
+            try:
+                r.set_tone_params(*self._tone_args())
+            except (AttributeError, TypeError):
+                self._have_tone_params = False     # an older module: the former curve
+        if self._have_range_mode:
+            try:
+                r.set_range_mode(self._range_mode())
+            except (AttributeError, TypeError):
+                self._have_range_mode = False
+        if self._have_hdr_params:
+            try:
+                r.set_hdr_params(*self._hdr_args())
+            except (AttributeError, TypeError):
+                self._have_hdr_params = False      # an older module: absolute light
+
+    def set_source_hdr(self, source_hdr):
+        """The source played is HDR (PQ / HLG shown in HDR) or not. The swap
+        chain follows (HDR source on an HDR display only); a renderer built for
+        the other chain is rebuilt when the next frame comes
+        (_rebuild_if_chain_changed). Call it before choosing the source's
+        transfer selector from _hdr."""
+        self._source_hdr = bool(source_hdr)
+        hdr = hdr_output(self._display_hdr, self._source_hdr)
+        self.transfer_sel = _retarget_transfer(int(getattr(self, 'transfer_sel', 0)), hdr)
+        if hdr != self._hdr:
+            logger.info(f"[NATIVE-WIDGET] swap chain -> {'HDR' if hdr else 'SDR'} "
+                        f"(display HDR {self._display_hdr}, source HDR {self._source_hdr})")
+        self._set_output_hdr(hdr)
+
+    def _set_output_hdr(self, hdr):
+        """The swap chain this widget draws (HDR or SDR); says so when it changes."""
+        hdr = bool(hdr)
+        changed = hdr != bool(self._hdr)
+        self._hdr = hdr
+        if changed:
+            self.outputChanged.emit(hdr)
+
     def refresh_sdr_white_level(self):
-        pass  # native picks SDR/HDR at init from the white level
+        """The window may be on another display now (fullscreen on a second
+        screen): read its HDR state and SDR white again; the swap chain follows."""
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        display, self._sdr_white = query_display_hdr(hwnd)
+        self._sdr_white_level = self._sdr_white
+        self._display_peak = query_display_peak(hwnd) if display else 0.0
+        if display != self._display_hdr:
+            self._display_hdr = display
+            self.set_source_hdr(self._source_hdr)
 
     def shutdown(self):
         # Release the D3D11 renderer but stay RE-INITIALIZABLE. The framepack window is a
@@ -1826,6 +2153,9 @@ class NativeFramepackWidget(QWidget):
         self._present_sync_proven = False
         self._renderer_failures = 0
         self._next_renderer_retry = 0.0
+        # the instance rebuilt by _ensure() has received nothing yet (review
+        # 2026-12-09: a picture format, a subtitle, the 2D->3D state were lost)
+        self._forget_renderer_caches()
         if r and r is not False:
             try:
                 r.shutdown()

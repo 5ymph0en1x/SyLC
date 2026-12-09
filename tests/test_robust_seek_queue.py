@@ -50,6 +50,21 @@ def _make_queue():
     return app, parent, queue
 
 
+def test_idle_cleanup_is_silent_and_does_not_change_playback():
+    _app, parent, queue = _make_queue()
+    completed = []
+    queue.seek_completed.connect(lambda: completed.append(True))
+    with unittest.TestCase().assertNoLogs('sylc.robust_seek_queue', level='WARNING'):
+        queue._force_reset_state()
+    assert not parent.pauses and not completed
+    queue.request_seek(12.5, is_mvc=False)
+    queue._on_debounce_expired()
+    with unittest.TestCase().assertLogs('sylc.robust_seek_queue', level='WARNING') as logs:
+        queue._force_reset_state()
+    assert any('Interrupting seek in state SEEKING' in line for line in logs.output)
+    assert completed == [True] and queue._state is SeekState.IDLE
+
+
 def test_simple_seek_runs_on_current_session_and_completes():
     _app, parent, queue = _make_queue()
     completion_intent = []

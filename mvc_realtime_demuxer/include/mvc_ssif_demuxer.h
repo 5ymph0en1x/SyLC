@@ -218,6 +218,9 @@ private:
     // Push a freshly-assembled pending base/dependent frame into its buffer.
     void pushPendingBaseFrame();
     void pushPendingDependentFrame();
+    // The file ended: the PES packet in progress on `pid` is complete. Hands it over as
+    // the start of a next packet would (see the definition).
+    void finishPesAtEndOfFile(uint16_t pid, bool isBase);
     // Collect a PGS subtitle packet (selected PID) into the subtitle PES reassembler.
     void collectSubtitlePacket(const M2TSReader::TSPacket& packet);
     // Binary-search a contiguous M2TS for the byte offset whose stream (pid) PTS is

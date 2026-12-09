@@ -63,9 +63,9 @@ class MediaLoadingMixin:
     def _set_media_window_title(self, resolved_path=None):
         title = (getattr(self, '_pending_media_display_title', '') or
                  self._media_display_name(resolved_path))
+        from sylc.version import APP_TITLE
         self.setWindowTitle(
-            f"{title} — SyLC 3D Player" if title
-            else "SyLC 3D Player - Premium Edition")
+            f"{title} — SyLC 3D Player" if title else APP_TITLE)
 
     def _dismount_pending_iso(self):
         """Dismount an ISO we just mounted but couldn't use (best-effort)."""
@@ -198,6 +198,10 @@ class MediaLoadingMixin:
         # matching EDL for one continuous audio clock while the native decoder walks the
         # same ordered clips (required by 2D->3D on authored 2D playlists).
         self._pending_feature_segments = None
+        self._pause_adjusted = False    # lot 5: a step in pause belongs to the file it was made on
+        close_range = getattr(self, 'close_range_bar', None)
+        if close_range is not None:
+            close_range()               # lot 6: the range belongs to the film it was set on
         self._feature_edl_uri = None
         self._bd_feature_kind = None
         # Reset the "authored-3D disc whose SSIF interleave was never materialized"
@@ -778,6 +782,19 @@ class MediaLoadingMixin:
             self._media_single_shot(500, lambda: self.load_audio_tracks(owner), owner)
             self._media_single_shot(500, lambda: self.load_subtitle_tracks(owner), owner)
 
+            def _start_mpv_output():
+                # MVC releases the audio from its decoded entry point. The
+                # duration callback may run before or after that handshake.
+                if self.mvc_mode_active or self.player is not playback_core:
+                    return
+                try:
+                    self.controls_overlay.set_paused(False)
+                    playback_core.command_async('set', 'time-pos', '0')
+                    playback_core.command_async('set', 'pause', 'no')
+                    self._arm_hevc_audio_start(0.0)
+                except Exception:
+                    logger.debug('[TIMELINE] Could not start mpv output', exc_info=True)
+
             # V7b TIMELINE FIX: Sync timeline BEFORE starting playback
             # Update timeline with MPV duration and THEN start playback to ensure correct scale
             def _update_timeline_and_start_playback(retry_count=0):
@@ -825,28 +842,7 @@ class MediaLoadingMixin:
                             except Exception:
                                 pass
 
-                        # NOW start playback with correct timeline scale
-                        # Explicitly force UI to playing state (Pause Icon) immediately
-                        self.controls_overlay.set_paused(False)
-
-                        def _safe_start():
-                            if hasattr(self, 'player') and self.player:
-                                try:
-                                    # V10 SSIF FIX: For MVC mode, DON'T unpause here.
-                                    # Wait for decoder to emit seekIDRFound with actual start position.
-                                    # This prevents audio from playing ahead of video during decoder init.
-                                    if self.mvc_mode_active or getattr(self, "_mvc_file_detected", False):
-                                        logger.info("[TIMELINE] MVC mode: keeping MPV paused until decoder ready")
-                                        # Just set position to 0, but keep paused
-                                        self.player.command_async('set', 'time-pos', '0')
-                                    else:
-                                        self.player.command_async('set', 'time-pos', '0')
-                                        self.player.command_async('set', 'pause', 'no')
-                                        self._arm_hevc_audio_start(0.0)
-                                except Exception:
-                                    pass
-
-                        self._media_single_shot(50, _safe_start, owner)
+                        self._media_single_shot(50, _start_mpv_output, owner)
                         # Per-file memory: apply the deferred fields (resume
                         # position, 3D-off, synth3d re-enable) once the
                         # pipeline is actually running.
@@ -887,19 +883,7 @@ class MediaLoadingMixin:
                                     self.mvc_decoder_thread.set_media_duration(ff_dur)
                                 except Exception:
                                     pass
-                        # Explicitly force UI to playing state (Pause Icon) immediately
-                        self.controls_overlay.set_paused(False)
-                        
-                        def _safe_fallback_start():
-                            if hasattr(self, 'player') and self.player:
-                                try:
-                                    self.player.command_async('set', 'time-pos', '0')
-                                    self.player.command_async('set', 'pause', 'no')
-                                    self._arm_hevc_audio_start(0.0)
-                                except Exception:
-                                    pass
-
-                        self._media_single_shot(50, _safe_fallback_start, owner)
+                        self._media_single_shot(50, _start_mpv_output, owner)
                         # Per-file memory: same deferred application as the
                         # mpv-duration branch (no-audio files land here).
                         self._media_single_shot(
@@ -909,16 +893,7 @@ class MediaLoadingMixin:
                     logger.debug(f"[TIMELINE] Could not update from MPV: {e}")
                     # Fallback: start playback anyway
                     try:
-                        self.controls_overlay.set_paused(False)
-                        def _safe_last_resort():
-                            if hasattr(self, 'player') and self.player:
-                                try:
-                                    self.player.command_async('set', 'time-pos', '0')
-                                    self.player.command_async('set', 'pause', 'no')
-                                    self._arm_hevc_audio_start(0.0)
-                                except Exception:
-                                    pass
-                        self._media_single_shot(50, _safe_last_resort, owner)
+                        self._media_single_shot(50, _start_mpv_output, owner)
                     except Exception:
                         pass
 

@@ -148,7 +148,13 @@ class _BorderlessOutputWindow(QMainWindow):
         if self._display_switch is not None:
             QTimer.singleShot(0, self, self._sync_display_mode)
 
+    key_hook = None     # the player's range-bar keys (lot 6), set by the player
+
     def keyPressEvent(self, event: QKeyEvent):
+        hook = type(self).key_hook
+        if hook is not None and hook(event):
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_F:
             self.toggle_fullscreen()
             event.accept()
@@ -364,7 +370,7 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
 
     def __init__(self, parent=None, use_yuv_shader=True, display_widget=None):
         super().__init__(parent)
-        self.setWindowTitle("3D Frame-Packed Output (D3D11 HDR)")
+        self._show_output_in_title(None)
         # Automatic frame packing: while this window is fullscreen in its
         # frame-packed layout, its display is switched to the 1920x2205 mode
         # (when the display has one) and handed back afterwards. The player
@@ -397,7 +403,19 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
 
         self.setCentralWidget(self.display_widget)
         self.use_yuv_shader = use_yuv_shader
-        logger.info("[D3D11-WINDOW] Framepacking3DWindow created (D3D11 HDR mode)")
+        # The title says the output really drawn (it said "D3D11 HDR" for an
+        # SDR film too): HDR only for an HDR film on a display in HDR.
+        self._show_output_in_title(getattr(self.display_widget, '_hdr', None))
+        changed = getattr(self.display_widget, 'outputChanged', None)
+        if changed is not None:
+            changed.connect(self._show_output_in_title)
+        logger.info("[D3D11-WINDOW] Framepacking3DWindow created (D3D11)")
+
+    def _show_output_in_title(self, hdr):
+        title = "3D Frame-Packed Output"
+        if hdr is not None:
+            title += " — HDR" if hdr else " — SDR"
+        self.setWindowTitle(title)
 
     def apply_output_geometry(self, mode):
         """Size the client area for `mode` and return the (w, h) applied.

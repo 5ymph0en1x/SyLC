@@ -3,7 +3,7 @@
 
 from sylc import disc_archiver
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout,
+    QDialog, QHBoxLayout, QLabel, QLayout, QProgressBar, QPushButton, QVBoxLayout,
 )
 
 class MVHEVCExportDialog(QDialog):
@@ -29,7 +29,15 @@ class MVHEVCExportDialog(QDialog):
         'encoding': "Encoding with x265…",
         'encoded': "Encoding complete, finalizing…",
         'done': "Done.",
+        'fallback': "The copy could not be made: re-encoding the same range…",
     }
+    _FILM_FALLBACK = "The copy could not be made: re-encoding the film…"
+    _range_label = None
+
+    def set_range_label(self, text):
+        """E.g. 'Direct copy · 3 min 26 s (01:12:04 → 01:15:30)'."""
+        self._range_label = text
+        self.subtitle.setText(text)
 
     def __init__(self, player, out_path, reencode_hint=True, parent=None):
         super().__init__(parent)
@@ -75,12 +83,13 @@ class MVHEVCExportDialog(QDialog):
 
         self.detail = QLabel("")
         self.detail.setObjectName("stat")
+        self.detail.setWordWrap(True)
         root.addWidget(self.detail)
 
-        dest = QLabel(f"→ {self.out_path}")
-        dest.setObjectName("subtitle")
-        dest.setWordWrap(True)
-        root.addWidget(dest)
+        self.destination = QLabel(f"→ {self.out_path}")
+        self.destination.setObjectName("subtitle")
+        self.destination.setWordWrap(True)
+        root.addWidget(self.destination)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -118,11 +127,19 @@ class MVHEVCExportDialog(QDialog):
             # can warn when the soundtrack silently didn't make it (the export
             # deliberately continues video-only rather than losing the encode).
             self._audio_status = d['audio_status']
-        if mode == 'reencode':
-            self.subtitle.setText("Re-encoding with x265…")
-        elif mode in ('remux-tier1', 'remux-tier2'):
+        encoder = d.get('encoder') or 'x265'          # NVENC for an export kept HDR
+        if self._range_label:
+            pass                        # a range says what and how, once (lot 6)
+        elif mode == 'reencode':
+            self.subtitle.setText(f"Re-encoding with {encoder}…")
+        elif mode in ('remux-tier1', 'remux-tier2', 'range-copy', 'range-copy-tier2'):
             self.subtitle.setText("Copying without re-encoding…")
-        self.status.setText(self._STEP_LABELS.get(step, step or "…"))
+        if step == 'encoding':
+            self.status.setText(f"Encoding with {encoder}…")
+        elif step == 'fallback' and d.get('scope') == 'film':
+            self.status.setText(self._FILM_FALLBACK)
+        else:
+            self.status.setText(self._STEP_LABELS.get(step, step or "…"))
         if step == 'encoding':
             reported_total = int(d.get('total_frames') or 0)
             if reported_total > 0:
@@ -152,12 +169,11 @@ class MVHEVCExportDialog(QDialog):
         self.bar.setRange(0, 100)
         self.bar.setValue(100)
         self.status.setText("Export complete.")
-        self.subtitle.setText(f"File created: {out_path}")
+        self.destination.setText(f"File created: {out_path}")
         self.detail.setText(
             "⚠ The audio track could not be converted — the file is video-only."
             if self._audio_status == 'failed' else "")
-        self.cancel_btn.hide()
-        self.close_btn.show()
+        self._show_close_button()
 
     def set_failed(self, reason):
         self._done = True
@@ -165,13 +181,21 @@ class MVHEVCExportDialog(QDialog):
         self.bar.setValue(0)
         if reason == 'annule':
             self.status.setText("Export cancelled.")
-            self.subtitle.setText("Temporary files removed.")
+            self.detail.setText("Temporary files removed.")
         else:
             self.status.setText("Export failed.")
-            self.subtitle.setText(str(reason))
-        self.detail.setText("")
+            self.detail.setText(str(reason))
+        self._show_close_button()
+
+    def _show_close_button(self):
+        self.subtitle.setVisible(bool(self._range_label))
+        self.detail.setVisible(bool(self.detail.text()))
         self.cancel_btn.hide()
         self.close_btn.show()
+        # A wrapped result can need more space than the running dialog did.
+        layout = self.layout()
+        layout.activate()
+        self.resize(QLayout.closestAcceptableSize(self, self.size()))
 
     def _cancel(self):
         job = getattr(self.player, '_export_job', None)

@@ -31,6 +31,8 @@ class WindowPresentationMixin:
         """True if the user is interacting with the bar (hovering it or an open dropdown) — never auto-hide then."""
         if getattr(self, '_is_scrubbing', False):
             return True
+        if getattr(self, '_range', None) is not None:
+            return True                 # the range bar is open (lot 6)
 
         try:
             slider = self.controls_overlay.time_slider
@@ -789,7 +791,6 @@ class WindowPresentationMixin:
         self.loading_overlay.resize(w, h)
 
         # Controls Overlay (Bottom Floating)
-        ctrl_h = self.controls_overlay.sizeHint().height()
         margin_bottom = 20
         margin_side = 10
 
@@ -798,6 +799,13 @@ class WindowPresentationMixin:
         # when the window is narrower than 600px).
         ctrl_w = max(600, w - (margin_side * 2))
         ctrl_w = min(ctrl_w, w)
+        # The range actions wrap below the timecodes in a narrow player.
+        # Measure the height for the incoming width before anchoring the bar.
+        row = getattr(self, '_range_row', None)
+        if row is not None and not row.isHidden():
+            margins = self.controls_overlay.layout().contentsMargins()
+            row.fit_width(ctrl_w - margins.left() - margins.right())
+        ctrl_h = self.controls_overlay.sizeHint().height()
         ctrl_x = global_pos.x() + (w - ctrl_w) // 2
         ctrl_y = global_pos.y() + h - ctrl_h - margin_bottom
 
@@ -880,6 +888,12 @@ class WindowPresentationMixin:
 
     def keyPressEvent(self, event):
         """Handle keyboard shortcuts."""
+        # The range bar's keys first while it is open (Esc closes it before
+        # leaving fullscreen); nothing changes while it is closed.
+        range_key = getattr(self, 'range_bar_key', None)
+        if range_key is not None and range_key(event):
+            event.accept()
+            return
         key = event.key()
 
         # Space -> Play/Pause

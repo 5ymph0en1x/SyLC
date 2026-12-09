@@ -1,5 +1,5 @@
 @echo off
-REM === SyLC 3D Player v5.5.1 - standalone no-console build (Nuitka, one-folder) ===
+REM === SyLC 3D Player v5.5.2 - standalone no-console build (Nuitka, one-folder) ===
 REM Prereqs: Python 3.14 venv with requirements.txt + nuitka (run from the activated venv)
 REM          + MSVC 2022 build tools. The script may be run from any directory.
 REM The portable build ships no depth model weights and no human matte. The
@@ -33,6 +33,17 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-module=sylc.hevc_decode_thread ^
   --include-module=sylc.hevc_stereo_detect ^
   --include-module=sylc.mvhevc_exporter ^
+  --include-module=sylc.export_range ^
+  --include-module=sylc.export_range_mvc ^
+  --include-module=sylc.export_range_copy ^
+  --include-module=sylc.isobmff_samples ^
+  --include-module=sylc.export_playlist ^
+  --include-module=sylc.export_range_marks ^
+  --include-module=sylc.range_bar ^
+  --include-module=sylc.range_bar_mixin ^
+  --include-module=sylc.nvenc_mvhevc ^
+  --include-module=sylc.export_sdr ^
+  --include-module=sylc.hevc_layers ^
   --include-module=sylc.thumbnail_service ^
   --include-module=sylc.model_fetcher ^
   --include-module=sylc.matte_fetcher ^
@@ -75,7 +86,7 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-data-files=assets/splash.png=assets/splash.png ^
   --output-dir=build_release_v530 ^
   --output-filename=SyLC_3D_Player.exe ^
-  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.5.1 --product-version=5.5.1
+  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.5.2 --product-version=5.5.2
 
 if errorlevel 1 (
   echo.

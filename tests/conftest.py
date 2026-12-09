@@ -12,6 +12,30 @@ unable to act, whatever a test does.
 import pytest
 
 
+@pytest.fixture
+def qt_app():
+    """Release the widgets created by an offscreen test while Qt is still running."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    from shiboken6 import createdByPython, isValid
+
+    app = QApplication.instance() or QApplication([])
+    existing = set(app.topLevelWidgets())
+    yield app
+
+    # topLevelWidgets() also lists menus and tooltips owned by another widget.
+    # Deleting each new Python-created root releases its children in Qt order.
+    roots = [w for w in app.topLevelWidgets() if w not in existing
+             and w.parent() is None and createdByPython(w)]
+    for widget in roots:
+        if isValid(widget):
+            widget.deleteLater()
+            # These tests never enter app.exec(). processEvents() alone leaves
+            # DeferredDelete queued until the interpreter tears Qt down.
+            app.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+    assert not any(isValid(widget) for widget in roots), "Qt test window survived teardown"
+
+
 @pytest.fixture(autouse=True)
 def _real_displays_are_read_only(monkeypatch):
     try:

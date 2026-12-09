@@ -2,6 +2,9 @@
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from sylc import media_loading_mixin as loading_module
 from sylc.media_loading_mixin import MediaLoadingMixin
@@ -63,6 +66,36 @@ def test_mpv_source_prefers_continuous_feature_edl():
     assert player._mpv_source_for('segment.ssif') == 'segment.ssif'
     player._feature_edl_uri = 'edl://feature'
     assert player._mpv_source_for('segment.ssif') == 'edl://feature'
+
+
+@pytest.mark.parametrize('native_mvc', [True, False])
+@pytest.mark.parametrize('duration', [9701.728, None, 'invalid'])
+def test_duration_callback_defers_to_the_native_mvc_start(native_mvc, duration):
+    p = Mock()
+    p._session_is_current.return_value = True
+    p._install_mpv_media_observers.return_value = True
+    p.video_3d_info = {'duration': 0}
+    p.current_file_path = 'film.ssif'
+    p.mvc_mode_active = native_mvc
+    p._mvc_file_detected = True  # also exercises the mpv fallback for a detected disc
+    p.is_3d_enabled = False
+    p._thumb_service = None
+    p.player.duration = duration
+    callbacks = []
+    p._media_single_shot.side_effect = lambda delay, fn, owner: callbacks.append((delay, fn))
+    MediaLoadingMixin._configure_and_start_playback(p, p.current_file_path, 7)
+
+    def callback_for(delay):
+        return next(fn for ms, fn in callbacks if ms == delay)
+
+    callback_for(200)(retry_count=8)
+    callback_for(50)()
+    if native_mvc:
+        p.player.command_async.assert_not_called()
+        p.controls_overlay.set_paused.assert_not_called()
+    else:
+        assert [c.args for c in p.player.command_async.call_args_list] == [
+            ('set', 'time-pos', '0'), ('set', 'pause', 'no')]
 
 
 def test_media_title_uses_original_human_source_name():

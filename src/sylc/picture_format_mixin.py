@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _MEMORY_KEY = 'picture_format'
 _LENS_KEY = 'picture_lens'
+_HDR_BRIGHTNESS_KEY = 'hdr_brightness'
 
 
 def _fmt(value):
@@ -191,6 +192,59 @@ class PictureFormatMixin:
         if pf.is_neutral(scale):
             return {}
         return {'video-scale-x': _fmt(scale[0]), 'video-scale-y': _fmt(scale[1])}
+
+    # ------------------------------------------------------- HDR brightness
+    # How bright an HDR film is shown on an HDR display (2026-12-09): a
+    # property of the room and the screen -> one application setting.
+    def _init_hdr_brightness(self):
+        from sylc.export_sdr import HDR_BRIGHTNESS_DEFAULT, HDR_BRIGHTNESS_LEVELS
+        settings = getattr(self, '_app_settings', None) or {}
+        level = settings.get(_HDR_BRIGHTNESS_KEY, HDR_BRIGHTNESS_DEFAULT)
+        self._hdr_brightness = level if level in HDR_BRIGHTNESS_LEVELS else HDR_BRIGHTNESS_DEFAULT
+        self._apply_hdr_brightness()
+
+    def set_hdr_brightness(self, level):
+        """Menu: As mastered / Brighter / Like the desktop."""
+        from sylc.export_sdr import HDR_BRIGHTNESS_DEFAULT, HDR_BRIGHTNESS_LEVELS
+        if level not in HDR_BRIGHTNESS_LEVELS:
+            return
+        self._hdr_brightness = level
+        settings = getattr(self, '_app_settings', None)
+        if isinstance(settings, dict):
+            if level == HDR_BRIGHTNESS_DEFAULT:
+                settings.pop(_HDR_BRIGHTNESS_KEY, None)
+            else:
+                settings[_HDR_BRIGHTNESS_KEY] = level
+            save = getattr(self, '_save_app_settings', None)
+            if save is not None:
+                try:
+                    save()
+                except Exception:
+                    logger.exception("[PICTURE] could not save the HDR brightness")
+        logger.info("[PICTURE] HDR brightness: %s", level)
+        self._apply_hdr_brightness()
+
+    def _apply_hdr_brightness(self):
+        """Every display widget takes the choice (eye windows built later
+        inherit it from the preview); the menu shows it."""
+        from sylc.export_sdr import HDR_BRIGHTNESS_DEFAULT
+        level = getattr(self, '_hdr_brightness', HDR_BRIGHTNESS_DEFAULT)
+        widgets = getattr(self, '_display_widgets', None)
+        for w in (widgets() if callable(widgets) else ()):
+            try:
+                setter = getattr(w, 'set_hdr_brightness', None)
+                if setter is not None:
+                    setter(level)           # shown at once, also in pause
+                else:
+                    w.hdr_brightness = level
+            except Exception:
+                logger.exception("[PICTURE] HDR brightness not applied to a display widget")
+        setter = getattr(getattr(self, 'controls_overlay', None), 'set_hdr_brightness_state', None)
+        if setter is not None:
+            try:
+                setter(level)
+            except Exception:
+                logger.exception("[PICTURE] could not refresh the HDR brightness menu")
 
     def _sync_picture_format_ui(self, sliders=True):
         overlay = getattr(self, 'controls_overlay', None)

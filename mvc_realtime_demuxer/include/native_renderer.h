@@ -114,6 +114,26 @@ public:
     // Takes effect on the next present; serialized by the same mutex as the sibling setters.
     void set_color_params(int yuv_matrix_sel, int transfer_sel);
 
+    // Tone parameters (2026-12-09). peak_nits: the source's peak light, for the
+    // conversion of a PQ / HLG picture to SDR (transfer_sel 2 / 4): > 0 selects the
+    // BT.2390 EETF from that peak to a 100 cd/m2 SDR display, encoded as an SDR master
+    // (BT.1886); <= 0 keeps the former curve (Reinhard per channel, SYLC_SDR_CURVE=0).
+    // overlay_white: scRGB light of white subtitles in the HDR outputs (1 / 3).
+    // Same contract as set_color_params: two cbuffer fields, re-uploaded.
+    void set_tone_params(float peak_nits, float overlay_white);
+
+    // Video range decoding (2026-12-09): 0 = luma and chroma expanded from video
+    // range as the standard says, around the exact neutral code, for every source;
+    // 1 = the former decoding of SDR pictures (chroma not expanded, centred half a
+    // code off: -12 % saturation), SYLC_LIMITED_RANGE=0. PQ / HLG always standard.
+    void set_range_mode(int mode);
+
+    // HDR output adapted to the display (2026-12-09): display_peak_nits > 0 compresses
+    // the picture (BT.2390 EETF on max(R,G,B)) from the source's peak (tone_peak_nits,
+    // 1000 when 0) x gain to the display's peak; gain scales the picture's light first
+    // (HDR brightness; <= 0 = 1). Only the HDR outputs (transfer_sel 1 / 3).
+    void set_hdr_params(float display_peak_nits, float gain);
+
     // C2: display-aspect override for the packed-frame formats. > 0 forces the display
     // aspect (width/height) used by the letterbox/pillarbox geometry instead of deriving
     // it from the uploaded eye dimensions. Needed for half-SBS/half-TAB, where each eye is
@@ -316,6 +336,17 @@ public:
     // aspect-correct quad before presenting; otherwise presents black (S1).
     bool present(uint32_t sync_interval = 1);
 
+    // HDR export (SDR choice): draw the uploaded mono picture with the display
+    // pipeline -- same shaders, sampler, cbuffer (set_color_params), no synth3d --
+    // into an off-screen R8G8B8A8_UNORM target the size of the picture (the format
+    // of the SDR swap chain), and read it back. Presents nothing. out: w*h*4 bytes.
+    bool render_readback_rgba(std::vector<uint8_t>& out, uint32_t& w, uint32_t& h,
+                              std::string& err);
+    // The same draw into an R16G16B16A16_FLOAT target (the HDR swap chain's format,
+    // scRGB): out holds w*h*4 half floats. Tests of the HDR output.
+    bool render_readback_scrgb(std::vector<uint16_t>& out, uint32_t& w, uint32_t& h,
+                               std::string& err);
+
     // Where the most recent present() spent its time, in milliseconds. Always
     // recorded: the cost is five clock reads per frame. gpu_ms stays -1 unless
     // the probe below is on. The DXGI counters -- the swap chain's own account
@@ -426,6 +457,11 @@ private:
     double      video_time_ms_ = -1.0;          // current source-frame PTS (mtx-guarded)
     int         yuv_matrix_sel_ = 0;           // cbuffer yuv_matrix_sel (mtx-guarded), 0=legacy BT.601
     int         transfer_sel_   = 0;           // cbuffer transfer_sel (mtx-guarded), 0=legacy
+    float       tone_peak_nits_ = 0.0f;        // cbuffer tone_peak_nits (mtx-guarded), 0=former curve
+    float       overlay_white_  = 203.0f / 80.0f;  // cbuffer overlay_white: BT.2408 graphics white
+    int         range_mode_     = 0;           // cbuffer range_mode (mtx-guarded), 0 = standard
+    float       display_peak_nits_ = 0.0f;     // cbuffer display_peak_nits, 0 = absolute light
+    float       hdr_gain_       = 1.0f;        // cbuffer hdr_gain
     float       aspect_ = 0.0f;                 // C2 display-aspect override, 0=derive (mtx-guarded)
     float       pic_scale_x_ = 1.0f;            // picture format: horizontal scale (mtx-guarded)
     float       pic_scale_y_ = 1.0f;            // picture format: vertical scale (mtx-guarded)

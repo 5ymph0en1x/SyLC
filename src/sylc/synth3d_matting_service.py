@@ -1618,16 +1618,22 @@ class MatAnyone2Service:
                 raise
 
     @staticmethod
-    def _read_exact(stream, size: int) -> bytes:
-        chunks = []
-        remaining = size
-        while remaining:
-            block = stream.read(remaining)
-            if not block:
-                raise EOFError("worker closed in payload")
-            chunks.append(block)
-            remaining -= len(block)
-        return b"".join(chunks)
+    def _read_exact(stream, size: int) -> bytearray:
+        # readinto one buffer per matte: on the worker's unbuffered pipe
+        # (bufsize=0) read(remaining) allocated what was left of the matte for
+        # every 64 KiB chunk -- ~32 MB of garbage per 1080p matte.
+        buf = bytearray(size)
+        view = memoryview(buf)
+        got = 0
+        try:
+            while got < size:
+                k = stream.readinto(view[got:])
+                if not k:
+                    raise EOFError("worker closed in payload")
+                got += k
+        finally:
+            view.release()
+        return buf              # a fresh buffer per matte: the caller keeps it as it is
 
     def _read_stdout(self, proc) -> None:
         if proc is None or proc.stdout is None:
@@ -1662,7 +1668,7 @@ class MatAnyone2Service:
                 if width <= 0 or height <= 0 or size != width * height:
                     raise ValueError("invalid matte payload dimensions")
                 payload = self._read_exact(proc.stdout, size)
-                alpha = np.frombuffer(payload, dtype=np.uint8).reshape(height, width).copy()
+                alpha = np.frombuffer(payload, dtype=np.uint8).reshape(height, width)
                 generation = int(message["generation"])
                 with self._wake:
                     self._worker_busy = False
