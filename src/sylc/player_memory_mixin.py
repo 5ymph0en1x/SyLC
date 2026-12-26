@@ -6,6 +6,8 @@ import logging
 import os
 import time
 
+from sylc import i18n
+from sylc.i18n import tr
 from sylc.player_constants import PRESENTATION_KEYS
 
 
@@ -87,6 +89,10 @@ class PlayerMemoryMixin:
         """The presentation the combo should start on: the viewer's remembered
         pick for THIS file when valid, else the detected content mode."""
         remembered = (getattr(self, '_file_memory', None) or {}).get('stereo_mode')
+        if remembered == 'shutter':
+            from sylc import shutter_policy
+            if not shutter_policy.available():
+                return detected_mode        # no screen fast enough today
         if remembered in PRESENTATION_KEYS:
             return remembered
         return detected_mode
@@ -185,7 +191,7 @@ class PlayerMemoryMixin:
                 logger.info(f"[FILE-MEMORY] resuming at {pos:.1f}s")
                 self._handle_seek_request(pos)
                 self.show_3d_notification(
-                    f"Resumed at {self.controls_overlay._format_time(pos)}",
+                    tr("Resumed at {pos}", pos=self.controls_overlay._format_time(pos)),
                     success=True)
         except Exception:
             logger.exception("[FILE-MEMORY] resume failed")
@@ -225,6 +231,38 @@ class PlayerMemoryMixin:
             self._remember_for_file(eye_order=None if order == 'auto' else order)
         except Exception:
             pass
+
+    # ------------------------------------------------- language of the interface
+
+    def _init_interface_language(self):
+        value = self._app_settings.get(i18n.SETTING)
+        known = [key for key, _name in i18n.LANGUAGES]
+        self.controls_overlay.set_language_state(value if value in known else 'auto')
+
+    def set_interface_language(self, value):
+        """Menu: 'auto' (the language of Windows) or one of i18n.LANGUAGES."""
+        if value == 'auto':
+            self._app_settings.pop(i18n.SETTING, None)
+        elif value in [key for key, _name in i18n.LANGUAGES]:
+            self._app_settings[i18n.SETTING] = value
+        else:
+            return
+        self._save_app_settings()
+        self.controls_overlay.set_language_state(value)
+        coming = i18n.choose({}, value, i18n.windows_language())
+        logger.info("[LANGUAGE] chosen: %s (%s at the next start)", value, coming)
+        if coming != i18n.LANGUAGE:
+            self._tell_language_applies_later()
+
+    def _tell_language_applies_later(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(QMessageBox.Icon.Information, 'SyLC 3D Player',
+                          tr("The interface will be in this language the next time "
+                             "SyLC 3D Player starts."),
+                          QMessageBox.StandardButton.Ok, self)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()                      # the film goes on behind it
 
     def _app_settings_path(self):
         return os.path.join(os.path.expanduser('~'), '.sylc3d_player.json')

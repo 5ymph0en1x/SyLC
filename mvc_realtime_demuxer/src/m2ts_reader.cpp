@@ -28,7 +28,7 @@ bool M2TSReader::open(const std::string& filePath) {
     // demuxer read 192-byte packets at ~2 MB/s while the SAME disc streams at 18 MB/s with
     // 1 MB reads (measured) — the optical drive re-seeks on tiny reads. Buffering ourselves
     // turns the post-seek dependent-extent read from ~20 s into <1 s.
-    io_buffer_.resize(16u << 20);  // 16 MB — some disc regions only stream fast with >=16 MB reads
+    io_buffer_.resize(kRefillBytes);
     bufPos_ = 0;
     bufLen_ = 0;
     bufFileStart_ = 0;
@@ -127,7 +127,7 @@ bool M2TSReader::readBuffered(uint8_t* dst, size_t n) {
             bufFileStart_ += bufPos_;
             bufLen_ = source_->readAt(
                 bufFileStart_, reinterpret_cast<uint8_t*>(io_buffer_.data()),
-                io_buffer_.size());
+                refillBytes_);
             bufPos_ = 0;
             if (bufLen_ == 0) {
                 // The end of the file, reached between two packets: the stream is over.

@@ -18,12 +18,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "depth_engine.h"   // kDefaultDepthSide (default synth3d inference grid)
 
 namespace sylc {
+
+struct ShutterPlan;   // shutter/shutter_screen.h
+struct ShutterTold;
 
 class NativeRenderer {
 public:
@@ -47,6 +51,28 @@ public:
     //     the values as LINEAR, so the shader output must be linearized first
     //     (output_gamma ~2.4) and scaled by the SDR white level.
     bool initialize(uint64_t hwnd, uint32_t width, uint32_t height, bool hdr = false);
+
+    // --- Shutter glasses on a fast screen (2026-12-19) ------------------------
+    // In place of initialize(): the window belongs to a presenter with a thread and a
+    // device of its own, which shows both eyes in turn at the screen's cadence
+    // (shutter/sequential_output.h). present() then draws the two eyes (stereo_mode 4)
+    // into the presenter's queue: it waits for nothing, whatever interval is asked for.
+    // Everything else (uploads, overlays, colour, picture scale, synth3d) is unchanged.
+    bool initialize_shutter(const ShutterPlan& plan);
+    // For the next present() only: the picture's place in the film, and in how many
+    // milliseconds its sound is heard. Without it the pair is shown at once.
+    void set_shutter_due(double pts_ms, double in_ms);
+    void set_shutter(double offset_ms, double lit, double scan, bool swap_eyes);
+    // A seek: the pairs that wait belong to the moment that was left.
+    void shutter_forget();
+    // The window is being hidden: nothing is presented and the glasses are let go, until
+    // the next present().
+    void shutter_suspend();
+    ShutterTold shutter_told();
+    bool is_shutter() const;
+    // Tests: the picture stereo_mode 4 draws for one eye (0 left, 1 right).
+    bool render_readback_eye(int eye, std::vector<uint8_t>& out, uint32_t& w, uint32_t& h,
+                             std::string& err);
 
     // Flip-model requires ResizeBuffers on window resize (a viewport change is
     // not enough). Releases the RTV, resizes, recreates the RTV. No-op for a
@@ -93,6 +119,14 @@ public:
     // with the exact readback pixels; it is never reconstructed from inference
     // or GUI cadence.
     void set_video_time_ms(double video_time_ms);
+    void synth3d_set_relief(bool volume, bool window, bool fast);
+    void synth3d_batch(uint64_t batch);
+    bool synth3d_lead(const uint8_t* const planes[3], const uint32_t strides[3],
+                      uint32_t w, uint32_t h, uint32_t cw, uint32_t ch,
+                      bool wide, double future_ms, uint64_t token = 0);
+    bool synth3d_reuse(uint64_t token, float scale);
+    bool synth3d_export_mode();
+    bool synth3d_wait(double pts, int timeout_ms);
 
     // Select which synthesized trio a one-eye stereo_mode=0 surface exposes.
     // 0=left (default), 1=right (Dual Projector's right-hand window).
@@ -303,8 +337,8 @@ public:
     // blend the EMA across the discontinuity (the same mechanism as its scene-cut snap).
     // Cheap, and a no-op when no synth3d pipeline exists.
     void synth3d_notify_seek();
-    // Debug: override the post-cut/seek ease-out ramp duration (ms, default
-    // 300). 0 disables the ramp (full disparity always). No-op when no
+    // Debug: opt into a post-cut/seek ease-out ramp (ms, default 0).
+    // A positive duration overrides late-cut recovery. No-op when no
     // synth3d pipeline exists yet.
     void synth3d_set_ramp_ms(float ramp_ms);
 
@@ -314,8 +348,15 @@ public:
 
     // Straight-alpha RGBA8 playback HUD (texture slot t7), independent from
     // t0 so subtitles and controls can be shown at different stereo depths.
+    // The optional thumbnail contains tightly packed 10-bit 4:2:0 planes.
+    // Its rectangle is in HUD pixels, before stereo placement or scaling.
+    struct HudPreview {
+        const uint16_t* planes[3];
+        uint32_t x, y, width, height;
+    };
     bool upload_hud(const uint8_t* data,
-                    uint32_t width, uint32_t height, uint32_t src_stride);
+                    uint32_t width, uint32_t height, uint32_t src_stride,
+                    const HudPreview* preview = nullptr);
 
     // Forget the current frame (present() falls back to clearing black).
     void clear_frame();
@@ -426,6 +467,11 @@ private:
     //   RGBA8 = straight-alpha subtitle overlay (R8G8B8A8_UNORM)
     enum class TexFormat { R8, R16, RGBA8 };
 
+    bool create_device();
+    // present(), in its parts: the 2D->3D passes, and the picture drawn into one target.
+    bool run_synth_locked();
+    void draw_picture_locked(void* rtv, uint32_t ow, uint32_t oh, bool synth_ok);
+    bool present_shutter();
     bool create_rtv_for_backbuffer();
     void release_backbuffer_views();
     // ResizeBuffers + RTV recreate assuming the impl_->mtx is ALREADY held (used by

@@ -6,6 +6,7 @@ import time
 
 from PySide6.QtCore import QTimer, Slot
 from PySide6.QtWidgets import QMessageBox
+from sylc.i18n import tr
 
 logger = logging.getLogger(__name__)
 
@@ -433,8 +434,8 @@ class MediaSessionMixin:
                 except Exception:
                     pass
             if not getattr(self, '_app_closing', False):
-                QMessageBox.critical(self, "MPV Error",
-                                     f"Error initializing mpv: {e}\n\nMake sure runtime/mpv-2.dll is installed.")
+                QMessageBox.critical(self, tr("MPV Error"),
+                                     tr("Error initializing mpv: {e}\n\nMake sure runtime/mpv-2.dll is installed.", e=e))
 
     def on_end_of_file(self, _, reached, session_id=None, core=None):
         """mpv-thread callback: marshal EOF with immutable ownership metadata."""

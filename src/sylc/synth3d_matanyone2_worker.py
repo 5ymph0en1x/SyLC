@@ -48,6 +48,86 @@ def _parse_args():
     return parser.parse_args()
 
 
+def _fixed_attention_mask(transformer):
+    """Same blocking rule as MatAnyone2, without data-dependent index lists on the CPU."""
+    import torch
+    from matanyone2.utils.tensor_utils import aggregate
+
+    def mask(logits, selector, seg_pass=False):
+        prob = logits.sigmoid()
+        if selector is not None:
+            prob = prob * selector
+        scores = aggregate(prob, dim=1)
+        foreground = (scores[:, 1:] >= scores.amax(dim=1, keepdim=True)).flatten(2)
+        # Query halves attend to foreground and background respectively.
+        # An entirely blocked row must attend everywhere. Compute this once
+        # per object, before expanding it to heads and queries.
+        fg = foreground & ~foreground.all(-1, keepdim=True)
+        bg = ~foreground & foreground.any(-1, keepdim=True)
+        both = torch.stack((bg, fg), dim=2).flatten(0, 1)
+        return both.repeat_interleave(transformer.num_heads, dim=0).repeat_interleave(
+            transformer.num_queries // 2, dim=1)
+
+    return mask
+
+
+class _GraphCall:
+    """Replay a fixed-shape, stateless network block. Temporal state stays in InferenceCore."""
+
+    def __init__(self, torch, name, fn):
+        self.torch = torch
+        self.name = name
+        self.fn = fn
+        self.entries = {}
+        self.disabled = False
+
+    def __call__(self, *args, **kwargs):
+        if self.disabled:
+            return self.fn(*args, **kwargs)
+        torch = self.torch
+        tree = torch.utils._pytree
+        leaves, spec = tree.tree_flatten((args, kwargs))
+        tensors = [t for t in leaves if isinstance(t, torch.Tensor)]
+        key = (spec, tuple((v.shape, v.stride(), v.dtype, v.device)
+                           if isinstance(v, torch.Tensor) else v for v in leaves))
+        if key not in self.entries:
+            if len(self.entries) < 2:
+                self.entries[key] = None
+            return self.fn(*args, **kwargs)
+        try:
+            entry = self.entries[key]
+            if entry is None:
+                static = [torch.empty_strided(t.shape, t.stride(), device=t.device,
+                                              dtype=t.dtype) for t in tensors]
+                inputs = iter(static)
+                a, kw = tree.tree_unflatten([
+                    next(inputs) if isinstance(v, torch.Tensor) else v
+                    for v in leaves], spec)
+                graph = torch.cuda.CUDAGraph()
+                # A weight cast cached by the enclosing frame may be freed
+                # when that frame returns. Capture the casts themselves.
+                with torch.amp.autocast("cuda", dtype=torch.float16, cache_enabled=False):
+                    graph.capture_begin()
+                    try:
+                        outputs = self.fn(*a, **kw)
+                    finally:
+                        graph.capture_end()
+                self.entries[key] = graph, static, outputs
+                print(f"[MATANYONE2] CUDA graph ready: {self.name}", flush=True)
+            else:
+                graph, static, outputs = entry
+            for dst, value in zip(static, tensors):
+                dst.copy_(value)
+            graph.replay()
+            # InferenceCore keeps features and mask values across memory updates.
+            return tree.tree_map_only(torch.Tensor, torch.clone, outputs)
+        except Exception as exc:
+            self.disabled = True
+            self.entries.clear()
+            print(f"[MATANYONE2] {self.name} graph fallback: {exc!r}", flush=True)
+            return self.fn(*args, **kwargs)
+
+
 class Runtime:
     def __init__(self, args):
         import cv2
@@ -96,12 +176,43 @@ class Runtime:
         self.seed_model.load_state_dict(seed_state)
         self.seed_model.to(self.device).eval()
 
+        self._blocks = []
+        self._graph_shape = None
+        setting = os.environ.get("SYLC_MATANYONE2_GRAPHS", "auto")
+        if setting != "0" and not self.compiled:
+            try:
+                # Each capture keeps a private pool. On smaller GPUs leave
+                # headroom for the two renderers and depth inference.
+                free, total = torch.cuda.mem_get_info()
+                if setting == "1" or (free >= 3 * 1024**3 and total >= 8 * 1024**3):
+                    self._enable_graphs()
+            except Exception as exc:
+                print(f"[MATANYONE2] CUDA graph setup skipped: {exc!r}", flush=True)
+
         self.processor = None
         self.previous_probe = None
         self.previous_pts = None
         self.warmup = max(0, min(10, int(args.warmup)))
         self.warmup_remaining = 0
         self.scene_threshold = max(0.05, min(0.8, float(args.scene_threshold)))
+
+    def _enable_graphs(self):
+        torch = self.torch
+        query = self.model.object_transformer
+        attention = _fixed_attention_mask(query)
+        blocks = [_GraphCall(torch, name, getattr(self.model, name)) for name in
+                  ("encode_image", "transform_key", "encode_mask", "segment",
+                   "pred_uncertainty", "pixel_fusion", "readout_query")]
+        # This process only runs the matte model. Warm up, capture and replay
+        # on the same non-default stream, including the timing events.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        torch.cuda.set_stream(stream)
+        query._get_aux_mask = attention
+        for block in blocks:
+            setattr(self.model, block.name, block)
+        self.seed_model = _GraphCall(torch, "seed", self.seed_model)
+        self._blocks = blocks + [self.seed_model]
 
     def reset(self):
         self.processor = None
@@ -133,6 +244,12 @@ class Runtime:
         cv2, np = self.cv2, self.np
         peak = float(sample_peak if sample_peak is not None else
                      (1023 if luma.dtype == np.uint16 else 255))
+        # Only the worker's auxiliary cut probe. Horizontal cells span an
+        # integral number of pixels, so reduce them first and leave the
+        # fractional vertical coverage to INTER_AREA on the 64-column strip.
+        # Neither the network input nor the player's shot detector is resized here.
+        if luma.shape[1] >= 128 and luma.shape[1] % 64 == 0 and luma.shape[0] % 36:
+            luma = cv2.resize(luma, (64, luma.shape[0]), interpolation=cv2.INTER_AREA)
         gray = cv2.resize(
             luma, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         return self._scene_cut_probe(gray / peak, pts_ms)
@@ -169,6 +286,13 @@ class Runtime:
 
     def _run_model(self, image, scene_cut, upload_begin, upload_end):
         torch, np = self.torch, self.np
+        if self._blocks and image.shape != self._graph_shape:
+            # The model also caches shape-dependent positional embeddings.
+            # Drop graphs that reference those before a geometry change.
+            for block in self._blocks:
+                block.entries.clear()
+            self._graph_shape = image.shape
+            self.processor = None
         if scene_cut:
             self.processor = None
             self.warmup_remaining = 0
@@ -189,7 +313,9 @@ class Runtime:
                             model_begin.elapsed_time(model_end), 0.0)
                 self.processor = self.InferenceCore(self.model, cfg=self.model.cfg,
                                                      device=self.device)
-                output = self.processor.step(image, seed, objects=[1])
+                # Both calls use index zero of the very same frame. Keep its
+                # features until the prediction consumes and deletes them.
+                self.processor.step(image, seed, objects=[1], delete_buffer=False)
                 output = self.processor.step(image, first_frame_pred=True)
                 # MatAnyone's official warmup consumes the following distinct
                 # video frames. Repeating this same T0 image here wastes GPU
@@ -279,17 +405,25 @@ def main():
     except Exception as exc:
         _emit({"kind": "status", "state": "error", "error": repr(exc)})
         raise
-    _emit({"kind": "status", "state": "ready"})
+    shared = None
+    if os.name == "nt" and os.environ.get("SYLC_MATANYONE2_SHM", "1") != "0":
+        try:
+            from multiprocessing.shared_memory import SharedMemory
+            shared = SharedMemory
+        except ImportError:
+            pass
+    _emit({"kind": "status", "state": "ready", "shared_yuv": shared is not None})
+    slot = None
 
     generation = 1
     while True:
         line = sys.stdin.buffer.readline()
         if not line:
-            return
+            break
         message = json.loads(line.decode("utf-8"))
         kind = message.get("kind")
         if kind == "shutdown":
-            return
+            break
         if kind == "reset":
             generation = int(message.get("generation", generation + 1))
             runtime.reset()
@@ -298,9 +432,28 @@ def main():
         if kind != "frame":
             continue
         size = int(message.get("size", 0))
-        payload = _read_exact(size)
+        name = message.get("yuv_slot")
+        if name:
+            try:
+                if shared is None:
+                    raise RuntimeError("shared YUV unavailable")
+                if slot is None or slot.name != name:
+                    if slot is not None:
+                        slot.close()
+                        slot = None
+                    slot = shared(name=name, create=False)
+                if not 0 < size <= slot.size:
+                    raise ValueError("invalid YUV slot size")
+                payload = slot.buf[:size]
+            except Exception as exc:
+                _emit({"kind": "error", "generation": generation,
+                       "slot_failed": True, "error": repr(exc)})
+                continue
+        else:
+            payload = _read_exact(size)
         frame_generation = int(message["generation"])
         if frame_generation != generation:
+            payload = None
             continue
         started = time.perf_counter()
         try:
@@ -375,6 +528,12 @@ def main():
             runtime.reset()
             _emit({"kind": "error", "generation": frame_generation,
                    "error": repr(exc)})
+        finally:
+            # The CUDA upload and CPU scene probe have both finished. Release
+            # NumPy's views before any remapping on the next message.
+            payload = packed = yuv_planes = y = u = v = None
+    if slot is not None:
+        slot.close()
 
 
 if __name__ == "__main__":

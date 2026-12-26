@@ -97,6 +97,9 @@ class HevcDecodeThread(QThread):
         self._bounded_delivery = False
         self._presentation_pending = False
         self._av_sync_offset_ms = 0.0
+        # How much earlier than its sound a picture is emitted, for an output that places
+        # it itself (shutter glasses). Apart from the viewer's trim: never saved.
+        self._output_lead_ms = 0.0
         self._sync_drop_count = 0
         self._backpressure_drop_count = 0
         # --- pump census -------------------------------------------------
@@ -130,6 +133,8 @@ class HevcDecodeThread(QThread):
         # presentation time, instead of in the interface's frame slot.
         self.matte_cut_hook = None
         self.matte_prefeed = None
+        self.matte_observe_ahead = None
+        self.matte_depth_lead = None
         # Public media cadence contract consumed by asynchronous 2D->3D
         # auxiliaries. It is refined from consecutive decoded PTS in run().
         self.target_frame_time = 1.0 / 24.0
@@ -255,6 +260,20 @@ class HevcDecodeThread(QThread):
             2000.0, self._av_sync_offset_ms + float(delta_s) * 1000.0))
         return self._av_sync_offset_ms / 1000.0
 
+    def set_output_lead(self, seconds):
+        """Emit every picture `seconds` before its sound is heard (0: with it)."""
+        self._output_lead_ms = max(0.0, min(250.0, float(seconds) * 1000.0))
+
+    def heard_in_ms(self, pts_ms):
+        """In how many ms the sound of the picture at `pts_ms` is heard, the viewer's trim
+        included; None while there is no sound to go by."""
+        if self._paused:
+            return None
+        master_ms = self._master_clock_ms()
+        if master_ms is None:
+            return None
+        return float(pts_ms) + self._av_sync_offset_ms - master_ms
+
     def _pause_frame_ms(self):
         return float(getattr(self, '_pause_frame_est_ms', 0.0) or 1000.0 / 24.0)
 
@@ -371,7 +390,8 @@ class HevcDecodeThread(QThread):
         T0 itself enters the presentation path.  When the player has installed
         `matte_prefeed` (2D->3D matte prepared on its own thread) the lead is
         two decoded frames, so that T is handed to that stage a full frame
-        period before its presentation; without the hook it stays at one.
+        period before its presentation. With depth lead, inference may start
+        earlier. Contour registration stays on the same presentation schedule.
         """
         enabled = bool(enabled)
         if enabled and self._lookahead_scout is None:
@@ -442,7 +462,7 @@ class HevcDecodeThread(QThread):
         # that will be shown.)
         master_ms = self._master_clock_ms()
         if (master_ms is not None
-                and float(pts_ms) + self._av_sync_offset_ms - master_ms
+                and float(pts_ms) + self._av_sync_offset_ms - self._output_lead_ms - master_ms
                 < -_late_drop_threshold_ms(last_interval_s)):
             return False
         try:
@@ -792,6 +812,7 @@ class HevcDecodeThread(QThread):
                 # order on the GUI thread.  A confirmed flash produces no
                 # boundary and therefore no false depth reset.
                 matte_handed = False
+                depth_lead = 0
                 if self._lookahead_enabled:
                     if not prefetched and not source_exhausted:
                         prefetch_one()
@@ -819,6 +840,33 @@ class HevcDecodeThread(QThread):
                                 if self._prefeed_matte(ahead_left, ahead_pts,
                                                        last_interval_s):
                                     matte_handed_pts = ahead_pts
+                    depth_lead = getattr(self, 'synth3d_lead_frames', 0)
+                    if (matte_two_ahead and self.matte_depth_lead is not None
+                            and self.matte_prefeed is not None and self.matte_cut_hook is not None
+                            and self.matte_observe_ahead is not None):
+                        depth_lead = self.matte_depth_lead(depth_lead)
+                    # The scout confirms T0 on T0+1. Decode that one extra
+                    # picture so the dated cut reaches the renderer before
+                    # it offers T0 for depth, even with a busy mailbox.
+                    # Neither the inference lead nor the emitted PTS changes.
+                    scout_horizon = depth_lead + 1 if depth_lead else 0
+                    while len(prefetched) < scout_horizon and not source_exhausted:
+                        prefetch_one()
+                    # Only use frames already decoded for depth. T+4 confirms
+                    # the shot at T+3. The ordinary T+1 contour job stays in
+                    # presentation order, with no extra decode or pacing wait.
+                    observe = getattr(self, 'matte_observe_ahead', None)
+                    if (observe is not None and self.matte_cut_hook is not None
+                            and self.matte_prefeed is not None and matte_two_ahead
+                            and len(prefetched) >= 4
+                            and not self._stop and not self._paused and self._seek_req is None):
+                        future, _, stamp = prefetched[2]
+                        if stamp is not None and stamp >= 0:
+                            try:
+                                observe(future, float(stamp))
+                            except Exception:
+                                logger.exception("[HEVC] early matte disabled")
+                                self.matte_observe_ahead = None
                 if pts_ms >= 0:
                     now = time.perf_counter()
                     if anchor_wall is None:
@@ -849,7 +897,8 @@ class HevcDecodeThread(QThread):
                     master_ms = self._master_clock_ms()
                     if master_ms is not None:
                         anchor_wall = None
-                        target_ms = float(pts_ms) + self._av_sync_offset_ms
+                        target_ms = (float(pts_ms) + self._av_sync_offset_ms
+                                     - self._output_lead_ms)
                         error_ms = target_ms - master_ms
                         late_drop_ms = _late_drop_threshold_ms(last_interval_s)
                         if error_ms < -late_drop_ms:
@@ -930,6 +979,11 @@ class HevcDecodeThread(QThread):
                         self._pending_since = time.perf_counter()
                     self._pump_emitted += 1
                     self.last_emitted_pts_ms = float(pts_ms)
+                    self.synth3d_offer = None
+                    if self._lookahead_enabled and depth_lead and prefetched:
+                        future, _, ft = prefetched[min(depth_lead, len(prefetched)) - 1]
+                        if ft is not None:
+                            self.synth3d_offer = (left[0], float(pts_ms), future, float(ft))
                     self.frameYUVReady.emit(left, right)
                     self.frameYUVTimedReady.emit(left, right, float(pts_ms))
                 # Timeline feed: throttled (250 ms of pts progress, or any

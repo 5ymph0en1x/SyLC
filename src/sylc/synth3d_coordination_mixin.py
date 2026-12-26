@@ -10,9 +10,13 @@ import sys
 import threading
 import time
 
+import numpy as np
+
 from PySide6.QtCore import QSettings, QTimer
 
+from sylc.i18n import tr
 from sylc.runtime_paths import RUNTIME_DIR
+from sylc.synth3d_delivery import adjust_lead, select_delivery_status
 
 from sylc.synth3d_aspect import MIN_NATIVE_WIDE_RATIO, select_installed_aspect_model
 from sylc.synth3d_policy import (
@@ -24,6 +28,48 @@ from sylc.synth3d_policy import (
     synth3d_depth_preset_entry, synth3d_depth_preset_stored,
     synth3d_find_model, synth3d_marker_attests,
 )
+
+
+def _matte_demand(host, y, pts, reset=False):
+    """Fraction of source rate for new network observations only.
+
+    The layered shader can pull a contour only beyond 0.25% + 0.055%.
+    Underestimate no budget: ignore the soft knee and all safety reductions.
+    Keep the independent human veto at full cadence during plate acquisition.
+    """
+    if (reset or os.environ.get('SYLC_SYNTH3D_ADAPT_MATTE', '1') == '0'
+            or os.environ.get('SYLC_SYNTH3D_CONTOUR_LAYERS', '1') == '0'
+            or os.environ.get('SYLC_SYNTH3D_MATTE_GEOMETRY_DECOUPLED',
+                              os.environ.get('SYLC_SYNTH3D_MATTE_BG_ANCHOR', '1')) == '0'
+            or any(getattr(host, '_synth3d_' + key, False) for key in
+                   ('temporal_fill', 'auto_convergence', 'depth_view', 'diagnostics'))):
+        host._matte_quiet = 0
+        host._matte_probe = None
+        return 1.0
+    strength = float(getattr(host, '_synth3d_strength', 3.0))
+    convergence = float(getattr(host, '_synth3d_convergence', 0.5))
+    near, far = strength * (1.0 - convergence), strength * convergence
+    if max(near, far) < 0.305:
+        return 0.0
+    if min(near, far) >= 0.305 or not isinstance(y, np.ndarray):
+        host._matte_quiet = 0
+        host._matte_probe = None
+        return 1.0
+    # In a one-sided preset, reduce only after eight steady observations.
+    # A cut, a missed interval or renewed motion restores full cadence.
+    sample = y[::max(1, y.shape[0] // 36),
+               ::max(1, y.shape[1] // 64)].astype(np.float32)
+    if y.dtype == np.uint16 and sample.size and sample.max() > 4095:
+        sample *= 1.0 / 64.0  # P010 stores the 10-bit code in bits 6..15
+    previous = getattr(host, '_matte_probe', None)
+    host._matte_probe = (pts, sample)
+    if (previous is None or sample.shape != previous[1].shape
+            or not 0.0 < pts - previous[0] < 100.0
+            or np.mean(np.abs(sample - previous[1])) > (8 if y.dtype == np.uint16 else 2)):
+        host._matte_quiet = 0
+    else:
+        host._matte_quiet = min(8, getattr(host, '_matte_quiet', 0) + 1)
+    return 0.5 if host._matte_quiet >= 8 else 1.0
 
 
 logger = logging.getLogger(__name__)
@@ -377,7 +423,7 @@ class Synth3DCoordinationMixin:
                 logger.info("[CAST] restarting after the depth-preset re-arm (%s)",
                             cast_transport)
                 self._on_cast_requested(cast_transport)
-        self.show_3d_notification(f"2D->3D depth preset: {name}")
+        self.show_3d_notification(tr("2D->3D depth preset: {name}", name=tr(name)))
         self._update_synth3d_menu_state()
 
     def _synth3d_depth_preset_tooltip(self, name):
@@ -386,8 +432,8 @@ class Synth3DCoordinationMixin:
         entry = synth3d_depth_preset_entry(name)
         model = synth3d_find_model(entry[1]) if entry else None
         if model is None:
-            return "model file not installed"
-        return f"{os.path.basename(model)} at {entry[2]}x{entry[2]}"
+            return tr("model file not installed")
+        return tr("{model} at {side}x{side}", model=os.path.basename(model), side=entry[2])
 
     def _synth3d_model_path(self):
         """(absolute model path, inference grid side) for the active preset.
@@ -770,7 +816,7 @@ class Synth3DCoordinationMixin:
         if enabled and not (self._synth3d_supported() and self._synth3d_eligible()):
             self._synth3d_active = False
             self.show_3d_notification(
-                "2D->3D AI needs a 2D video on the native decoder", success=False)
+                tr("2D->3D AI needs a 2D video on the native decoder"), success=False)
             self._update_synth3d_menu_state()
             return
         with _matte_prep_quiesced(self):
@@ -822,14 +868,14 @@ class Synth3DCoordinationMixin:
             start_matting = getattr(self, '_synth3d_start_human_matting', None)
             if start_matting is not None:
                 start_matting()
-            self.show_3d_notification("2D->3D AI active - depth model warming up")
+            self.show_3d_notification(tr("2D->3D AI active - depth model warming up"))
             logger.info("[2D3D] enabled strength=%.1f%% convergence=%.2f",
                         self._synth3d_strength, self._synth3d_convergence)
             # Keep the selector and the actual presentation in lockstep. 'auto'
             # visually means MultiView (combo index 0); persisting a previous
             # SBS/TAB/Dual/Glasses choice is also legitimate and should be honoured.
             presentation = getattr(self, 'current_stereo_mode', 'auto')
-            if presentation not in ('mvc', 'sbs', 'tab', 'dual', 'glasses'):
+            if presentation not in ('mvc', 'sbs', 'tab', 'dual', 'glasses', 'shutter'):
                 presentation = 'mvc'
                 self.current_stereo_mode = presentation
             self.configure_3d_output(True, presentation)
@@ -858,7 +904,7 @@ class Synth3DCoordinationMixin:
                 stop_matting = getattr(self, '_synth3d_stop_human_matting', None)
                 if stop_matting is not None:
                     stop_matting()
-            self.show_3d_notification("2D->3D AI off")
+            self.show_3d_notification(tr("2D->3D AI off"))
             self.configure_3d_output(False)
             self._synth3d_stop_poll()
         self._update_3d_button_state()
@@ -983,6 +1029,48 @@ class Synth3DCoordinationMixin:
                 hints['matte_step_noted'] = True
         stage.submit(left_planes, pts_ms)
 
+    def _synth3d_matte_depth_lead(self, thread, lead):
+        """Give depth one frame of headroom over the T+3 HEVC matte.
+
+        Keep the feedback controller's own choice intact. Once matting stops,
+        the regular lead applies immediately. Never enable a disabled lead
+        or exceed the 250 ms delivery limit for slow media.
+        """
+        if (lead not in (2, 3) or not getattr(self, '_synth3d_active', False)
+                or not getattr(self, '_hevc_mode_active', False)
+                or thread is not getattr(self, 'hevc_thread', None)
+                or getattr(self, '_synth3d_matte_stage', None) is None
+                or not getattr(getattr(self, '_synth3d_matte_service', None),
+                               'supports_early_yuv', False)
+                or not 0 < getattr(thread, 'target_frame_time', 0) <= .062
+                or os.environ.get('SYLC_SYNTH3D_ADAPT_LEAD', '1') == '0'):
+            return lead
+        return 4 if any(getattr(self, '_synth3d_' + k, False) for k in
+                        ('temporal_fill', 'auto_convergence', 'depth_view', 'diagnostics')) else lead
+
+    def _synth3d_observe_matte_ahead(self, thread, left_planes, pts_ms):
+        """HEVC only. Start inference early within the current confirmed shot.
+
+        The ordered bridge remains the only owner of shot resets, adaptive
+        demand, tracking and packing. Only prime modes with full-rate demand.
+        """
+        if (not getattr(self, '_synth3d_active', False)
+                or not getattr(self, '_hevc_mode_active', False)
+                or thread is not getattr(self, 'hevc_thread', None)
+                or getattr(self, '_synth3d_matte_stage', None) is None
+                or not any(getattr(self, '_synth3d_' + k, False) for k in
+                           ('temporal_fill', 'auto_convergence', 'depth_view', 'diagnostics'))):
+            return False
+        service = getattr(self, '_synth3d_matte_service', None)
+        if service is None or not hasattr(service, 'offer_ahead'):
+            return False
+        with _MATTE_CUT_LOCK:
+            generation = service.generation
+            pending = getattr(self, '_synth3d_pending_cuts', None)
+            if pending and pending[0] <= pts_ms + 0.5:
+                return False
+        return service.offer_ahead(left_planes, pts_ms, generation)
+
     def _synth3d_prefeed_cut(self, thread, cut_pts_ms):
         """DECODER THREAD: a shot boundary, confirmed before its own frame is
         handed to the preparation stage.
@@ -1103,6 +1191,9 @@ class Synth3DCoordinationMixin:
         return True
 
     def _synth3d_clear_human_matte(self):
+        self._matte_probe = None
+        self._matte_quiet = 0
+        self._matte_asleep = False
         adv = getattr(self, '_synth3d_matte_advector', None)
         stage = getattr(self, '_synth3d_matte_stage', None)
         if stage is not None and stage.on_worker_thread():
@@ -1209,7 +1300,18 @@ class Synth3DCoordinationMixin:
         service = getattr(self, '_synth3d_matte_service', None)
         if service is None or not service.running:
             return None
-        self._synth3d_apply_matte_cut_if_due(video_time_ms, service)
+        cut = self._synth3d_apply_matte_cut_if_due(video_time_ms, service)
+        demand = _matte_demand(self, left_planes[0], float(video_time_ms), cut)
+        if demand == 0.0 and not getattr(service, '_fps_pinned', False):
+            self._matte_asleep = True
+            return None
+        if getattr(self, '_matte_asleep', False):
+            self._matte_asleep = False
+            if not cut:
+                service.reset("matte demand resumed")
+                advector = getattr(self, '_synth3d_matte_advector', None)
+                if advector is not None:
+                    advector.reset()
         # Contour lock (05/08): retain the luma of the exact frame being
         # displayed before the asynchronous submit.  The returned matte
         # can then be registered from its own source PTS to this PTS on
@@ -1228,7 +1330,7 @@ class Synth3DCoordinationMixin:
         cfg = getattr(service, 'configure_media', None)
         if cfg is not None:
             fps, short = self._synth3d_media_pacing(left_planes)
-            cfg(fps=fps, short_side=short)
+            cfg(fps=fps * demand if fps and demand else fps, short_side=short)
         if (getattr(self, '_hevc_mode_active', False)
                 and getattr(service, 'accepts_borrowed_planes', False)
                 and os.environ.get('SYLC_SYNTH3D_MATTE_PACING', '1') != '0'):
@@ -1439,6 +1541,8 @@ class Synth3DCoordinationMixin:
             w.synth3d_convergence = self._synth3d_convergence
             w.synth3d_auto_convergence = getattr(
                 self, '_synth3d_auto_convergence', False)
+            w.synth3d_volume = bool(getattr(self, '_synth3d_volume', False))
+            w.synth3d_window = bool(getattr(self, '_synth3d_window', False))
             w.synth3d_temporal_fill = getattr(
                 self, '_synth3d_temporal_fill', False)
             # Additive only: native keeps the six v5.2.1c raw planes immutable;
@@ -1683,10 +1787,8 @@ class Synth3DCoordinationMixin:
         if timer is not None:
             timer.stop()
 
-    def _synth3d_poll_status(self):
-        """Status comes from the first _display_widgets() entry with a live renderer --
-        NOT hard-coded to mvc_embedded_widget (house rule, see _display_widgets), since
-        the active 3D presentation may be the framepack or an eye-window widget."""
+    def _synth3d_delivery_status(self):
+        """Use the capture renderer for the menu, installer and lead feedback."""
         statuses = []
         for w in self._display_widgets():
             r = getattr(w, '_r', None)
@@ -1696,12 +1798,16 @@ class Synth3DCoordinationMixin:
                 statuses.append(r.synth3d_status())
             except (AttributeError, TypeError, RuntimeError):
                 continue
-        if not statuses:
+        return select_delivery_status(statuses) if statuses else None
+
+    def _synth3d_poll_status(self):
+        """Track the capture renderer across preview/projector handoffs."""
+        st = Synth3DCoordinationMixin._synth3d_delivery_status(self)
+        if not st:
             return
-        # A device-local renderer failure may affect only one output surface.
-        # It must outrank a healthy shared-service line from another surface.
-        st = next((item for item in statuses if "state=error" in item),
-                  statuses[0])
+        owner = getattr(self, '_synth3d_lookahead_thread', None)
+        if owner:
+            adjust_lead(owner(), st)
         maybe_apply_aspect = getattr(self, '_maybe_apply_synth3d_aspect', None)
         if maybe_apply_aspect is not None:
             maybe_apply_aspect(st)
@@ -1769,7 +1875,7 @@ class Synth3DCoordinationMixin:
             err_tail = st.split("err=", 1)[-1] if "err=" in st else st
             self.toggle_synth3d(False)
             self.show_3d_notification(
-                f"2D->3D AI failed - disabled ({err_tail})", success=False)
+                tr("2D->3D AI failed - disabled ({err_tail})", err_tail=err_tail), success=False)
 
     def set_synth3d_depth_view(self, enabled):
         self._synth3d_depth_view = bool(enabled)
@@ -1800,12 +1906,17 @@ class Synth3DCoordinationMixin:
         self._update_synth3d_menu_state()
         if name != 'custom':
             self.show_3d_notification(
-                f"2D->3D preset: {name.title()}", success=True)
+                tr("2D->3D preset: {value}", value=tr(name.title())), success=True)
 
     def _mark_synth3d_custom(self):
         if getattr(self, '_synth3d_preset', 'custom') != 'custom':
             self._synth3d_preset = 'custom'
             self._app_settings['synth3d_preset'] = 'custom'
+            # Update just the geometry row on the first manual change. A
+            # full menu refresh would also reset sliders and probe the models.
+            overlay = getattr(self, 'controls_overlay', None)
+            if hasattr(overlay, 'set_synth3d_selection_summary'):
+                overlay.set_synth3d_selection_summary(geometry_preset='custom')
 
     def set_synth3d_strength(self, tenths_pct, persist=True):
         self._synth3d_strength = max(0.5, min(3.0, tenths_pct / 10.0))
@@ -1842,6 +1953,15 @@ class Synth3DCoordinationMixin:
             self._save_app_settings()
         self._push_synth3d_to_widgets()
 
+    def set_synth3d_relief(self, option, enabled):
+        if option not in ('volume', 'window'):
+            raise ValueError(option)
+        key = 'synth3d_' + option
+        setattr(self, '_' + key, bool(enabled))
+        self._app_settings[key] = bool(enabled)
+        self._save_app_settings()
+        self._push_synth3d_to_widgets()
+
     def set_synth3d_temporal_fill(self, enabled, persist=True):
         """Round 5a: disocclusion holes prefer flow-transported, previously
         SEEN background over the stretch fallback. Experimental (author's
@@ -1867,7 +1987,7 @@ class Synth3DCoordinationMixin:
             self._synth3d_stop_poll()
             self._push_synth3d_to_widgets()
             self._synth3d_disable_renderers_now()
-            self.show_3d_notification("2D->3D AI off (native decoder lost)",
+            self.show_3d_notification(tr("2D->3D AI off (native decoder lost)"),
                                       success=False)
         stop_matting = getattr(self, '_synth3d_stop_human_matting', None)
         if stop_matting is not None:
@@ -1997,10 +2117,10 @@ class Synth3DCoordinationMixin:
         PremiumControlsOverlay.set_synth3d_matte_summary for the three
         states."""
         if self._synth3d_matte_runtime_found():
-            return "installed", 'ready'
+            return tr("installed"), 'ready'
         manifest_path = self._synth3d_matte_manifest_path()
         if manifest_path is None:
-            return "not part of this build", 'unavailable'
+            return tr("not part of this build"), 'unavailable'
         try:
             from sylc import matte_fetcher
             # Read once: the manifest is part of the install and this runs
@@ -2011,7 +2131,7 @@ class Synth3DCoordinationMixin:
                 self._synth3d_matte_manifest_cached = manifest
             gpu = self._synth3d_matte_gpu()
             if gpu is None or gpu.sm < manifest.min_compute_capability:
-                return "needs an NVIDIA graphics card", 'unavailable'
+                return tr("needs an NVIDIA graphics card"), 'unavailable'
             # Directory lookups only -- where a new install would go is the
             # dialog's question, and answering it probes the disk for write
             # access.
@@ -2022,8 +2142,8 @@ class Synth3DCoordinationMixin:
             logger.exception("[MATANYONE2] install state lookup failed")
             return "", 'missing'
         if interrupted:
-            return "click to resume the install", 'missing'
-        return "click to install", 'missing'
+            return tr("click to resume the install"), 'missing'
+        return tr("click to install"), 'missing'
 
     def _open_human_matte_dialog(self):
         """The menu's "Human matte" row. One click: with nothing installed the
@@ -2037,7 +2157,7 @@ class Synth3DCoordinationMixin:
         manifest = self._synth3d_manifest_path()
         if manifest is None:
             self.show_3d_notification(
-                "models/MANIFEST.json is missing from this install",
+                tr("models/MANIFEST.json is missing from this install"),
                 success=False)
             return
         try:
@@ -2045,6 +2165,8 @@ class Synth3DCoordinationMixin:
             dialog = ModelDownloadDialog(
                 manifest, sylc_models_download_dir(), self,
                 ort_dir=self._synth3d_trt_dir(),
+                depth_status=(lambda: Synth3DCoordinationMixin._synth3d_delivery_status(self))
+                if getattr(self, '_synth3d_active', False) else None,
                 # Downloads land in ONE directory; the player OPENS models from
                 # three. TensorRT's engine cache is per graph, so the probe has
                 # to build every graph the player can reach, not just the ones
@@ -2067,7 +2189,7 @@ class Synth3DCoordinationMixin:
             matte_installed = bool(getattr(dialog, 'matte_installed', False))
         except Exception:
             logger.exception("[2D3D] model download dialog failed")
-            self.show_3d_notification("Could not open the model downloader",
+            self.show_3d_notification(tr("Could not open the model downloader"),
                                       success=False)
             return
         # The dialog wrote to disk; every gate re-reads it. The BUTTON's own
@@ -2106,19 +2228,19 @@ class Synth3DCoordinationMixin:
             reason = self._synth3d_unsupported_reason()
             if reason == 'runtime':
                 act.setToolTip(
-                    "onnxruntime.dll is missing from this install — "
-                    "downloading depth models will not enable this")
+                    tr("onnxruntime.dll is missing from this install — "
+                    "downloading depth models will not enable this"))
             elif reason == 'renderer':
                 act.setToolTip(
-                    "The native renderer is not available in this build")
+                    tr("The native renderer is not available in this build"))
             else:
                 act.setToolTip(
-                    "Depth models are not installed — use “Depth models” at "
-                    "the top of this menu to download them")
+                    tr("Depth models are not installed — use “Depth models” at "
+                    "the top of this menu to download them"))
         elif not eligible and not self._synth3d_active:
-            act.setToolTip("Available on 2D video decoded by the native pipeline")
+            act.setToolTip(tr("Available on 2D video decoded by the native pipeline"))
         else:
-            act.setToolTip("Synthesize stereo 3D from this 2D video")
+            act.setToolTip(tr("Synthesize stereo 3D from this 2D video"))
         act.blockSignals(False)
         ov.synth3d_depth_view_action.setEnabled(bool(self._synth3d_active))
         ov.synth3d_diagnostics_action.blockSignals(True)
@@ -2131,6 +2253,13 @@ class Synth3DCoordinationMixin:
             auto_conv.blockSignals(True)
             auto_conv.setChecked(bool(self._synth3d_auto_convergence))
             auto_conv.blockSignals(False)
+        for key, action in getattr(ov, 'synth3d_relief_actions', {}).items():
+            action.blockSignals(True)
+            action.setChecked(bool(getattr(self, '_synth3d_' + key, False)))
+            action.setEnabled(os.environ.get('SYLC_SYNTH3D_CONTOUR_LAYERS', '1') != '0'
+                              and (key != 'volume' or os.environ.get(
+                                  'SYLC_SYNTH3D_SAFETY_VALVE', 'local') != 'screen'))
+            action.blockSignals(False)
         temporal = getattr(ov, 'synth3d_temporal_fill_action', None)
         if temporal is not None:
             temporal.blockSignals(True)
@@ -2148,11 +2277,8 @@ class Synth3DCoordinationMixin:
             slider.setValue(value)
             slider.blockSignals(False)
         selected = getattr(self, '_synth3d_preset', 'custom')
-        for name, action in ov.synth3d_preset_actions.items():
-            action.blockSignals(True)
-            action.setChecked(name == selected)
+        for action in ov.synth3d_preset_actions.values():
             action.setEnabled(bool(self._synth3d_active))
-            action.blockSignals(False)
         # Depth presets, unlike the comfort ones, are pickable with synthesis
         # idle too (the choice then applies to the next enable). A preset with no
         # export installed is greyed out rather than silently resolving to
@@ -2165,7 +2291,7 @@ class Synth3DCoordinationMixin:
             action.setEnabled(available)
             action.setToolTip(
                 self._synth3d_depth_preset_tooltip(name) if available
-                else "model file not installed")
+                else tr("model file not installed"))
             action.blockSignals(False)
         # The two submenu rows and the gateway row state the current
         # configuration on their own faces, so it reads without opening
@@ -2175,22 +2301,12 @@ class Synth3DCoordinationMixin:
         if hasattr(ov, 'set_synth3d_models_summary'):
             packs = self._synth3d_installed_packs()
             ov.set_synth3d_models_summary(
-                " + ".join(packs) + " installed" if packs else "none installed",
+                tr("{models} installed", models=" + ".join(packs)) if packs else tr("none installed"),
                 bool(packs))
         if hasattr(ov, 'set_synth3d_matte_summary'):
             ov.set_synth3d_matte_summary(*self._synth3d_matte_menu_state())
-        st = None
-        for w in self._display_widgets():
-            r = getattr(w, '_r', None)
-            if r is None:
-                continue
-            try:
-                st = r.synth3d_status()
-            except (AttributeError, TypeError, RuntimeError):
-                st = None
-            if st is not None:
-                break
-        self._update_synth3d_status_label(st)
+        self._update_synth3d_status_label(
+            Synth3DCoordinationMixin._synth3d_delivery_status(self))
 
     @staticmethod
     def _synth3d_installed_packs():
@@ -2215,12 +2331,12 @@ class Synth3DCoordinationMixin:
         if ov is None or not hasattr(ov, 'set_synth3d_status'):
             return
         if not status:
-            ov.set_synth3d_status("Engine: off")
+            ov.set_synth3d_status(tr("Engine: off"))
             return
         fields = self._synth3d_status_fields(status)
         state = fields.get('state', 'off')
         if state == 'init':
-            text = "Engine: warming up · shared session"
+            text = tr("Engine: warming up · shared session")
         elif state == 'running':
             provider = fields.get('provider', 'GPU')
             fps = fields.get('fps', '0.0')
@@ -2232,59 +2348,63 @@ class Synth3DCoordinationMixin:
             # hiding behind the preset's name.
             grid = fields.get('grid')
             side = fields.get('side')
-            preset = self._synth3d_depth_preset()
+            preset = tr(self._synth3d_depth_preset())
             if grid and grid not in ('0x0', '-'):
                 preset = f"{preset} {grid}px"
             elif side and side not in ('0', '-'):
                 preset = f"{preset} {side}px"
-            text = (f"{provider} · {preset} · {fps} depth fps · {age} ms · "
-                    f"{clients} surface{'s' if clients != '1' else ''}")
+            text = f"{provider} · {preset} · {tr('{fps} depth fps', fps=fps)} · {age} ms · "
+            text += (tr("{count} surface", count=clients) if clients == '1' else
+                     tr("{count} surfaces", count=clients))
+            gap = fields.get('pts_gap_ms')
+            if gap and not gap.startswith('-'):
+                text += f" · ΔPTS {gap} ms"
             if fields.get('lab') == 'active':
                 try:
                     lab_px = float(fields.get('lab_px', '0'))
                     lab_p95 = 100.0 * float(fields.get('lab_p95', '0'))
-                    text += (f" · Lab {lab_px:.1f}% / "
-                             f"p95 actif {lab_p95:.0f}%")
+                    text += tr(" · Lab {shift:.1f}% / p95 active {p95:.0f}%",
+                               shift=lab_px, p95=lab_p95)
                     lab_edge_px = float(fields.get('lab_edge_px', '0'))
                     if lab_edge_px >= 0.05:
-                        text += f" / bord protégé {lab_edge_px:.1f}%"
+                        text += tr(" / protected edge {shift:.1f}%", shift=lab_edge_px)
                     pair_grid = fields.get('pair_grid', '0x0')
                     if (fields.get('pair') == 'sparse-source' and
                             pair_grid not in ('0x0', '-')):
-                        text += f" / champ source {pair_grid}"
+                        text += tr(" / source field {grid}", grid=pair_grid)
                 except (TypeError, ValueError):
-                    text += " · Lab active"
+                    text += tr(" · Lab active")
             elif fields.get('lab') == 'bypass':
-                text += " · Lab bypassed"
+                text += tr(" · Lab bypassed")
             if fields.get('comfort') == 'calibrated':
                 envelope = getattr(self, '_synth3d_comfort_envelope', None)
                 if envelope is not None:
-                    text += (
-                        f" · confort {envelope.soft_vac_diopters:.2f}→"
-                        f"{envelope.hard_vac_diopters:.2f} D")
+                    text += tr(" · comfort {soft:.2f}→{hard:.2f} D",
+                               soft=envelope.soft_vac_diopters,
+                               hard=envelope.hard_vac_diopters)
                 else:
-                    text += " · confort calibré"
+                    text += tr(" · comfort calibrated")
                 try:
                     comfort_hit = float(fields.get('comfort_hit_pct', '0'))
                     comfort_loss = float(
                         fields.get('comfort_loss_p95_px', '0'))
                     if comfort_hit >= 0.05:
-                        text += (f" / agit {comfort_hit:.1f}% "
-                                 f"(−{comfort_loss:.1f}px p95)")
+                        text += tr(" / acting {share:.1f}% (−{loss:.1f}px p95)",
+                                   share=comfort_hit, loss=comfort_loss)
                     else:
-                        text += " / agit 0.0%"
+                        text += tr(" / acting {share:.1f}%", share=0.0)
                 except (TypeError, ValueError):
                     pass
         elif state == 'error':
-            text = "Engine error · returned to 2D"
+            text = tr("Engine error · returned to 2D")
         else:
-            text = "Engine: off"
+            text = tr("Engine: off")
         matte_service = getattr(self, '_synth3d_matte_service', None)
         if matte_service is not None:
             matte = matte_service.status()
             matte_state = matte.get('state', 'off')
             if matte_state in ('loading', 'ready'):
-                text += " · matte warming up"
+                text += tr(" · matte warming up")
             elif matte_state == 'running':
                 matte_side = int(matte.get('short_side', 0) or 0)
                 matte_grid = f" @{matte_side}p" if matte_side > 0 else ""
@@ -2292,31 +2412,31 @@ class Synth3DCoordinationMixin:
                 matte_target = float(matte.get('target_fps', 0.0) or 0.0)
                 matte_ms = float(matte.get('inference_ms', 0.0) or 0.0)
                 if matte_target > 0.0:
-                    text += (f" · matte {matte_fps:.1f}/{matte_target:.1f} "
+                    text += (f"{tr(' · matte')} {matte_fps:.1f}/{matte_target:.1f} "
                              f"fps · {matte_ms:.0f} ms{matte_grid}")
                 else:
                     # Old service/status dictionaries remain readable.
-                    text += (f" · matte {matte_fps:.1f} fps/"
+                    text += (f"{tr(' · matte')} {matte_fps:.1f} fps/"
                              f"{matte_ms:.0f} ms{matte_grid}")
             elif matte_state in ('degraded', 'error'):
-                text += " · matte bypassed"
+                text += tr(" · matte bypassed")
         contour_lock = getattr(self, '_synth3d_matte_advector', None)
         lock_status = getattr(contour_lock, 'status', None)
         if lock_status is not None:
             try:
                 lock = lock_status()
                 if lock.get('kind') == 'rejected':
-                    text += " · contour repli sûr"
+                    text += tr(" · contour safe fallback")
                 elif lock.get('kind') in (
                         'luma-bidirectional', 'luma-contour-sparse'):
-                    text += (f" · contour {100.0 * float(lock.get('confidence', 0.0)):.0f}%/"
+                    text += (f"{tr(' · contour')} {100.0 * float(lock.get('confidence', 0.0)):.0f}%/"
                              f"{float(lock.get('lock_ms', 0.0)):.1f} ms")
                     sparse_pct = float(lock.get('sparse_pct', 0.0))
                     if sparse_pct >= 0.1:
-                        text += f" / sparse {sparse_pct:.1f}%"
+                        text += tr(" / sparse {share:.1f}%", share=sparse_pct)
                     local_reject = float(lock.get('local_reject_pct', 0.0))
                     if local_reject >= 0.5:
-                        text += f" / rejet local {local_reject:.1f}%"
+                        text += tr(" / local reject {share:.1f}%", share=local_reject)
             except (TypeError, ValueError):
                 pass
         ov.set_synth3d_status(text)

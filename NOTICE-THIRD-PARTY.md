@@ -9,6 +9,15 @@ attribution obligation is unchanged by that: SyLC is still the redistributor.
 This notice is provided to satisfy those attribution requirements; it does not
 modify SyLC's own license.
 
+## MediaPipe face geometry
+
+The portable player includes the short-range BlazeFace detector and the
+468-point Face Mesh network converted to ONNX by Yakhyokhuja Valikhujaev.
+Both are distributed unchanged. The renderer uses topology derived from
+Google's canonical MediaPipe face model. The files are covered by the
+[Apache License 2.0](models/face/LICENSE.txt). See the [credits, source
+links, checksums and modifications](models/face/NOTICE.txt).
+
 ## Depth Anything V3 Small (model weights)
 
 - **What**: `models/da3_small_756.onnx`, the second candidate of the "Quality"

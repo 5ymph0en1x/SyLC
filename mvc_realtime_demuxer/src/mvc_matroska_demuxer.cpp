@@ -1,6 +1,7 @@
 #include "mvc_matroska_demuxer.h"
 #include <iostream>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <deque>
 
@@ -28,6 +29,7 @@ struct MVCMatroskaDemuxer::Impl {
     // ========== SUBTITLE STREAMING SUPPORT ==========
     std::vector<SubtitleTrackInfo> subtitleTracks;  // All detected subtitle tracks
     uint32_t activeSubtitleTrack;                    // Currently active track (0 = disabled)
+    std::atomic<int64_t> requestedSubtitleTrack{-1}; // Noted by setActiveSubtitleTrack; -1 = none
     std::deque<SubtitleBlock> subtitleQueue;         // Queue of pending subtitle blocks
     size_t maxSubtitleQueueSize;                     // Max queue size before dropping old blocks
     // ================================================
@@ -48,6 +50,25 @@ struct MVCMatroskaDemuxer::Impl {
         videoInfo.baseTrackNumber = 0;
         videoInfo.mvcTrackNumber = 0;
         maxBufferedBlocks = 100; // Increased buffer size for safe interleaving
+    }
+
+    // The thread that reads owns the tracks and the queue: it alone takes the choice.
+    void applySubtitleChoice() {
+        const int64_t wanted = requestedSubtitleTrack.exchange(-1, std::memory_order_acq_rel);
+        if (wanted < 0) return;
+        const uint32_t trackNumber = static_cast<uint32_t>(wanted);
+        bool found = trackNumber == 0;               // 0 = disable
+        for (const auto& track : subtitleTracks) {
+            found = found || track.trackNumber == trackNumber;
+        }
+        if (found) {
+            activeSubtitleTrack = trackNumber;
+            subtitleQueue.clear();                   // Clear queue when switching tracks
+            fprintf(stderr, "[SUB-DEBUG] Subtitle track is now %u (0 = disabled)\n", trackNumber);
+        } else {
+            fprintf(stderr, "[SUB-DEBUG] Track %u NOT FOUND in subtitleTracks list!\n", trackNumber);
+        }
+        fflush(stderr);
     }
 
     bool ensureBufferedBlocks() {
@@ -234,6 +255,7 @@ void MVCMatroskaDemuxer::close() {
     impl_->blockQueue.clear();
     impl_->subtitleQueue.clear();  // Clear subtitle queue
     impl_->activeSubtitleTrack = 0;
+    impl_->requestedSubtitleTrack.store(-1, std::memory_order_release);
     impl_->reader.close();
 }
 
@@ -377,6 +399,7 @@ bool MVCMatroskaDemuxer::readNextFramePair(FramePair& framePair) {
     if (!isOpen()) {
         return false;
     }
+    impl_->applySubtitleChoice();
 
     framePair.baseData.clear();
     framePair.dependentData.clear();
@@ -737,45 +760,21 @@ std::vector<MVCMatroskaDemuxer::SubtitleTrackInfo> MVCMatroskaDemuxer::getSubtit
 void MVCMatroskaDemuxer::setActiveSubtitleTrack(uint32_t trackNumber) {
     fprintf(stderr, "[SUB-DEBUG] setActiveSubtitleTrack(%u) called\n", trackNumber);
     fflush(stderr);
-
-    // Validate track number exists (0 = disable)
-    if (trackNumber == 0) {
-        impl_->activeSubtitleTrack = 0;
-        impl_->subtitleQueue.clear();
-        fprintf(stderr, "[SUB-DEBUG] Subtitles DISABLED\n");
-        fflush(stderr);
-        return;
-    }
-
-    // Check if track exists in our list
-    bool found = false;
-    for (const auto& track : impl_->subtitleTracks) {
-        fprintf(stderr, "[SUB-DEBUG] Checking track %u against requested %u\n", track.trackNumber, trackNumber);
-        if (track.trackNumber == trackNumber) {
-            found = true;
-            break;
-        }
-    }
-
-    if (found) {
-        impl_->activeSubtitleTrack = trackNumber;
-        impl_->subtitleQueue.clear();  // Clear queue when switching tracks
-        fprintf(stderr, "[SUB-DEBUG] Subtitles ENABLED for track %u\n", trackNumber);
-    } else {
-        fprintf(stderr, "[SUB-DEBUG] Track %u NOT FOUND in subtitleTracks list!\n", trackNumber);
-    }
-    fflush(stderr);
+    impl_->requestedSubtitleTrack.store(trackNumber, std::memory_order_release);
 }
 
 uint32_t MVCMatroskaDemuxer::getActiveSubtitleTrack() const {
-    return impl_->activeSubtitleTrack;
+    const int64_t wanted = impl_->requestedSubtitleTrack.load(std::memory_order_acquire);
+    return wanted >= 0 ? static_cast<uint32_t>(wanted) : impl_->activeSubtitleTrack;
 }
 
-bool MVCMatroskaDemuxer::hasSubtitleData() const {
+bool MVCMatroskaDemuxer::hasSubtitleData() {
+    impl_->applySubtitleChoice();
     return !impl_->subtitleQueue.empty();
 }
 
 bool MVCMatroskaDemuxer::readNextSubtitleBlock(SubtitleBlock& block) {
+    impl_->applySubtitleChoice();
     if (impl_->subtitleQueue.empty()) {
         return false;
     }

@@ -17,6 +17,7 @@ from sylc import model_fetcher
 from sylc import trt_engines
 from sylc import trt_fetcher
 from sylc import trt_runtime
+from sylc.i18n import tr, tr_later
 
 
 def _human(n):
@@ -38,24 +39,18 @@ def _install_summary(runtime_wire, runtime_disk, engine_bytes, engine_files,
     """
     lines = []
     if runtime_wire:
-        lines.append(f"Download the TensorRT runtime: {_human(runtime_wire)} "
-                     f"over the network, {_human(runtime_disk)} on disk.")
+        lines.append(tr("Download the TensorRT runtime: {runtime_wire} over the network, {runtime_disk} on disk.", runtime_wire=_human(runtime_wire), runtime_disk=_human(runtime_disk)))
     if engine_files:
-        lines.append(f"Download {engine_files} prebuilt engine file(s) for this "
-                     f"GPU: {_human(engine_bytes)}.")
-        lines.append(f"Then build and test all {graphs} graph(s) against them, "
-                     f"which takes a few minutes.")
+        lines.append(tr("Download {engine_files} prebuilt engine file(s) for this GPU: {engine_bytes}.", engine_files=engine_files, engine_bytes=_human(engine_bytes)))
+        lines.append(tr("Then build and test all {graphs} graph(s) against them, which takes a few minutes.", graphs=graphs))
     else:
         estimate = trt_engines._duration(
             graphs * trt_engines.ESTIMATED_COMPILE_S_PER_GRAPH)
-        lines.append(f"Compile a TensorRT engine for each of {graphs} graph(s) "
-                     f"on this machine. No prebuilt engines are published for "
-                     f"this GPU and TensorRT version, so this takes roughly "
-                     f"{estimate} and cannot be made faster.")
+        lines.append(tr("Compile a TensorRT engine for each of {graphs} graph(s) on this machine. No prebuilt engines are published for this GPU and TensorRT version, so this takes roughly {estimate} and cannot be made faster.", graphs=graphs, estimate=estimate))
     lines.append("")
-    lines.append("Each engine is built in a separate process, so a TensorRT "
+    lines.append(tr("Each engine is built in a separate process, so a TensorRT "
                  "fault is reported rather than taking the player down. You can "
-                 "cancel between graphs; everything already built is kept.")
+                 "cancel between graphs; everything already built is kept."))
     return "\n".join(lines)
 
 
@@ -85,14 +80,14 @@ class _Worker(QObject):
                     self.progress.emit(name, pd, pt),
                 cancel=self.cancel)
         except model_fetcher.ModelFetchCancelled:
-            self.done.emit(False, "Cancelled — resume any time, "
-                                  "already-downloaded files are kept.")
+            self.done.emit(False, tr("Cancelled — resume any time, "
+                                  "already-downloaded files are kept."))
         except model_fetcher.NotEnoughSpace as exc:
-            self.done.emit(False, f"Not enough disk space: {exc}")
+            self.done.emit(False, tr("Not enough disk space: {exc}", exc=exc))
         except Exception as exc:                       # network, disk, HTTP
-            self.done.emit(False, f"Download failed: {exc}")
+            self.done.emit(False, tr("Download failed: {exc}", exc=exc))
         else:
-            self.done.emit(True, f"{len(fetched)} file(s) installed.")
+            self.done.emit(True, tr("{fetched} file(s) installed.", fetched=len(fetched)))
 
 
 class _TrtWorker(QObject):
@@ -140,22 +135,21 @@ class _TrtWorker(QObject):
         try:
             ok, message = self._run()
         except trt_fetcher.TrtFetchCancelled:
-            self.done.emit(False, "Cancelled — rerun to resume; every file "
-                                  "already downloaded is kept.")
+            self.done.emit(False, tr("Cancelled — rerun to resume; every file "
+                                  "already downloaded is kept."))
         except trt_engines.TrtEngineCancelled as exc:
-            self.done.emit(False, f"Cancelled ({exc}) — rerun to resume; every "
-                                  f"engine already built is kept.")
+            self.done.emit(False, tr("Cancelled ({exc}) — rerun to resume; every engine already built is kept.", exc=exc))
         except trt_fetcher.NotEnoughSpace as exc:
-            self.done.emit(False, f"Not enough disk space: {exc}")
+            self.done.emit(False, tr("Not enough disk space: {exc}", exc=exc))
         except (trt_fetcher.TrtFetchError, trt_engines.TrtEngineError) as exc:
             self.done.emit(False, str(exc))
         except Exception as exc:                       # network, disk, HTTP
-            self.done.emit(False, f"TensorRT setup failed: {exc}")
+            self.done.emit(False, tr("TensorRT setup failed: {exc}", exc=exc))
         else:
             self.done.emit(ok, message)
 
     def _run(self):
-        self._report("Checking the current runtime…")
+        self._report(tr("Checking the current runtime…"))
         status = trt_runtime.runtime_status(self._ort_dir)
         if status.gpu is None or status.state == trt_runtime.UNSUPPORTED_SM:
             return False, status.message
@@ -166,20 +160,20 @@ class _TrtWorker(QObject):
         # already on disk would be a false statement about the work ahead.
         plan = None
         if status.state in (trt_runtime.NOT_INSTALLED, trt_runtime.INCOMPLETE):
-            self._report("Resolving the TensorRT runtime…")
+            self._report(tr("Resolving the TensorRT runtime…"))
             plan = trt_fetcher.resolve_plan(status.gpu.sm, cancel=self.cancel)
 
         graphs = trt_engines.probe_graphs(self._models_dirs)
         if not graphs:
-            return False, ("No depth model is installed, so there is nothing "
+            return False, (tr("No depth model is installed, so there is nothing "
                            "to build an engine for. Download Small or Base "
-                           "first.")
+                           "first."))
 
         # The fast route, and it is only ever a shortcut: a published set turns
         # ~70 minutes of compilation into a download plus a few minutes of
         # verification. Its absence is not an error -- it is the ordinary case
         # for every GPU but Ada today.
-        self._report("Looking for prebuilt engines…")
+        self._report(tr("Looking for prebuilt engines…"))
         try:
             entries = trt_engines.list_published_engines(status.gpu.sm)
         except Exception:
@@ -195,20 +189,20 @@ class _TrtWorker(QObject):
             plan.download_size if plan else 0, plan.size if plan else 0,
             sum(e.size for e in missing), len(missing), len(graphs)))
         if not self._wait_for_answer():
-            return False, "Cancelled."
+            return False, tr("Cancelled.")
 
         if plan is not None:
             trt_fetcher.acquire_runtime(
                 self._ort_dir, status.gpu.sm, plan=plan, cancel=self.cancel,
                 progress=lambda name, have, size, done, total: self._report(
-                    f"Downloading the TensorRT runtime — {name}", done, total))
+                    tr("Downloading the TensorRT runtime — {name}", name=name), done, total))
         elif trt_fetcher.discard_staging(self._ort_dir):
             # Nothing to acquire, and a staging directory from an abandoned or
             # superseded run is sitting beside a complete install. Stage 2
             # deliberately leaves that judgement to the caller -- "a call that
             # reports nothing to do should not also remove a gigabyte" -- and
             # this is the caller, at the one moment the answer is unambiguous.
-            self._report("Removed a leftover partial download.")
+            self._report(tr("Removed a leftover partial download."))
 
         if missing:
             trt_engines.acquire_engines(
@@ -218,13 +212,9 @@ class _TrtWorker(QObject):
         verification = trt_engines.verify_runtime(
             self._ort_dir, graphs, progress=self._report, cancel=self.cancel)
         if verification.ok:
-            return True, (f"TensorRT verified for {len(verification.results)} "
-                          f"graph(s) in "
-                          f"{trt_engines._duration(verification.elapsed)}.")
+            return True, (tr("TensorRT verified for {results} graph(s) in {elapsed}.", results=len(verification.results), elapsed=trt_engines._duration(verification.elapsed)))
         failed = ", ".join(r.name for r in verification.failed)
-        return False, (f"No marker was written: {len(verification.failed)} of "
-                       f"{len(verification.results)} graph(s) failed to build "
-                       f"({failed}). The player keeps using DirectML.")
+        return False, (tr("No marker was written: {failed} of {results} graph(s) failed to build ({names}). The player keeps using DirectML.", failed=len(verification.failed), results=len(verification.results), names=failed))
 
 
 def _matte_summary(manifest, directory, gpu_name):
@@ -233,24 +223,20 @@ def _matte_summary(manifest, directory, gpu_name):
     terms, fetched from their servers, and accepting those terms is the user's
     act, not something the player may do on their behalf."""
     return "\n".join((
-        "Install the human matte (MatAnyone 2)?",
+        tr("Install the human matte (MatAnyone 2)?"),
         "",
-        "It follows the people on screen frame by frame, so the 2D→3D "
-        "conversion keeps their outline clean against the background.",
+        tr("It follows the people on screen frame by frame, so the 2D→3D "
+        "conversion keeps their outline clean against the background."),
         "",
-        f"•  Download: {_human(manifest.size)}, from python.org, pytorch.org, "
-        f"pypi.org and github.com — every file is checked against its "
-        f"published SHA-256.",
-        f"•  On disk: {_human(manifest.installed_size)}, in {directory}",
-        f"•  Runs on: {gpu_name}",
+        tr("•  Download: {size}, from python.org, pytorch.org, pypi.org and github.com — every file is checked against its published SHA-256.", size=_human(manifest.size)),
+        tr("•  On disk: {installed_size}, in {directory}", installed_size=_human(manifest.installed_size), directory=directory),
+        tr("•  Runs on: {gpu_name}", gpu_name=gpu_name),
         "",
-        f"MatAnyone 2 is distributed by its authors under the "
-        f"{manifest.licence_name}. Installing it means you accept that "
-        f"licence:",
+        tr("MatAnyone 2 is distributed by its authors under the {licence_name}. Installing it means you accept that licence:", licence_name=manifest.licence_name),
         manifest.licence_url,
         "",
-        "You can cancel at any time and resume later; what is already "
-        "downloaded is kept."))
+        tr("You can cancel at any time and resume later; what is already "
+        "downloaded is kept.")))
 
 
 def _matte_piece(name):
@@ -299,38 +285,42 @@ class _MatteWorker(QObject):
     def _on_progress(self, stage, name, done, total):
         if stage == matte_fetcher.DOWNLOAD:
             self.progress.emit(
-                f"Downloading the human matte — {_human(done)} of "
-                f"{_human(total)}", int(done), int(total))
+                tr("Downloading the human matte — {done} of {total}", done=_human(done), total=_human(total)), int(done), int(total))
         elif stage == matte_fetcher.UNPACK:
-            self.progress.emit(f"Installing {_matte_piece(name)}…",
+            self.progress.emit(tr("Installing {piece}…", piece=_matte_piece(name)),
                                int(done), int(total))
         else:
             # total 0: the bar shows activity, there is nothing to count.
-            self.progress.emit("Checking the installed matte on the GPU — "
-                               "the first start takes a minute…", 0, 0)
+            self.progress.emit(tr("Checking the installed matte on the GPU — "
+                               "the first start takes a minute…"), 0, 0)
 
     def run(self):
         try:
             self.confirm.emit(_matte_summary(
                 self._manifest, self._target, self._gpu_name))
             if not self._wait_for_answer():
-                self.done.emit(False, "Cancelled.")
+                self.done.emit(False, tr("Cancelled."))
                 return
             matte_fetcher.install(self._manifest, self._target,
                                   progress=self._on_progress,
                                   cancel=self.cancel)
         except model_fetcher.ModelFetchCancelled:
-            self.done.emit(False, "Cancelled — click Resume to continue; "
-                                  "everything already downloaded is kept.")
+            self.done.emit(False, tr("Cancelled — click Resume to continue; "
+                                  "everything already downloaded is kept."))
         except model_fetcher.NotEnoughSpace as exc:
-            self.done.emit(False, f"Not enough disk space: {exc}")
+            self.done.emit(False, tr("Not enough disk space: {exc}", exc=exc))
         except model_fetcher.ModelFetchError as exc:
-            self.done.emit(False, f"The human matte was not installed: {exc}")
+            self.done.emit(False, tr("The human matte was not installed: {exc}", exc=exc))
         except Exception as exc:                       # network, disk, HTTP
-            self.done.emit(False, f"The human matte was not installed: {exc}")
+            self.done.emit(False, tr("The human matte was not installed: {exc}", exc=exc))
         else:
-            self.done.emit(True, "Human matte installed — it is used from the "
-                                 "next 2D→3D frame on.")
+            self.done.emit(True, tr("Human matte installed — it is used from the "
+                                 "next 2D→3D frame on."))
+
+
+# The labels written in models/MANIFEST.json, for the catalog.
+tr_later("Small — all three presets")
+tr_later("Base — maximum quality")
 
 
 class ModelDownloadDialog(QDialog):
@@ -338,9 +328,9 @@ class ModelDownloadDialog(QDialog):
                  models_dirs=None, playback_active=False,
                  matte_manifest_path=None, matte_dirs=None,
                  matte_install_dir=None, matte_runtime_found=False,
-                 start_matte_install=False):
+                 start_matte_install=False, depth_status=None):
         super().__init__(parent)
-        self.setWindowTitle("2D→3D depth models")
+        self.setWindowTitle(tr("2D→3D depth models"))
         self.setMinimumWidth(560)
         self._models_dir = models_dir
         # The candidate `ort_tensorrt` directory, resolved by the player and
@@ -391,14 +381,14 @@ class ModelDownloadDialog(QDialog):
 
         self._layout = QVBoxLayout(self)
         self._layout.addWidget(QLabel(
-            "The depth models are downloaded separately so the player itself "
+            tr("The depth models are downloaded separately so the player itself "
             "stays small. Small alone makes all three presets work; Base is the "
-            "quality upgrade."))
+            "quality upgrade.")))
         self._rows = {}
         for key, pack in self._manifest.packs.items():
             row = QHBoxLayout()
             label = QLabel()
-            button = QPushButton("Download")
+            button = QPushButton(tr("Download"))
             button.clicked.connect(lambda _c=False, k=key: self._start(k))
             row.addWidget(label, 1)
             row.addWidget(button)
@@ -408,18 +398,30 @@ class ModelDownloadDialog(QDialog):
         # A third row, below the packs, for the optional TensorRT runtime.
         trt_row = QHBoxLayout()
         self._trt_label = QLabel()
-        self._trt_button = QPushButton("Install")
+        self._trt_button = QPushButton(tr("Install"))
         self._trt_button.clicked.connect(self._start_trt)
         trt_row.addWidget(self._trt_label, 1)
         trt_row.addWidget(self._trt_button)
         self._layout.addLayout(trt_row)
+        # The install state and the provider of a live ORT session can differ,
+        # especially after an aspect switch or a new model pack.
+        self._depth_status = depth_status
+        self._depth_label = QLabel()
+        self._depth_label.setWordWrap(True)
+        self._layout.addWidget(self._depth_label)
+        self._refresh_depth()
+        if depth_status is not None:
+            timer = QTimer(self)
+            timer.timeout.connect(self._refresh_depth)
+            self.finished.connect(lambda _result: timer.stop())
+            timer.start(2000)
 
         # And a fourth for the human matte: same shape, same place to look.
         self._matte_label = self._matte_button = None
         if self._matte_manifest is not None and self._matte_target:
             matte_row = QHBoxLayout()
             self._matte_label = QLabel()
-            self._matte_button = QPushButton("Install")
+            self._matte_button = QPushButton(tr("Install"))
             self._matte_button.clicked.connect(self._start_matte)
             matte_row.addWidget(self._matte_label, 1)
             matte_row.addWidget(self._matte_button)
@@ -434,17 +436,17 @@ class ModelDownloadDialog(QDialog):
         self._status.setWordWrap(True)
         self._layout.addWidget(self._status)
 
-        self._cancel_button = QPushButton("Cancel")
+        self._cancel_button = QPushButton(tr("Cancel"))
         self._cancel_button.setVisible(False)
         self._cancel_button.clicked.connect(self._cancel)
         # Stage 2's staging directory survives a cancel on purpose, so a rerun
         # re-fetches only what is missing rather than restarting a 1.3 GB
         # transfer. Throwing it away is therefore the user's decision, not a
         # side effect of cancelling -- which is what this button is.
-        self._discard_button = QPushButton("Discard partial download")
+        self._discard_button = QPushButton(tr("Discard partial download"))
         self._discard_button.setVisible(False)
         self._discard_button.clicked.connect(self._discard_staging)
-        self._close_button = QPushButton("Close")
+        self._close_button = QPushButton(tr("Close"))
         self._close_button.clicked.connect(self.accept)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -456,8 +458,8 @@ class ModelDownloadDialog(QDialog):
         self.refresh()
         if self._unpublished:
             self._status.setText(
-                "The model repository has not been published yet — this build "
-                "cannot download them.")
+                tr("The model repository has not been published yet — this build "
+                "cannot download them."))
         if start_matte_install and self._matte_can_install():
             # The menu's "Human matte" row was clicked with nothing installed:
             # the click already said what is wanted, so the dialog opens on the
@@ -474,16 +476,29 @@ class ModelDownloadDialog(QDialog):
             label, button = self._rows[key]
             pack = self._manifest.packs[key]
             if status.complete:
-                label.setText(f"{pack.label} — installed ({_human(pack.size)})")
-                button.setText("Re-download")
+                label.setText(tr("{label} — installed ({size})", label=tr(pack.label), size=_human(pack.size)))
+                button.setText(tr("Re-download"))
             else:
                 label.setText(
-                    f"{pack.label} — {status.installed}/{status.total} files, "
-                    f"{_human(status.missing_bytes)} to download")
-                button.setText("Download")
+                    tr("{label} — {installed}/{total} files, {missing_bytes} to download", label=tr(pack.label), installed=status.installed, total=status.total, missing_bytes=_human(status.missing_bytes)))
+                button.setText(tr("Download"))
             button.setEnabled(not blocked)
         self._refresh_trt()
         self._refresh_matte()
+
+    def _refresh_depth(self):
+        status = self._depth_status() if self._depth_status else None
+        fields = dict(token.split("=", 1) for token in (status or "").split()
+                      if "=" in token)
+        active = fields.get("state") == "running" and fields.get("provider")
+        self._depth_label.setVisible(bool(active))
+        if active:
+            parts = [tr("Depth in use · {provider}", provider=fields['provider'])]
+            if fields.get("grid") not in (None, "-", "0x0"):
+                parts.append(fields["grid"])
+            if "fps" in fields:
+                parts.append(tr("{fps} depth maps/s", fps=fields['fps']))
+            self._depth_label.setText(" · ".join(parts))
 
     def _refresh_trt(self):
         """Re-reads the TensorRT runtime's state from disk.
@@ -493,7 +508,16 @@ class ModelDownloadDialog(QDialog):
         mechanism.
         """
         status = trt_runtime.runtime_status(self._ort_dir)
-        self._trt_label.setText(f"TensorRT — {status.message}")
+        label = tr("TensorRT — {message}", message=status.message)
+        if status.state == trt_runtime.READY:
+            graphs = trt_engines.probe_graphs(self._models_dirs)
+            marker = os.path.join(self._ort_dir, trt_engines.TRT_VERIFIED_MARKER)
+            verified = trt_runtime.verified_models(marker)
+            count = sum(g.name.lower() in verified for g in graphs)
+            if verified and count < len(graphs):
+                label = (tr("TensorRT — {count}/{graphs} depth models verified. Re-verify to include new models.", count=count, graphs=len(graphs)))
+        self._trt_label.setWordWrap(True)
+        self._trt_label.setText(label)
         # Greyed only for the two verdicts the user can do nothing about. The
         # rest are states an install will move out of, so they stay live text.
         actionable = status.state not in (trt_runtime.NO_GPU,
@@ -510,13 +534,13 @@ class ModelDownloadDialog(QDialog):
         # it does not name gets DirectML.
         self._trt_button.setVisible(actionable)
         self._trt_button.setText(
-            "Verify" if status.state == trt_runtime.UNVERIFIED else
-            "Re-verify" if status.state == trt_runtime.READY else "Install")
+            tr("Verify") if status.state == trt_runtime.UNVERIFIED else
+            tr("Re-verify") if status.state == trt_runtime.READY else tr("Install"))
         self._trt_button.setEnabled(
             actionable and self._thread is None and not self._playback_active)
         self._trt_button.setToolTip(
-            "Close the current video first — building TensorRT engines uses "
-            "the GPU for minutes at a time." if self._playback_active else "")
+            tr("Close the current video first — building TensorRT engines uses "
+            "the GPU for minutes at a time.") if self._playback_active else "")
 
         staged = self._ort_dir and os.path.isdir(
             trt_fetcher.staging_dir(self._ort_dir))
@@ -549,30 +573,26 @@ class ModelDownloadDialog(QDialog):
         gpu = self._matte_gpu
         actionable = True
         if status.installed:
-            text, verb = f"installed ({_human(manifest.installed_size)})", None
+            text, verb = tr("installed ({installed_size})", installed_size=_human(manifest.installed_size)), None
         elif self._matte_runtime_found:
-            text, verb = "installed (developer runtime)", None
+            text, verb = tr("installed (developer runtime)"), None
         elif gpu is None:
-            text, verb = "needs an NVIDIA graphics card", None
+            text, verb = tr("needs an NVIDIA graphics card"), None
             actionable = False
         elif not self._matte_gpu_ok():
-            text, verb = (f"{gpu.short_name} is older than its PyTorch build "
-                          f"supports"), None
+            text, verb = (tr("{short_name} is older than its PyTorch build supports", short_name=gpu.short_name)), None
             actionable = False
         elif status.state == matte_fetcher.PARTIAL:
-            text = (f"install interrupted, "
-                    f"{_human(status.missing_bytes)} left to download")
-            verb = "Resume"
+            text = (tr("install interrupted, {missing_bytes} left to download", missing_bytes=_human(status.missing_bytes)))
+            verb = tr("Resume")
         else:
-            text = f"not installed, {_human(manifest.size)} to download"
-            verb = "Install"
-        label.setText(f"Human matte (MatAnyone 2) — {text}")
+            text = tr("not installed, {size} to download", size=_human(manifest.size))
+            verb = tr("Install")
+        label.setText(tr("Human matte (MatAnyone 2) — {value}", value=text))
         # Greyed only for the verdicts the user can do nothing about here.
         label.setEnabled(actionable)
         label.setToolTip(
-            "Keeps people cleanly separated from the background in 2D→3D "
-            "conversion. Non-commercial licence: "
-            f"{manifest.licence_name}.")
+            tr("Keeps people cleanly separated from the background in 2D→3D conversion. Non-commercial licence: {licence_name}.", licence_name=manifest.licence_name))
         button.setVisible(verb is not None)
         if verb is not None:
             button.setText(verb)
@@ -620,7 +640,7 @@ class ModelDownloadDialog(QDialog):
         if worker is None:
             return
         answer = QMessageBox.question(
-            self, "Set up TensorRT", summary,
+            self, tr("Set up TensorRT"), summary,
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         worker.answer(answer == QMessageBox.StandardButton.Ok)
 
@@ -629,7 +649,7 @@ class ModelDownloadDialog(QDialog):
         if worker is None:
             return
         answer = QMessageBox.question(
-            self, "Install the human matte", summary,
+            self, tr("Install the human matte"), summary,
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         worker.answer(answer == QMessageBox.StandardButton.Ok)
 
@@ -650,7 +670,7 @@ class ModelDownloadDialog(QDialog):
         # the worker still sends the name (the signal shape is unchanged) and
         # nothing here needs it.
         self._bar.setValue(int(done * 100 / total) if total else 0)
-        self._status.setText(f"{_human(done)} of {_human(total)}")
+        self._status.setText(tr("{done} of {total}", done=_human(done), total=_human(total)))
 
     def _on_trt_progress(self, message, done, total):
         # The message IS the report here, and it has to be: the three phases
@@ -683,9 +703,9 @@ class ModelDownloadDialog(QDialog):
             if hasattr(worker, "answer"):
                 worker.answer(False)
         self._status.setText(
-            "Cancelling…" if isinstance(worker, (_Worker, _MatteWorker)) else
-            "Cancelling — an engine build already running finishes first, so "
-            "its work is not thrown away…")
+            tr("Cancelling…") if isinstance(worker, (_Worker, _MatteWorker)) else
+            tr("Cancelling — an engine build already running finishes first, so "
+            "its work is not thrown away…"))
 
     def _discard_staging(self):
         if self._thread is not None:
@@ -696,7 +716,7 @@ class ModelDownloadDialog(QDialog):
                 self._matte_target):
             discarded = True
         if discarded:
-            self._status.setText("Partial download discarded.")
+            self._status.setText(tr("Partial download discarded."))
         self.refresh()
 
     def reject(self):

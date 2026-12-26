@@ -3,6 +3,7 @@
 
 import faulthandler
 import functools
+import itertools
 import gc
 import logging
 import os
@@ -13,12 +14,32 @@ import numpy as np
 from PySide6.QtCore import QTimer, Qt, Slot
 from PySide6.QtGui import QImage
 
+from sylc import sound_pace
+from sylc.hevc_stereo_detect import _half_from_ratio
+from sylc.i18n import tr
 from sylc.native_playback_policy import (
-    _edge264_startup_timeout_ms, _framepack_present_vsync,
+    _edge264_startup_timeout_ms, _framepack_present_vsync, _startup_wait_ms,
     _framepack_present_async,
     _recommended_edge264_threads, _select_stereo_presentation_targets,
 )
 from sylc.stereo_eye_order import UNKNOWN
+
+
+_synthesis_batches = itertools.count(1)
+
+
+def _depth_lead_for_delivery(thread, planes, pts_ms):
+    """Match the decoder's one-slot offer to this exact queued delivery."""
+    offer = getattr(thread, 'synth3d_offer', None)
+    if not offer or offer[0] is not planes[0] or offer[1] != pts_ms:
+        return None
+    _, _, future, future_ms = offer
+    if (pts_ms < 0 or not 0 < future_ms - pts_ms <= 250.0 or
+            len(future) != 3 or any(
+                a.shape != b.shape or a.dtype != b.dtype
+                for a, b in zip(planes, future))):
+        return None
+    return future, future_ms
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +54,9 @@ _EYE_INHERITED_RENDER_PARAMS = (
     'plane_scale', 'source_aspect', 'yuv_matrix_sel', 'transfer_sel', 'tone_peak_nits',
     'hdr_brightness',
     'synth3d_enabled', 'synth3d_strength', 'synth3d_convergence',
+    'synth3d_window', 'synth3d_volume', 'synth3d_auto_convergence',
+    'synth3d_temporal_fill', 'synth3d_comfort_enabled',
+    'synth3d_comfort_soft_pct', 'synth3d_comfort_hard_pct',
     'synth3d_depth_view', 'synth3d_diagnostics', 'synth3d_model_path',
     'synth3d_ort_dir', 'synth3d_side', 'synth3d_grid_width',
     'synth3d_grid_height', 'synth3d_crop_top', 'synth3d_crop_bottom',
@@ -111,6 +135,17 @@ def configure_native_decoder_support(
 
 
 class NativeDecoderMixin:
+    def _set_shutter_enabled(self, enable):
+        """The "Shutter glasses" output (ShutterMixin, composed into the player before this
+        class); nothing to open or close on a host without it."""
+        return False
+
+    def _shutter_film_over(self):
+        """See ShutterMixin."""
+
+    def _shutter_say(self, text, success=True):
+        self.show_3d_notification(text, success=success)
+
     def configure_3d_output(self, enable_3d=True, stereo_mode='auto'):
         """Configures the 3D output of mpv."""
         # HEVC path: frames already flow to every visible native widget via
@@ -135,6 +170,10 @@ class NativeDecoderMixin:
         # first closes that hole too. _set_dual_projector_enabled is idempotent in both
         # directions, so calling it unconditionally here is safe.
         self._set_dual_projector_enabled(enable_3d and stereo_mode == 'dual')
+        # Shutter glasses: closed here for the same reasons; opened further down, once it is
+        # known that the native decoder plays this source (the output covers a whole screen).
+        if not (enable_3d and stereo_mode == 'shutter'):
+            self._set_shutter_enabled(False)
 
         if not self.player: return
 
@@ -153,7 +192,7 @@ class NativeDecoderMixin:
                     if self.mvc_decoder_thread:
                         self.mvc_decoder_thread.set_display_widget(self.mvc_embedded_widget)
 
-                    self.show_3d_notification("2D Mode (Left View)", success=True)
+                    self.show_3d_notification(tr("2D Mode (Left View)"), success=True)
                 except Exception as e:
                     print(f"Error switching to 2D: {e}")
                 
@@ -224,7 +263,13 @@ class NativeDecoderMixin:
                 # already handled separately by eye_windows (which _select_stereo_
                 # presentation_targets prioritises over the framepack window) plus the
                 # _show_framepacking_output guard, so no duplicate branch is needed here.
-                if stereo_mode in ('mvc', 'dual', 'glasses'):
+                if stereo_mode == 'shutter':
+                    if self.mvc_mode_active:
+                        self._enter_shutter()
+                    else:               # the decoder did not start: mpv has the film
+                        self._set_shutter_enabled(False)
+
+                elif stereo_mode in ('mvc', 'dual', 'glasses'):
                     # --- Detached 3D FramePack Mode ---
                     # 'glasses' joins 'mvc'/'dual' here (not the SBS/TAB branch below) for
                     # the same reason as the HEVC path's equivalent branch: it needs the
@@ -255,7 +300,7 @@ class NativeDecoderMixin:
 
                         self._show_framepacking_output()
                         if stereo_mode == 'glasses':
-                            self.show_3d_notification("3D Mode: Glasses F-SBS", success=True)
+                            self.show_3d_notification(tr("3D Mode: Glasses F-SBS"), success=True)
 
                 elif stereo_mode in ('sbs', 'tab'):
                     # --- SBS/TAB Mode in MAIN WINDOW ---
@@ -282,10 +327,11 @@ class NativeDecoderMixin:
                         if self._text_sub_active:
                             self._connect_text_subtitle_to_widget()
 
-                        self.show_3d_notification(f"3D Mode: {stereo_mode.upper()} (Main Window)", success=True)
+                        self.show_3d_notification(tr("3D Mode: {stereo_mode} (Main Window)", stereo_mode=stereo_mode.upper()), success=True)
 
             except Exception as e:
                 print(f"Error configuring MVC decoder: {e}")
+                self._set_shutter_enabled(False)
                 self._fallback_to_mpv_mvc()
         else:
             # --- Native SBS/TAB files (non-MVC) - use MPV in main window ---
@@ -295,16 +341,22 @@ class NativeDecoderMixin:
                 # Hide framepacking window if visible
                 if self.framepacking_window and self.framepacking_window.isVisible():
                     self.framepacking_window.hide()
-                mode_name = "Side-by-Side" if is_sbs else "Top-Bottom"
-                self.show_3d_notification(f"3D Mode: {mode_name} (Native)", success=True)
+                mode_name = tr("Side-by-Side") if is_sbs else tr("Top-Bottom")
+                self.show_3d_notification(tr("3D Mode: {mode_name} (Native)", mode_name=mode_name), success=True)
+            elif stereo_mode == 'shutter':
+                self._set_shutter_enabled(False)
+                self._shutter_say(
+                    tr("Shutter glasses need the native decoder — not available for this "
+                    "source"), success=False)
+                self._fallback_to_mpv_mvc()
             elif stereo_mode == 'glasses':
                 # Glasses needs the native decoder's detached F-SBS window, same as
                 # Dual Projector needs it for the eye pair below -- mpv has no
                 # equivalent output and cannot be steered into producing one.
                 # (fix round 1, Minor 5: this used to fall through silently.)
                 self.show_3d_notification(
-                    "Glasses needs the native decoder — not available for this "
-                    "source", success=False)
+                    tr("Glasses needs the native decoder — not available for this "
+                    "source"), success=False)
                 self._fallback_to_mpv_mvc()
             else:
                 # Dual Projector is fed exclusively by the native decoder's frame
@@ -321,8 +373,8 @@ class NativeDecoderMixin:
                         "feed the eye windows - closing them")
                     self._set_dual_projector_enabled(False)
                     self.show_3d_notification(
-                        "Dual Projector needs the native decoder — not available "
-                        "for this source", success=False)
+                        tr("Dual Projector needs the native decoder — not available "
+                        "for this source"), success=False)
                 self._fallback_to_mpv_mvc()
 
     def _make_display_widget(self):
@@ -366,6 +418,7 @@ class NativeDecoderMixin:
         # Store the start position for audio synchronization
         self._decoder_start_position = actual_start_time
         self._sync_adjustment_count = 0  # Reset the counter
+        sound_pace.leave_the_screen(self.player)    # before its video plays, or is cut
         # V7b FIX: Reset timeline trackers to ensure cursor movement
         self._last_mvc_timestamp = actual_start_time
         self._current_precise_time = actual_start_time
@@ -589,8 +642,11 @@ class NativeDecoderMixin:
             try:
                 _sm_thumb = (self.video_3d_info or {}).get('stereo_mode')
                 self.mvc_decoder_thread._thumb_layout = _sm_thumb if _sm_thumb in ('sbs', 'tab') else None
-                self.mvc_decoder_thread.thumbnailHarvested.connect(
-                    self.controls_overlay.time_slider._on_harvest_thumbnail)
+                # An 8-bit SDR harvest must never precede an HDR hover image.
+                from sylc.export_sdr import transfer_sel_for
+                if not transfer_sel_for((self.video_3d_info or {}).get('video_transfer'), True):
+                    self.mvc_decoder_thread.thumbnailHarvested.connect(
+                        self.controls_overlay.time_slider._on_harvest_thumbnail)
             except Exception:
                 pass
             # ========================================================
@@ -645,7 +701,7 @@ class NativeDecoderMixin:
                 self.loading_overlay.hide_loading()
                 print("[MVC INIT] Loading overlay hidden")
 
-            self.show_3d_notification("Initializing edge264 video...", success=True)
+            self.show_3d_notification(tr("Initializing edge264 video..."), success=True)
         except Exception:
             if decoder_started:
                 self._stop_mvc_decoder()
@@ -702,7 +758,7 @@ class NativeDecoderMixin:
         # Increased to 500ms to allow MPV internals to stabilize (fixes 0xe24c4a02 exception).
         logger.warning(f"[PLAYER] MVC decoder crash {self._edge264_consecutive_crashes}/{cap}; "
                        f"restarting for transient-corruption recovery...")
-        self.show_3d_notification("Decoder recovering...", success=False)
+        self.show_3d_notification(tr("Decoder recovering..."), success=False)
         self._media_single_shot(
             500,
             lambda: self._start_mvc_decoder(start_time=resume_time),
@@ -725,7 +781,7 @@ class NativeDecoderMixin:
                 self.player['video-sync'] = 'display-resample'
             except Exception:
                 pass
-            self.show_3d_notification("3D MVC mode (mpv fallback)", success=True)
+            self.show_3d_notification(tr("3D MVC mode (mpv fallback)"), success=True)
         except Exception:
             pass
 
@@ -761,11 +817,15 @@ class NativeDecoderMixin:
             except Exception as e:
                 logger.warning(f"[MVC INIT] Could not switch vo to null: {e}")
 
-            # Also try to set audio sync
+            # The sound no longer follows mpv's idea of the screen, and what it had already
+            # been bent by is made up for: mpv keeps it (sound_pace). Looked at again once
+            # mpv has settled.
             try:
                 self.player['video-sync'] = 'audio'
             except Exception:
                 pass
+            self._hold_sound_pace()
+            self._media_single_shot(1000, self._hold_sound_pace, self._media_session_id)
 
             # Verify it worked
             try:
@@ -833,10 +893,10 @@ class NativeDecoderMixin:
         logger.info("[EDGE264-HANDOFF] First decoded frame validated; MPV -> native D3D11 committed")
         if isinstance(self.video_3d_info, dict) and self.video_3d_info.get('is_3d'):
             self.show_3d_notification(
-                "Edge264 MultiView decoder active", success=True, permanent=True)
+                tr("Edge264 MultiView decoder active"), success=True, permanent=True)
         else:
             self.show_3d_notification(
-                "Edge264 H.264 decoder active", success=True, permanent=True)
+                tr("Edge264 H.264 decoder active"), success=True, permanent=True)
         return True
 
     def _on_edge264_startup_timeout(self):
@@ -845,6 +905,18 @@ class NativeDecoderMixin:
                 or not self.mvc_mode_active):
             return
         timeout_ms = _edge264_startup_timeout_ms(self.video_3d_info)
+        thread = self.mvc_decoder_thread
+        if thread is not None and thread.isRunning():
+            now = time.monotonic()
+            armed_at = getattr(self, '_edge264_startup_armed_at', 0.0)
+            opened_at = getattr(thread, 'source_opened_at', armed_at)
+            wait_ms = _startup_wait_ms(now, armed_at, opened_at, timeout_ms)
+            if wait_ms > 0:
+                if opened_at is None:
+                    logger.info("[EDGE264-STARTUP] Source still opening after %.0fs; waiting",
+                                now - armed_at)
+                self._edge264_startup_timer.start(wait_ms)
+                return
         logger.error(
             f"[EDGE264-STARTUP] No valid frame within {timeout_ms / 1000:.0f}s; "
             "restoring MPV video")
@@ -905,6 +977,7 @@ class NativeDecoderMixin:
         except Exception:
             pass
         # Degrading to 2D: the framepack 3D window must not linger on a frozen frame.
+        self._set_shutter_enabled(False)
         fp = getattr(self, 'framepacking_window', None)
         if fp is not None:
             try:
@@ -927,7 +1000,7 @@ class NativeDecoderMixin:
             has_video = False
         if has_video:
             self.show_3d_notification(
-                "edge264 couldn't decode this stream — playing via mpv.", success=False)
+                tr("edge264 couldn't decode this stream — playing via mpv."), success=False)
         elif attempt < 1:
             # video chain may still be reconfiguring; re-check once before concluding.
             self._media_single_shot(
@@ -936,7 +1009,7 @@ class NativeDecoderMixin:
                 self._media_session_id)
         else:
             self.show_3d_notification(
-                "edge264 failed and mpv has no video for this source — audio only.",
+                tr("edge264 failed and mpv has no video for this source — audio only."),
                 success=False)
 
     def _mpv_time_pos_ms(self):
@@ -944,14 +1017,14 @@ class NativeDecoderMixin:
         FROM A CACHED value only (populated by the existing on_time_update observer). A
         blocking mpv property read on this hot cross-thread path is exactly the
         0xe24c4a02 FSBS-crash pattern (project memory) — never do it here. Samples are
-        extrapolated at 1x while playing; None keeps an audio-backed decoder behind its
+        extrapolated at the sound's pace while playing; None keeps an audio-backed decoder behind its
         startup barrier, while a proven video-only session uses PTS/wall-clock pacing."""
         pos = getattr(self, '_mpv_time_pos_cache', None)
         if pos is None:
             return None
         stamp = getattr(self, '_mpv_time_pos_cache_mono', None)
         if stamp is not None and not getattr(self, '_mpv_pause_cache', True):
-            pos = float(pos) + max(0.0, time.monotonic() - float(stamp))
+            pos = float(pos) + max(0.0, time.monotonic() - float(stamp)) * getattr(self, '_sound_pace_now', 1.0)
         return float(pos) * 1000.0
 
     def _arm_hevc_audio_start(self, target_s=0.0):
@@ -1305,6 +1378,7 @@ class NativeDecoderMixin:
                 # file's Dual Projector session, this promotion would otherwise leave it
                 # open while current_stereo_mode disagrees with it.
                 self._set_dual_projector_enabled(False)
+                self._set_shutter_enabled(False)
                 # Fix-1 (MV-5 final review): setCurrentIndex() fires currentTextChanged
                 # SYNCHRONOUSLY (same-thread direct connection) -> _on_stereo_mode_changed
                 # -> change_stereo_mode('mvc') re-enters mid-startup, before hevc_thread
@@ -1446,6 +1520,7 @@ class NativeDecoderMixin:
                 self._update_3d_button_state()
             except Exception:
                 pass
+        self._set_shutter_enabled(False)
         fp = getattr(self, 'framepacking_window', None)
         if fp is not None:
             try:
@@ -1587,6 +1662,7 @@ class NativeDecoderMixin:
         # (see _stop_mvc_decoder's docstring), HEVC or plain MVC/edge264 alike,
         # so it is the right place to drop it for both.
         self._glasses_eye_plane_dims = None
+        self._forget_packed_picture()
         # Reset the 10-bit rescale AND the C2 display-aspect override so the reused widgets
         # render subsequent 8-bit / full-format content correctly.
         for _w in self._display_widgets():
@@ -1634,6 +1710,13 @@ class NativeDecoderMixin:
         try:
             settings = getattr(self, '_app_settings', None) or {}
             fp.auto_display_mode = bool(settings.get('auto_frame_packing', True))
+            trial = getattr(getattr(fp, '_display_switch', None), 'trial', None)
+            if trial is not None:
+                trial.player = self
+                trial.settings = getattr(self, '_app_settings', None)
+                if not isinstance(trial.settings, dict):
+                    trial.settings = {}
+                trial.save = getattr(self, '_save_app_settings', None)
             # A plain attribute read: decides between the 23.976 and 24 Hz modes.
             fp.content_fps_provider = lambda: getattr(self, 'current_video_fps', None)
             # The move to the 3D display waits for a mode that had to be
@@ -1762,7 +1845,7 @@ class NativeDecoderMixin:
                 logger.info("[DISPLAY] 3D output waits for %s to get its mode",
                             target.name)
                 self.show_3d_notification(
-                    "Setting up %s for 3D (first time)" % target.name, success=True)
+                    tr("Setting up %s for 3D (first time)") % target.name, success=True)
                 # The driver holds every window of the session while it tries
                 # the timing (measured: about nine seconds, this thread
                 # included). The film waits for it rather than play on unseen.
@@ -1773,7 +1856,9 @@ class NativeDecoderMixin:
             if send((target.x, target.y, target.width, target.height)):
                 logger.info("[DISPLAY] 3D output sent to %s (%s)",
                             target.name, target.device)
-                self.show_3d_notification("3D on %s" % target.name, success=True)
+                trial = getattr(getattr(fp, '_display_switch', None), 'trial', None)
+                message = tr("3D output sent to %s") if trial is not None else tr("3D on %s")
+                self.show_3d_notification(message % target.name, success=True)
         except Exception:
             logger.exception("[DISPLAY] could not send the 3D output to the 3D display")
 
@@ -1806,6 +1891,9 @@ class NativeDecoderMixin:
         def answered(for_session, peak):
             if for_session != getattr(self, '_media_session_id', None) or not peak:
                 return                                  # an older film's answer
+            thumbs = getattr(self, '_thumb_service', None)
+            if thumbs is not None:
+                thumbs.set_hdr_peak(float(peak))
             for w in self._display_widgets():
                 try:
                     w.tone_peak_nits = float(peak)
@@ -1979,6 +2067,10 @@ class NativeDecoderMixin:
         # holds a real value here ('auto' never equals 'dual', so ordering only matters for
         # correctness of the resolved value, not for safety).
         self._set_dual_projector_enabled(enable_3d and stereo_mode == 'dual')
+        if enable_3d and stereo_mode == 'shutter':
+            self._enter_shutter()
+            return
+        self._set_shutter_enabled(False)
         # D2: SBS/TAB always present in the MAIN window with the framepack window HIDDEN — for
         # EVERY HEVC 3D source (packed SBS/TAB and MV-HEVC multiview alike), not just multiview.
         # Only the MultiView ('mvc') selection opens the detached framepack window (below). The
@@ -1998,7 +2090,7 @@ class NativeDecoderMixin:
             self._connect_subtitle_to_widget(emb)
             if self._text_sub_active:
                 self._connect_text_subtitle_to_widget()
-            self.show_3d_notification(f"3D Mode: {stereo_mode.upper()} (HEVC main window)",
+            self.show_3d_notification(tr("3D Mode: {stereo_mode} (HEVC main window)", stereo_mode=stereo_mode.upper()),
                                       success=True)
             return
         if enable_3d and fp is not None:
@@ -2018,9 +2110,9 @@ class NativeDecoderMixin:
                 self._connect_text_subtitle_to_widget()
             self._show_framepacking_output()
             if stereo_mode == 'glasses':
-                self.show_3d_notification("3D Mode: Glasses F-SBS (HEVC)", success=True)
+                self.show_3d_notification(tr("3D Mode: Glasses F-SBS (HEVC)"), success=True)
             else:
-                self.show_3d_notification("3D Mode (HEVC framepack)", success=True)
+                self.show_3d_notification(tr("3D Mode (HEVC framepack)"), success=True)
         else:
             if fp is not None and fp.isVisible():
                 fp.hide()
@@ -2028,7 +2120,7 @@ class NativeDecoderMixin:
                 self.video_stack.setCurrentWidget(emb)
                 emb.set_stereo_mode('2d')
                 self.active_mvc_widget = emb
-            self.show_3d_notification("2D Mode (HEVC base view)", success=True)
+            self.show_3d_notification(tr("2D Mode (HEVC base view)"), success=True)
 
     def _restore_mpv_video_output(self):
         """Restore mpv video output after MVC playback failures/stop."""
@@ -2060,12 +2152,26 @@ class NativeDecoderMixin:
                         pass
 
             self.player['video'] = 'auto'
-            try:
+            self._sound_pace_wanted = self._sound_pace_now = 1.0
+            if sound_pace.enabled():
+                sound_pace.give_back(self.player)
+            else:
                 self.player['video-sync'] = 'display-resample'
-            except Exception:
-                pass
         except Exception:
             pass
+
+    def _hold_sound_pace(self, pace=None):
+        """The sound at the film's own pace, or at the one an output has asked for."""
+        if pace is not None:
+            self._sound_pace_wanted = pace
+        player = getattr(self, 'player', None)
+        if not sound_pace.sound_only(player):
+            return False
+        wanted = getattr(self, '_sound_pace_wanted', 1.0)
+        held = sound_pace.hold(player, wanted)
+        # What the clock the pictures go by is carried on at (_mpv_time_pos_ms).
+        self._sound_pace_now = wanted if held else 1.0
+        return held
 
     def _update_decoder_audio_clock(self):
         """
@@ -2456,6 +2562,29 @@ class NativeDecoderMixin:
         self.framepacking_window.display_widget.set_frame_fast(frame_array)
         self._record_display_frame_stats()
 
+    def _note_packed_picture(self, planes, mode):
+        """Give every output the shape of a Half-SBS / Half-TAB H.264 film.
+
+        Its picture is as large as the ordinary film and each eye is squeezed in
+        it, so the shape to show is the whole picture's, not the eye's (HEVC gets
+        the same from its MediaInfo in _try_start_hevc). Only a change is pushed.
+        """
+        height, width = planes[0].shape[:2]
+        aspect = (float(width) / float(height)
+                  if height and _half_from_ratio(mode, width, height) else 0.0)
+        if aspect == getattr(self, '_packed_half_aspect', None):
+            return
+        self._packed_half_aspect = aspect
+        for widget in self._display_widgets():
+            widget.source_aspect = aspect
+        fp = getattr(self, 'framepacking_window', None)
+        if fp is not None and getattr(self, 'current_stereo_mode', None) == 'glasses':
+            self._apply_framepack_source_aspect(fp, 'glasses')
+
+    def _forget_packed_picture(self):
+        """Session end: the widgets go back to 0.0, so the next frame must push."""
+        self._packed_half_aspect = None
+
     @staticmethod
     def _split_packed_stereo(planes, mode):
         """Split one packed-stereo YUV420 frame (Full-SBS / Full-TAB) into (L, R).
@@ -2507,6 +2636,10 @@ class NativeDecoderMixin:
         nothing unless 2D->3D matting is live and `thread` still owns the
         session (see Synth3DCoordinationMixin._synth3d_prefeed_matte).
         """
+        # Separate from matting and the cut scout. No renderer calls on the
+        # decoder thread, and no new presentation queue or audio delay.
+        thread.synth3d_lead_frames = (3 if os.environ.get(
+            'SYLC_SYNTH3D_DEPTH_LEAD', '1') != '0' else 0)
         prefeed = getattr(self, '_synth3d_prefeed_matte', None)
         cut = getattr(self, '_synth3d_prefeed_cut', None)
         if prefeed is None or cut is None:
@@ -2517,6 +2650,13 @@ class NativeDecoderMixin:
             return
         try:
             thread.matte_prefeed = functools.partial(prefeed, thread)
+            observe = getattr(self, '_synth3d_observe_matte_ahead', None)
+            if (observe is not None and hasattr(thread, 'matte_observe_ahead')
+                    and os.environ.get('SYLC_MATANYONE2_AHEAD', '1') != '0'):
+                thread.matte_observe_ahead = functools.partial(observe, thread)
+                lead = getattr(self, '_synth3d_matte_depth_lead', None)
+                if lead is not None:
+                    thread.matte_depth_lead = functools.partial(lead, thread)
             if hasattr(thread, 'matte_cut_hook'):
                 thread.matte_cut_hook = functools.partial(cut, thread)
         except Exception:
@@ -2619,6 +2759,7 @@ class NativeDecoderMixin:
         _sm = self.video_3d_info.get('stereo_mode') if isinstance(self.video_3d_info, dict) else None
         if _sm in ('sbs', 'tab') and not getattr(self, '_hevc_mode_active', False):
             try:
+                self._note_packed_picture(left_planes, _sm)
                 left_planes, right_planes = self._split_packed_stereo(left_planes, _sm)
             except Exception as e:
                 logger.error(f"[PACKED-3D] frame split failed: {e}")
@@ -2633,9 +2774,14 @@ class NativeDecoderMixin:
         # keep the Glasses aspect cache current from it.
         self._note_decoded_eye_plane(left_planes)
 
+        shutter_window = getattr(self, 'shutter_window', None)
         presentations = _select_stereo_presentation_targets(
             embedded, fp_window, getattr(self, 'active_mvc_widget', None),
-            getattr(self, 'eye_windows', None))
+            getattr(self, 'eye_windows', None), shutter_window,
+            getattr(self, '_shutter_covers', False))
+        shutter_widget = getattr(shutter_window, 'display_widget', None)
+        # What the shutter output shows when it is opened on a paused film.
+        self._shutter_last = (left_planes, right_planes, video_time_ms)
         targets = [widget for widget, _ in presentations]
 
         # One shared asynchronous matte for every surface. Submission is
@@ -2665,9 +2811,19 @@ class NativeDecoderMixin:
                            for widget, vsync in presentations)
                    and self._framepack_frame_is_late(video_time_ms, time.monotonic()))
         synth3d_active = bool(getattr(self, '_synth3d_active', False))
+        batch = (next(_synthesis_batches) if synth3d_active and len(targets) > 1
+                 and os.environ.get('SYLC_SYNTH3D_SHARE', '1') != '0' else 0)
+        lead = None
+        if synth3d_active and video_time_ms >= 0:
+            owner = getattr(self, 'hevc_thread' if getattr(self, '_hevc_mode_active', False)
+                            else 'mvc_decoder_thread', None)
+            lead = _depth_lead_for_delivery(owner, left_planes, video_time_ms)
         for target, use_vsync in presentations:
             if fp_late and target is fp_widget:
                 continue
+            if shutter_widget is not None and target is shutter_widget:
+                if not self._stage_shutter_picture(left_planes, right_planes, video_time_ms):
+                    continue
             try:
                 # The 3D output presents without waiting for the refresh,
                 # whatever it shows: see _framepack_present_vsync for the
@@ -2707,6 +2863,8 @@ class NativeDecoderMixin:
                 # test and fallback widgets. NativeFramepackWidget consumes it
                 # immediately before uploading this same frame.
                 target.video_time_ms = float(video_time_ms)
+                if hasattr(target, 'synth3d_delivery'):
+                    target.synth3d_delivery = (batch, lead)
                 try:
                     target.set_synth3d_human_matte(human_matte)
                 except (AttributeError, TypeError):
@@ -2714,6 +2872,8 @@ class NativeDecoderMixin:
                 _first, _second = self._planes_for_target(
                     target, left_planes, right_planes)
                 delivered = target.set_frame_yuv_views(_first, _second)
+                if shutter_widget is not None and target is shutter_widget:
+                    self._shutter_delivered(delivered)
                 if (delivered is not False and cast is not None and
                         getattr(target, '_r', None) is getattr(cast, '_renderer', None)
                         and getattr(target, 'current_stereo_mode', 1) != 0):
@@ -2756,14 +2916,14 @@ class NativeDecoderMixin:
                     logger.warning("[CAST] 10-bit 3D source (uint16 planes) not supported by "
                                    "the v1 cast path; skipping cast push")
                     self.show_3d_notification(
-                        "Streaming to Quest: 10-bit video is not supported in v1.",
+                        tr("Streaming to Quest: 10-bit video is not supported in v1."),
                         success=False)
             else:
                 # Dual Projector presents the SAME stereo pair through two one-eye
                 # windows instead of the framepack window, which it hides -- so the
                 # frame being cast is still stereo and this gate must say so, or the
                 # Quest silently receives mono for the whole session.
-                csm = 1 if (eye_active or
+                csm = 1 if (eye_active or shutter_window is not None or
                             (fp_window is not None and fp_window.isVisible())) else 0
                 cref = targets[0] if targets else getattr(self, 'active_mvc_widget', None)
                 csdr = getattr(cref, '_sdr_white_level', None)
@@ -2903,9 +3063,9 @@ class NativeDecoderMixin:
 
         # EOS toast: _on_mvc_finished is the SHARED end-of-stream handler (MVC + HEVC),
         # so label it for the path that actually finished instead of always saying "MVC".
-        _finished_msg = ("HEVC playback finished"
+        _finished_msg = (tr("HEVC playback finished")
                          if getattr(self, '_hevc_mode_active', False)
-                         else "MultiView playback finished")
+                         else tr("MultiView playback finished"))
         self.show_3d_notification(_finished_msg, success=True)
 
         # CRITICAL FIX V2: Set flag to block MPV callbacks from restarting playback
@@ -2921,6 +3081,8 @@ class NativeDecoderMixin:
         # MPV callbacks are suppressed during this transition; reset the
         # transport synchronously instead.
         self._set_playback_stopped_ui()
+        # The film is over: the fast screen goes back to the desktop.
+        self._shutter_film_over()
 
         # CRITICAL FIX V2: Clear MVC file detection flag to prevent timer restart
         # The _handle_pause_change callback keeps timer active if _mvc_file_detected is True
@@ -2983,10 +3145,13 @@ class NativeDecoderMixin:
 
         # CRITICAL FIX: If detected FPS is suspiciously low (e.g. < 20), force 23.976.
         # This fixes stuttering on files where ffprobe reports wrong/low FPS (e.g. 7.5 fps).
+        # Asked for at every picture by some outputs: told when it changes only.
+        told, self._fps_told = getattr(self, '_fps_told', None), fps
         if fps < 20.0:
-            logger.warning(f"[MVC] Detected FPS {fps:.2f} is too low. Forcing 23.976 fps.")
+            if told != fps:
+                logger.warning(f"[MVC] Detected FPS {fps:.2f} is too low. Forcing 23.976 fps.")
             fps = 23.976
-        else:
+        elif told != fps:
             logger.info(f"[MVC] Using target FPS: {fps:.3f}")
 
         fps = max(12.0, min(120.0, fps))
@@ -3071,7 +3236,7 @@ class NativeDecoderMixin:
             # this same handler synchronously (fp.hide() -> hideEvent -> visibilityChanged
             # -> here) -- exactly the same ambiguity SBS/TAB already solved, just with a
             # third deliberate-hide reason.
-            if getattr(self, 'current_stereo_mode', 'mvc') in ('sbs', 'tab', 'dual'):
+            if getattr(self, 'current_stereo_mode', 'mvc') in ('sbs', 'tab', 'dual', 'shutter'):
                 logger.info("[VISIBILITY] Framepacking window hidden during SBS/TAB "
                             "presentation — expected (main-window 3D); is_3d preserved")
                 return
@@ -3178,10 +3343,10 @@ class NativeDecoderMixin:
                 logger.info("[WATCHDOG] Decoder thread stopped, watchdog disabled")
             return
 
-        # Check for the stall only if the thread is active
-        
-        # CRITICAL FIX: Do NOT check for stalls if paused!
-        if not self.is_playing:
+        thread = self.mvc_decoder_thread
+        if (not self.is_playing or getattr(thread, '_is_paused', False)
+                or getattr(thread, '_stop_requested', False)
+                or getattr(thread, '_cleanup_in_progress', False)):
             self._last_decoder_activity_ts = time.monotonic()
             return
 
@@ -3193,22 +3358,63 @@ class NativeDecoderMixin:
             return
 
         now = time.monotonic()
-        last_dump = getattr(self, '_last_watchdog_dump_ts', 0.0)
-        if (now - self._last_decoder_activity_ts > 5.0 and
-                (not last_dump or now - last_dump >= 15.0)):
-            self._last_watchdog_dump_ts = now
-            logger.error("[WATCHDOG] MVC decoder stalled for >5s. Dumping stack traces...")
-            try:
-                import faulthandler
-                faulthandler.dump_traceback()
-            except Exception as e:
-                logger.error(f"[WATCHDOG] Failed to dump traceback: {e}")
-            if self.mvc_decoder_thread:
-                try:
-                    self.mvc_decoder_thread.dump_debug_state()
-                except Exception as e:
-                    logger.error(f"[WATCHDOG] Could not dump decoder state: {e}")
-                    self._last_decoder_activity_ts = now
+        silence = now - self._last_decoder_activity_ts
+        if silence <= 5.0:
+            return
+
+        # _last_decoder_activity_ts belongs to the GUI frame slot. A quiet
+        # slot alone says nothing about edge264. Read plain worker attributes
+        # only: never acquire a stalled decoder's locks or ask mpv for a clock.
+        def recent(obj, field, seconds=5.0):
+            stamp = getattr(obj, field, 0.0)
+            return bool(stamp and now - stamp < seconds)
+
+        switch = getattr(getattr(self, 'framepacking_window', None), '_display_switch', None)
+        if recent(switch, 'last_change_ts', 15.0 if getattr(switch, 'creating', False) else 5.0):
+            reason = 'display mode transition'
+        elif recent(thread, '_last_emit_ts'):
+            reason = 'GUI delivery lag'
+        elif recent(thread, '_last_sync_drop_ts'):
+            reason = 'A/V catch-up'
+        elif recent(thread, '_last_decoded_ts'):
+            reason = 'presentation stalled'
+        else:
+            reason = None
+
+        if reason:
+            if (getattr(self, '_last_watchdog_reason', None) == reason
+                    and recent(self, '_last_watchdog_warning_ts', 15.0)):
+                return
+            self._last_watchdog_reason = reason
+            self._last_watchdog_warning_ts = now
+            sample = getattr(thread, '_sync_sample', None)
+            delta = f"{(sample[0] - sample[1])*1000:+.0f}ms" if sample else '?'
+            logger.warning("[WATCHDOG] MVC %s: no GUI frame for %.1fs, decoded=%s "
+                           "present_q=%d video-audio=%s sync_drops=%d",
+                           reason, silence, getattr(thread, 'frame_count', '?'),
+                           len(getattr(thread, 'presentation_queue', ())),
+                           delta, getattr(thread, '_sync_drops', 0))
+            return
+
+        if recent(self, '_last_watchdog_dump_ts', 15.0):
+            return
+        self._last_watchdog_dump_ts = now
+        last_progress = max(self._last_decoder_activity_ts,
+                            getattr(thread, '_last_decoded_ts', 0.0),
+                            getattr(thread, '_last_emit_ts', 0.0),
+                            getattr(thread, '_last_sync_drop_ts', 0.0))
+        logger.error("[WATCHDOG] MVC no decode or presentation progress for %.1fs "
+                     "(no GUI frame for %.1fs). Dumping stack traces...",
+                     now - last_progress, silence)
+        try:
+            import faulthandler
+            faulthandler.dump_traceback()
+        except Exception as e:
+            logger.error(f"[WATCHDOG] Failed to dump traceback: {e}")
+        try:
+            thread.dump_debug_state()
+        except Exception as e:
+            logger.error(f"[WATCHDOG] Could not dump decoder state: {e}")
 
     def _delayed_start_decoder(self, disable_mpv=False):
         """Start edge264 while retaining MPV video until the first native frame."""
@@ -3222,6 +3428,8 @@ class NativeDecoderMixin:
             if self.mvc_decoder_thread:
                 # Initialize activity timestamp and start watchdog
                 self._last_decoder_activity_ts = time.monotonic()
+                self._last_watchdog_dump_ts = 0.0
+                self._last_watchdog_reason = None
                 self._stall_watchdog.start()
 
                 # Connect subtitle streaming to display widget (for SSIF streaming mode)
@@ -3240,6 +3448,7 @@ class NativeDecoderMixin:
                 logger.info("[MVC INIT] Decoder thread started")
                 if getattr(self, '_edge264_waiting_for_first_frame', False):
                     timeout_ms = _edge264_startup_timeout_ms(self.video_3d_info)
+                    self._edge264_startup_armed_at = time.monotonic()
                     self._edge264_startup_timer.start(timeout_ms)
                     logger.info(
                         f"[EDGE264-STARTUP] First-frame guard armed for "

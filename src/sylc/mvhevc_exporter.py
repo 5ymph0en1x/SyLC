@@ -139,6 +139,7 @@ from sylc.export_range import (SEEK_GUARDS_S, ExportRange, RangeGate, TimedFrame
                                ffmpeg_passthrough_args, probe_time_origin,
                                seek_allowed, seek_enabled, tolerance_s,
                                TimeJump, missing_slots, seek_start_allowed)
+from sylc.i18n import tr
 from sylc.stereo_eye_order import UNKNOWN, effective_view_swap, normalise_eye_order
 
 logger = logging.getLogger(__name__)
@@ -1171,26 +1172,26 @@ class _BaseAdapter:
             return False
         label = 'PQ (HDR10)' if hdr == 'smpte2084' else 'HLG'
         if dv_without_base(m):
-            raise RuntimeError(
+            raise RuntimeError(tr(
                 'This Dolby Vision source has no HDR10 or HLG base layer to re-encode: '
-                'it can be exported by direct copy only.')
+                'it can be exported by direct copy only.'))
         picture = self.opts.get('picture')
         if self.hdr_pictures:
             # HDR through NVENC, SDR through the screen's conversion; when
             # nothing was asked, the adapter's default (_default_picture).
             return self._picture_choice(m, picture or self._default_picture(label), label)
         if picture == 'hdr' and self.supports_tonemap:
-            raise RuntimeError(
-                f'{label} HDR source: keeping HDR when re-encoding this kind of source '
-                f'is not available yet. Choose SDR.')
+            raise RuntimeError(tr(
+                '{label} HDR source: keeping HDR when re-encoding this kind of source '
+                'is not available yet. Choose SDR.', label=label))
         if not self.supports_tonemap and self.range is not None:
             # The text below would lie here: a range is a third way in.
-            raise RuntimeError(
-                f'{label} HDR source: a range of it cannot be re-encoded. This '
-                f'source is decoded by our own decoder, which has no tone-mapping '
-                f'stage, and the bundled x265 is an 8-bit build. Export the range '
-                f'by direct copy (its bounds on cut points of the file), or the '
-                f'whole film (copied untouched).')
+            raise RuntimeError(tr(
+                '{label} HDR source: a range of it cannot be re-encoded. This '
+                'source is decoded by our own decoder, which has no tone-mapping '
+                'stage, and the bundled x265 is an 8-bit build. Export the range '
+                'by direct copy (its bounds on cut points of the file), or the '
+                'whole film (copied untouched).', label=label))
         if not self.supports_tonemap:
             raise RuntimeError(
                 f'{label} HDR source cannot be re-encoded: the bundled x265 is an '
@@ -1218,7 +1219,7 @@ class _BaseAdapter:
         m['tonemap'] = True
         return True
 
-    _HDR_ELSE = 'Choose SDR, or Direct copy.'     # what else keeps the film (refusals)
+    _HDR_ELSE = tr('Choose SDR, or Direct copy.')     # what else keeps the film (refusals)
 
     def _default_picture(self, label):
         """The picture of an HDR source when none was asked: HDR (an MV-HEVC
@@ -1237,8 +1238,8 @@ class _BaseAdapter:
                 if self.supports_tonemap:
                     logger.info('[EXPORT] %s=0: SDR by the ffmpeg chain', GPU_ENV)
                     return self._tonemap_to_sdr(m, label, m['hdr_transfer'])
-                raise RuntimeError(f'{label} HDR source: the conversion to SDR is turned '
-                                   f'off ({GPU_ENV}=0)')
+                raise RuntimeError(tr('{label} HDR source: the conversion to SDR is turned '
+                                      'off ({setting}=0)', label=label, setting=GPU_ENV))
             m['sdr_matrix_sel'] = m['src_matrix_sel']
             m['sdr_peak_nits'] = sdr_peak_of(m)
             logger.info('[EXPORT] %s HDR source -> SDR by the screen conversion, then x265', label)
@@ -1248,13 +1249,15 @@ class _BaseAdapter:
             return False
         from sylc import nvenc_mvhevc as nv
         if not nv.allowed():
-            raise RuntimeError(f'{label} HDR source: re-encoding in HDR is turned off '
-                               f'({nv.ENV}=0). {self._HDR_ELSE}')
+            raise RuntimeError(tr('{label} HDR source: re-encoding in HDR is turned off '
+                                  '({setting}=0).', label=label, setting=nv.ENV)
+                               + ' ' + self._HDR_ELSE)
         ok, why = nv.available()
         if not ok:
-            raise RuntimeError(
-                f'{label} HDR source: keeping HDR when re-encoding needs an NVIDIA GPU that '
-                f'encodes two-view HEVC in 10 bits ({why}). {self._HDR_ELSE}')
+            raise RuntimeError(tr(
+                '{label} HDR source: keeping HDR when re-encoding needs an NVIDIA GPU that '
+                'encodes two-view HEVC in 10 bits ({why}).', label=label, why=why)
+                + ' ' + self._HDR_ELSE)
         logger.info('[EXPORT] %s HDR source -> HDR by NVENC (10 bits, two views)', label)
         m['hdr_encode'] = 'nvenc'
         self._pack_mode = 'hdr10'
@@ -1337,7 +1340,7 @@ class PackedAdapter(_BaseAdapter):
     supports_tonemap = True
     supports_range = True
     hdr_pictures = True
-    _HDR_ELSE = 'Choose SDR.'
+    _HDR_ELSE = tr('Choose SDR.')
 
     def _default_picture(self, label):
         return _default_reencoded_picture(label)
@@ -2533,17 +2536,15 @@ class Synth3DAdapter(_BaseAdapter):
     NativeRenderer (hidden Win32 window, same harness family as the synth3d
     GPU golden tests) runs the EXACT production warp with the viewer's live
     tuning (strength/convergence/auto-conv/temporal fill, carried in the
-    descriptor). Offline pacing IS the quality unlock: the encode loop is far
-    slower than the depth worker's cycle, so — unlike realtime's latest-only
-    mailbox — every single frame gets its own inference. The second present()
-    before readback consumes the map inferred FROM this frame (reprojection
-    included), not the previous one."""
+    descriptor). A private worker publishes one causal map per output PTS.
+    Only the export thread may wait for it. No look-ahead frame is needed
+    to flush the last map of a range."""
 
     supports_tonemap = True
     supports_range = True
 
-    _WARMUP_S = 12.0       # ORT/TRT session build + first map (verified cache)
-    _INFER_WAIT_S = 0.05   # one worker cycle (33-41ms measured) + margin
+    _WARMUP_S = 180.0     # includes a cold TensorRT engine build
+    _INFER_WAIT_S = 10.0  # deadline, never a fixed per-frame sleep
     # A range does not start cold: the pictures of this long BEFORE the entry
     # go through the conversion and are thrown away, so the depth at the first
     # exported picture carries the history it would have had in the film.
@@ -2556,7 +2557,7 @@ class Synth3DAdapter(_BaseAdapter):
     # (HDR by NVENC, or SDR by the screen's conversion of each eye); the ffmpeg
     # chain stays for SYLC_EXPORT_SDR_GPU=0
     hdr_pictures = True
-    _HDR_ELSE = 'Choose SDR.'
+    _HDR_ELSE = tr('Choose SDR.')
 
     def _default_picture(self, label):
         return _default_reencoded_picture(label)
@@ -2566,6 +2567,8 @@ class Synth3DAdapter(_BaseAdapter):
         self._renderer = None
         self._hwnd = None
         self._ten_bits = False      # the renderer is fed 10-bit planes (an HDR film)
+        self._export_index = 0
+        self._timed_export = False
         self._colour_set = False    # the source's colour selectors were given to it
 
     def metadata(self):
@@ -2617,9 +2620,9 @@ class Synth3DAdapter(_BaseAdapter):
     def open(self):
         s3d = self.desc.get('synth3d') or {}
         if not s3d.get('model_path'):
-            raise RuntimeError(
+            raise RuntimeError(tr(
                 '2D->3D depth model not installed — enable the AI once in the '
-                'player (which downloads it) before exporting.')
+                'player (which downloads it) before exporting.'))
         import ctypes
         import mvc_demuxer_cpp
         m = self.metadata()
@@ -2644,25 +2647,71 @@ class Synth3DAdapter(_BaseAdapter):
         )
         if int(s3d.get('side') or 0) > 0:
             kwargs['side'] = int(s3d['side'])
+        if hasattr(r, 'synth3d_set_contour_layers'):
+            r.synth3d_set_contour_layers(
+                os.environ.get('SYLC_SYNTH3D_CONTOUR_LAYERS', '1').strip() != '0')
+        if hasattr(r, 'synth3d_set_safety_valve_local'):
+            r.synth3d_set_safety_valve_local(
+                os.environ.get('SYLC_SYNTH3D_SAFETY_VALVE', 'local').strip().lower() != 'screen')
+        if hasattr(r, 'synth3d_set_relief'):
+            r.synth3d_set_relief(bool(s3d.get('volume')), bool(s3d.get('window')),
+                                 os.environ.get('SYLC_SYNTH3D_FAST_LAYERS', '1') != '0')
+        for key in ('grid_width', 'grid_height', 'crop_top', 'crop_bottom'):
+            if key in s3d:
+                kwargs[key] = s3d[key]
+        if not hasattr(r, 'synth3d_export_mode') or not r.synth3d_export_mode():
+            r.shutdown()
+            raise RuntimeError('This export requires the native module with PTS synchronization.')
         if not r.set_synth3d(True, **kwargs):
             r.shutdown()
             raise RuntimeError('set_synth3d refused (model/runtime unavailable?)')
         self._renderer = r
+        self._timed_export = True
+        self._export_index = 0
+        self._colour_set = False
+
+    def _wait_for_depth(self, pts_ms, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        r = self._renderer
+        while not self._cancel.is_set():
+            if r.synth3d_wait(pts_ms, 100):
+                return True
+            status = r.synth3d_status()
+            if "state=error" in status or time.monotonic() >= deadline:
+                raise RuntimeError(f'Depth unavailable at {pts_ms:.3f} ms ({status})')
+        return False
 
     def _synthesize(self, y, u, v, wait_s):
         r = self._renderer
+        # The encoder consumes CFR slots, including holds on VFR input.
+        # Count discarded pre-roll too, so both clocks advance together.
+        timed = self._timed_export
         if not self._colour_set:
-            self._colour_set = True
+            if timed and not self._wait_for_depth(-1., self._WARMUP_S):
+                return False
             self._apply_colour_selectors()
+            self._colour_set = True
+        if timed:
+            pts_ms = self._export_index * 1000.0 / float(self._meta['fps_float'])
+            r.set_video_time_ms(pts_ms)
         if self._ten_bits:
             from sylc.export_sdr import PLANE_SCALE
-            r.set_yuv_frame16(y, u, v, None, None, None, PLANE_SCALE)
+            uploaded = r.set_yuv_frame16(y, u, v, None, None, None, PLANE_SCALE)
         else:
-            r.set_yuv_frame(y, u, v)
-        r.present(0)
-        if wait_s > 0:
-            time.sleep(wait_s)
-        r.present(0)   # consume THIS frame's map (per-frame inference)
+            uploaded = r.set_yuv_frame(y, u, v)
+        if uploaded is False or r.present(0) is False:
+            raise RuntimeError('Depth preparation failed')
+        if timed and not self._wait_for_depth(pts_ms, wait_s):
+            return False
+        if r.present(0) is False:
+            raise RuntimeError('Stereo synthesis failed')
+        if timed:
+            fields = dict(x.split('=', 1) for x in r.synth3d_status().split() if '=' in x)
+            gap = float(fields.get('pts_gap_ms', '-1'))
+            if fields.get('state') != 'running' or not 0 <= gap <= 0.001:
+                raise RuntimeError(f'Incorrect depth at export PTS {pts_ms:.3f} ms')
+        self._export_index += 1
+        return True
 
     def _range_preroll_s(self):
         raw = os.environ.get(self._RANGE_PREROLL_ENV)
@@ -2691,7 +2740,7 @@ class Synth3DAdapter(_BaseAdapter):
                                         pix_fmt=m['src_pix_fmt'])
             timed = reader.frames()
             source = ((t, data, reader.in_range(t)) for t, data in timed)
-        state = {'cold': True, 'preroll': 0}
+        state = {'preroll': 0}
         sample = '<u2' if self._ten_bits else np.uint8
 
         def convert(data):
@@ -2699,16 +2748,7 @@ class Synth3DAdapter(_BaseAdapter):
             y = buf[:y_sz].reshape(h, w)
             u = buf[y_sz:y_sz + c_sz].reshape(h // 2, w // 2)
             v = buf[y_sz + c_sz:].reshape(h // 2, w // 2)
-            if state['cold']:
-                # Session warm-up, as on the whole-film path: keep feeding the
-                # first picture until the depth service has published a map.
-                state['cold'] = False
-                deadline = time.monotonic() + self._WARMUP_S
-                while (time.monotonic() < deadline
-                       and not self._cancel.is_set()):
-                    self._synthesize(y, u, v, self._INFER_WAIT_S)
-                    time.sleep(0.05)
-            self._synthesize(y, u, v, self._INFER_WAIT_S)
+            return self._synthesize(y, u, v, self._INFER_WAIT_S)
 
         def inside():
             for t, data, wanted in source:
@@ -2724,7 +2764,8 @@ class Synth3DAdapter(_BaseAdapter):
             for data in cfr_slots(inside(), 1.0 / float(m['fps_float'])):
                 if self._cancel.is_set():
                     break
-                convert(data)
+                if not convert(data):
+                    break
                 yield self._read_back()
         finally:
             source.close()
@@ -2829,7 +2870,6 @@ class Synth3DAdapter(_BaseAdapter):
         drain.start()
         reached_eof = False
         torn_bytes = 0
-        first = True
         try:
             while not self._cancel.is_set():
                 data = _read_exact(proc.stdout, fb_in)
@@ -2841,19 +2881,8 @@ class Synth3DAdapter(_BaseAdapter):
                 y = buf[:y_sz].reshape(h, w)
                 u = buf[y_sz:y_sz + c_sz].reshape(h // 2, w // 2)
                 v = buf[y_sz + c_sz:].reshape(h // 2, w // 2)
-                if first:
-                    # Session warm-up: keep feeding frame 0 until the depth
-                    # service has built its ORT/TRT session and published the
-                    # first map — exporting before that would warp on nothing.
-                    first = False
-                    deadline = time.monotonic() + self._WARMUP_S
-                    while (time.monotonic() < deadline
-                           and not self._cancel.is_set()):
-                        self._synthesize(y, u, v, self._INFER_WAIT_S)
-                        time.sleep(0.05)
-                if self._cancel.is_set():
+                if not self._synthesize(y, u, v, self._INFER_WAIT_S):
                     break
-                self._synthesize(y, u, v, self._INFER_WAIT_S)
                 yield self._read_back()
         finally:
             try:
@@ -3115,10 +3144,10 @@ class MVHEVCExporter(QThread):
         except OSError:
             return          # unknown -> never block an export on a guess
         if free < need_bytes:
-            raise RuntimeError(
-                f'not enough free space in the {label} ({path}): '
-                f'{free / (1 << 30):.2f} GiB available, '
-                f'~{need_bytes / (1 << 30):.2f} GiB needed')
+            raise RuntimeError(tr(
+                'not enough free space in the {label} ({path}): '
+                '{free:.2f} GiB available, ~{needed:.2f} GiB needed',
+                label=label, path=path, free=free / (1 << 30), needed=need_bytes / (1 << 30)))
 
     def _source_bytes(self):
         total = 0
@@ -3145,14 +3174,14 @@ class MVHEVCExporter(QThread):
             need_work, need_dest = int(src_size * 2.05), int(src_size * 1.05)
         else:
             need_work = need_dest = self._REENCODE_FLOOR
-        self._require_free(self._workdir, need_work, 'temporary working folder')
+        self._require_free(self._workdir, need_work, tr('temporary working folder'))
         dest_dir = os.path.dirname(os.path.abspath(self.out_path)) or '.'
         os.makedirs(dest_dir, exist_ok=True)
-        self._require_free(dest_dir, need_dest, 'destination folder')
+        self._require_free(dest_dir, need_dest, tr('destination folder'))
 
     def _run_pipeline(self):
         if not tools_available():
-            raise RuntimeError('required tool missing (x265/mp4box/ffmpeg/ffprobe)')
+            raise RuntimeError(tr('required tool missing (x265/mp4box/ffmpeg/ffprobe)'))
         self._workdir = tempfile.mkdtemp(prefix='sylc_mvhevc_')
         try:
             self._preflight_space()
@@ -3283,10 +3312,10 @@ class MVHEVCExporter(QThread):
         codec = meta.get('audio_codec')
         A = 0 if not codec else int(plan.span_s * (1_200_000 if codec == 'alac' else 53_000))
         peak = 2 * B + 2 * A if mode == 'range-copy' else 3 * B + 2 * A
-        self._require_free(self._workdir, int(peak * 1.05), 'temporary working folder')
+        self._require_free(self._workdir, int(peak * 1.05), tr('temporary working folder'))
         dest_dir = os.path.dirname(os.path.abspath(self.out_path)) or '.'
         os.makedirs(dest_dir, exist_ok=True)
-        self._require_free(dest_dir, int((B + A) * 1.05), 'destination folder')
+        self._require_free(dest_dir, int((B + A) * 1.05), tr('destination folder'))
         logger.info('[EXPORT] range copy (%s): %d pictures, %.6f .. %.6f s, %d bytes',
                     mode, plan.pictures, plan.first_s, plan.last_s, plan.bytes)
         self.mode = mode
@@ -3340,12 +3369,12 @@ class MVHEVCExporter(QThread):
         """Why an HDR source cannot be re-encoded in HDR here, or None."""
         from sylc import nvenc_mvhevc as nv
         if self._src_meta and dv_without_base(self._src_meta):
-            return 'this Dolby Vision source has no HDR10 or HLG base layer'
+            return tr('this Dolby Vision source has no HDR10 or HLG base layer')
         if not nv.allowed():
-            return f're-encoding in HDR is turned off ({nv.ENV}=0)'
+            return tr('re-encoding in HDR is turned off ({setting}=0)', setting=nv.ENV)
         ok, why = nv.available()
-        return None if ok else (f'keeping HDR when re-encoding needs an NVIDIA GPU that '
-                                f'encodes two-view HEVC in 10 bits ({why})')
+        return None if ok else tr('keeping HDR when re-encoding needs an NVIDIA GPU that '
+                                  'encodes two-view HEVC in 10 bits ({why})', why=why)
 
     def _copy_fallback(self, reason, scope='range'):
         self.copy_fallback_reason = reason
@@ -3362,9 +3391,9 @@ class MVHEVCExporter(QThread):
             self._source_hdr()
             refusal = self._hdr_reencode_refusal()
             if refusal:
-                raise RuntimeError(f'direct copy of the range failed ({reason}) and this '
-                                   f'HDR source cannot be re-encoded in HDR here: '
-                                   f'{refusal}') from error
+                raise RuntimeError(tr('direct copy of the range failed ({reason}) and this '
+                                      'HDR source cannot be re-encoded in HDR here: {refusal}',
+                                      reason=reason, refusal=refusal)) from error
         # Anything else -- a refused cut, a check of the copied file (ours or
         # our decoder's), a tool that failed -- gives the range to the re-encode.
         self.mode = None

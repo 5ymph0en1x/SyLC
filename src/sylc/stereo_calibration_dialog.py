@@ -28,6 +28,7 @@ from .synth3d_stereo_comfort import (
     StereoComfortEnvelope,
     StereoDisplayGeometry,
 )
+from sylc.i18n import tr
 
 
 CALIBRATION_SCHEMA_VERSION = 1
@@ -145,24 +146,24 @@ class StereoCalibrationWizard(QWizard):
     def __init__(self, settings: Mapping, parent=None):
         super().__init__(parent)
         self.setObjectName("stereoCalibrationWizard")
-        self.setWindowTitle("Stereo Lab — Projection Room Calibration")
+        self.setWindowTitle(tr("Stereo Lab — Projection Room Calibration"))
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnStartPage, True)
-        self.setButtonText(QWizard.WizardButton.FinishButton, "Save calibration")
+        self.setButtonText(QWizard.WizardButton.FinishButton, tr("Save calibration"))
         self.setMinimumWidth(560)
 
         intro = QWizardPage(self)
-        intro.setTitle("Calibrate Stereo Lab for this room")
+        intro.setTitle(tr("Calibrate Stereo Lab for this room"))
         intro.setSubTitle(
-            "This one-time setup converts rendered pixel disparity into the "
-            "physical binocular demand at your viewing position.")
+            tr("This one-time setup converts rendered pixel disparity into the "
+            "physical binocular demand at your viewing position."))
         intro_layout = QVBoxLayout(intro)
         explanation = QLabel(
-            "Measure the illuminated image—not the wall or projector panel. "
+            tr("Measure the illuminated image—not the wall or projector panel. "
             "Stereo Lab will use these dimensions to preserve the intended 3D "
             "effect below the comfort knee and progressively limit only "
             "excessive disparity. You can reopen this assistant at any time "
-            "from the 2D→3D menu.", intro)
+            "from the 2D→3D menu."), intro)
         explanation.setWordWrap(True)
         explanation.setTextFormat(Qt.TextFormat.PlainText)
         intro_layout.addWidget(explanation)
@@ -171,8 +172,8 @@ class StereoCalibrationWizard(QWizard):
 
         values = editable_calibration_values(settings)
         room = QWizardPage(self)
-        room.setTitle("Projection room")
-        room.setSubTitle("Enter the geometry at the normal viewing position.")
+        room.setTitle(tr("Projection room"))
+        room.setSubTitle(tr("Enter the geometry at the normal viewing position."))
         room_layout = QVBoxLayout(room)
         form = QFormLayout()
 
@@ -189,23 +190,23 @@ class StereoCalibrationWizard(QWizard):
         self.horizontal_pixels.setObjectName("horizontalPixels")
         self.horizontal_pixels.setRange(640, 16384)
         self.horizontal_pixels.setSingleStep(128)
-        self.horizontal_pixels.setSuffix(" px")
+        self.horizontal_pixels.setSuffix(tr(" px"))
         self.horizontal_pixels.setValue(
             values["synth3d_comfort_horizontal_pixels"])
         self.ipd_mm = self._double_spin(
             "viewerIpdMillimetres", 45.0, 80.0, 1, " mm",
             values["synth3d_comfort_ipd_m"] * 1000.0)
         self.comfort_enabled = QCheckBox(
-            "Enable calibrated comfort correction", room)
+            tr("Enable calibrated comfort correction"), room)
         self.comfort_enabled.setObjectName("comfortCorrectionEnabled")
         self.comfort_enabled.setChecked(
             values["synth3d_comfort_enabled"])
 
-        form.addRow("Illuminated image width", self.screen_width)
-        form.addRow("Illuminated image height", self.screen_height)
-        form.addRow("Viewing distance", self.viewing_distance)
-        form.addRow("Horizontal resolution", self.horizontal_pixels)
-        form.addRow("Viewer IPD", self.ipd_mm)
+        form.addRow(tr("Illuminated image width"), self.screen_width)
+        form.addRow(tr("Illuminated image height"), self.screen_height)
+        form.addRow(tr("Viewing distance"), self.viewing_distance)
+        form.addRow(tr("Horizontal resolution"), self.horizontal_pixels)
+        form.addRow(tr("Viewer IPD"), self.ipd_mm)
         room_layout.addLayout(form)
         room_layout.addWidget(self.comfort_enabled)
 
@@ -253,15 +254,11 @@ class StereoCalibrationWizard(QWizard):
             profile = load_calibration_profile(
                 self.calibration_values(), environ={})
             envelope = profile.envelope
-            state = "enabled" if profile.enabled else "disabled"
+            state = tr("enabled") if profile.enabled else tr("disabled")
             self.summary.setText(
-                f"Comfort correction: {state}. Soft knee at "
-                f"{envelope.soft_pixels:.1f} px "
-                f"({envelope.soft_percent:.2f}% of image width); "
-                f"asymptotic limit {envelope.hard_pixels:.1f} px "
-                f"({envelope.hard_percent:.2f}%).")
+                tr("Comfort correction: {state}. Soft knee at {soft_pixels:.1f} px ({soft_percent:.2f}% of image width); asymptotic limit {hard_pixels:.1f} px ({hard_percent:.2f}%).", state=state, soft_pixels=envelope.soft_pixels, soft_percent=envelope.soft_percent, hard_pixels=envelope.hard_pixels, hard_percent=envelope.hard_percent))
         except (TypeError, ValueError, OverflowError):
-            self.summary.setText("The current geometry is not valid.")
+            self.summary.setText(tr("The current geometry is not valid."))
 
 
 __all__ = [

@@ -37,7 +37,10 @@
 #include "shared_depth_service.h"
 #include "stereo_lab.h"
 
+class SynthPair;
+
 struct Synth3DParams {
+    bool offline = false;
     bool  enabled = false;
     float strength_pct = 1.5f;    // max disparity, % of image width
     float convergence = 0.5f;     // 0..1 in normalized nearness
@@ -96,6 +99,10 @@ public:
     // anything, so that the driver has compiled them by the time the conversion
     // is switched on.  Safe at any time; a live session is left alone.
     bool prewarm(ID3D11Device* dev, std::string& err);
+    bool wait_for_pts(double pts, int timeout_ms) {
+        return depth_service_ && local_error_.empty() &&
+            depth_service_->wait_for_pts(pts, input_epoch_, timeout_ms);
+    }
     void set_params(const Synth3DParams& p);           // strength/convergence/view
     // Per displayed frame, under mtx. src[3] = Y/U/V SRVs of the SOURCE eye,
     // y_w/y_h = luma plane size, c_w/c_h = chroma. Returns false on failure
@@ -104,7 +111,12 @@ public:
                  ID3D11ShaderResourceView* const src[3],
                  uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h,
                  DXGI_FORMAT plane_fmt, float plane_scale,
-                 int matrix_sel, int transfer_sel, double video_time_ms);
+                 int matrix_sel, int transfer_sel, double video_time_ms,
+                 ID3D11ShaderResourceView* const lead[3] = nullptr,
+                 double lead_ms = -1.0, uint64_t batch = 0);
+    bool accepts_lead() const {
+        return !test_armed_ && depth_service_ && depth_service_->input_leader(client_id_);
+    }
     // One-frame temporal evidence for disocclusion reconstruction.  The three
     // future planes stay in source YUV space; flow is current->future in
     // inference-grid pixels and may be a coarser, normalized-UV-compatible
@@ -181,6 +193,11 @@ public:
     // (the pinned warp tests describe the single-picture warp); the player
     // turns them on.
     void set_contour_layers(bool on) { contour_layers_ = on; }
+    void set_relief(bool volume, bool window, bool fast) {
+        volume_ = volume;
+        floating_window_ = window;
+        fast_layers_ = fast;
+    }
     bool contour_layers() const { return contour_layers_; }
     static constexpr int kDepthLowDivisor = 16;
     static int prep_transfer_for(int display_transfer_sel, bool canonical);
@@ -210,13 +227,7 @@ public:
                           int source_width, int source_height,
                           std::vector<int16_t>&& mv_xy,
                           std::vector<uint8_t>&& valid);
-    // Post-cut/seek ease-out ramp duration in ms (default 300). Right after a
-    // confirmed cut or a consumed seek, process() scales cb.max_disp by
-    // t*(2-t) where t = clamp((now - last_snap)/ramp_ms, 0, 1), so the new
-    // shot starts flat and inflates instead of teleporting the stereo
-    // geometry in one frame. 0 disables the ramp (full disparity always).
-    // Debug-only setter (bound as synth3d_set_ramp_ms); never applied to the
-    // test-depth bypass path (golden/warp tests keep their full geometry).
+    // Explicit legacy ramp for A/B tests. Playback is map-driven by default.
     void set_ramp_ms(float ramp_ms);
     // Detach from the shared service (interactive disable; never blocks).
     void request_stop();
@@ -298,6 +309,8 @@ private:
     // PS_DepthPrep selector of each slot's pixels, and of the current frame.
     int                       stag_prep_transfer_[kRing] = {-1, -1, -1};
     int                       prep_transfer_ = -1;
+    float                     stag_aspect_[kRing]{};
+    float                     prep_aspect_ = 0;
     int                       stag_write_ = 0;
     uint64_t                  seq_ctr_ = 0;
 
@@ -329,8 +342,10 @@ private:
     CP<ID3D11Texture2D>          plateReadTex_;        // debug read_plate staging
     int     plate_read_ = 0;
     bool    plate_valid_ = false;      // false => clear both before next accum
+    uint64_t plate_history_ = 0;
     bool    map_refreshed_ = false;    // upload_depth uploaded a NEW map this call
     int64_t plate_snap_seen_ = -1;     // service snap stamp consumed by the purge
+    float   cut_gain_ = 1.f;
     double  plate_cut_seen_ms_ = -1.0; // absolute cut PTS consumed by this surface
 
     CP<ID3D11Texture2D>          matteTex_;            // arbitrary-grid RG8_UNORM, DYNAMIC
@@ -368,6 +383,7 @@ private:
     CP<ID3D11ShaderResourceView> provenanceSrv_[2];
     std::unique_ptr<StereoLab>   stereo_lab_;           // additive final pass
     bool                         lab_outputs_valid_ = false;
+    std::string                  shared_lab_status_;
     bool                         lab_resources_prepared_ = false;
     ID3D11ShaderResourceView*    out_srv_[kNumOut] = {nullptr, nullptr, nullptr,
                                                       nullptr, nullptr, nullptr};
@@ -403,6 +419,18 @@ private:
     std::shared_ptr<SharedDepthService> depth_service_;
     uint64_t              client_id_ = 0;
     uint64_t              depth_sequence_ = 0;
+    uint64_t              input_epoch_ = 0, batch_ = 0;
+    double                presented_ms_ = -1.0, capture_ms_ = -1.0;
+    double                map_snap_ms_ = -1.0;
+    float                 map_convergence_ = 0.5f;
+    float                 face_ms_ = 0, face_score_ = 0, face_z_ = 0;
+    int                   face_model_ = 0;
+    bool                  face_tracked_ = false;
+    float                 map_period_ms_ = 0.0f;
+    bool                  flat_copy_ = false;
+    std::shared_ptr<SynthPair> pair_;
+    const char* pair_mode_ = "local";
+    uint64_t shared_reads_ = 0;
     bool                  gpu_ownership_active_ = false;
     // Media PTS of the source observation behind the CURRENTLY UPLOADED map
     // (-1 = none/untimed): this surface's side of the cross-shot state test.
@@ -412,6 +440,8 @@ private:
     float                 depth_edge_speed_ = -1.0f;
     bool                  safety_valve_local_ = false;
     bool                  contour_layers_ = false;
+    bool volume_ = false, floating_window_ = false, fast_layers_ = true;
+    float transport_steps_ = 0.0f;
     CP<ID3D11Texture2D>   depthLowTex_;            // grid/16 R16_UNORM
     CP<ID3D11ShaderResourceView> depthLowSrv_;
     int                   depth_low_w_ = 0, depth_low_h_ = 0;
@@ -419,7 +449,7 @@ private:
     bool upload_depth_low(ID3D11DeviceContext* ctx, const uint16_t* data,
                           size_t channels, std::string& err);
     bool                  service_attached_ = false;
-    float                 ramp_ms_ = 300.f;          // post-cut/seek ease-out duration
+    float                 ramp_ms_ = 0.f;            // opt-in debug ramp
     std::string           local_error_;              // GPU/resource failure for status/UI
 
     Synth3DParams params_;                             // Impl::mtx-guarded (renderer side)

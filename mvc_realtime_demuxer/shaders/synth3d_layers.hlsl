@@ -54,6 +54,10 @@ cbuffer LayersCB : register(b1) {
     float guide_eps;     // c3.x  guided-filter regularization
     float far_free;      // c3.y  1 = the two layers share a soft edge's mix
                          //       (split_layers); 0 = first port's layers
+    float transport_steps;
+    float volume_gain;
+    float floating_window;
+    float fast_layers;
     float2 layers_reserved;
 };
 
@@ -80,8 +84,32 @@ float4 PS_LayersBase(VSOut i) : SV_Target {
     }
     yuv = saturate(yuv * (0.25 * plane_scale));
     float2 c = float2(i.uv.x, clamp(i.uv.y, v_lo, v_hi));
-    float n = effective_nearness(Geometry.SampleLevel(
-        linSmp, saturate(source_to_depth_uv(c)), 0));
+    float2 g = saturate(source_to_depth_uv(c));
+    float2 geo = Geometry.SampleLevel(linSmp, g, 0);
+    [branch] if (transport_steps > 0.0) {
+        float3 motion = Transport.SampleLevel(linSmp, g, 0).xyz;
+        float2 delta = (motion.xy - 0.5) * 128.0 * depth_texel * transport_steps;
+        float2 old = g - delta;
+        float3 check = Transport.SampleLevel(linSmp, saturate(old), 0).xyz;
+        float2 prior = Geometry.SampleLevel(linSmp, saturate(old), 0);
+        // Reject inconsistent vectors, occlusions and off-image transport.
+        float trust = smoothstep(0.65, 0.95, min(motion.z, check.z)) *
+                      smoothstep(0.45, 0.85, min(geo.y, prior.y)) *
+                      (1.0 - smoothstep(1.0, 3.0, 128.0 * length(motion.xy - check.xy)));
+        if (all(old == saturate(old)) && length(delta) < 0.08)
+            geo.x = lerp(geo.x, prior.x, trust);
+    }
+    float n = effective_nearness(geo);
+    // Boost low-contrast curvature only. Do not amplify a silhouette or
+    // alter the sign of a disparity at the convergence plane.
+    [branch] if (volume_gain > 0.0) {
+        float base = GeometryLow.SampleLevel(linSmp, g, 0);
+        float residual = n - base;
+        float gate = smoothstep(0.70, 0.95, geo.y) *
+                     (1.0 - smoothstep(0.035, 0.085, abs(residual)));
+        float limit = min(0.008, 0.25 * abs(n - convergence));
+        n = saturate(n + clamp(residual * volume_gain * gate, -limit, limit));
+    }
     return float4(yuv.x, n, yuv.y, yuv.z);
 }
 
@@ -155,15 +183,38 @@ float4 PS_LayersSpanV(VSOut i) : SV_Target {
 
 // ---- NearH / NearV: every texel's nearest step (separable, exact) ---------
 // LayA = SpanV. xyzw = |dx| to the nearest step of the row (1e4 = none),
-// then that step's level, height and strength.
+// then its level, height and the confidence in extending its layers.
 float4 PS_LayersNearH(VSOut i) : SV_Target {
     int2 p = int2(i.pos.xy);
+    // The inverse warp iterates x = destination - shift(x). If the
+    // horizontal shift changes by a texel per texel, that iteration can
+    // alternate between the two sides. A weak shoulder then stamps a
+    // second contour on the revealed background. Estimate this risk on
+    // the aligned grid for both eyes before any local safety correction.
+    // The gradient uses adjacent samples already fetched by this pass.
+    float support = 0.0;
+    float shift_scale = 0.5 * abs(max_disp) * low_size.x;
+    float prev_shift = 0.0;
+    float prev_strength = 0.0;
     float4 best = float4(1e4, 0.0, 1.0, 0.0);
     [loop] for (int dx = -zone_r; dx <= zone_r; ++dx) {
         float4 t = LayA.Load(int3(low_clamp(p + int2(dx, 0)), 0));
         float d = abs((float)dx);
         if (t.z > 0.0 && d < best.x) best = float4(d, t.x, t.y, t.z);
+        float shift = shift_scale * comfortable_depth_offset(t.w);
+        if (dx > -zone_r) {
+            float gradient = abs(shift - prev_shift);
+            float edge_support = smoothstep(0.55, 1.0, gradient) * max(prev_strength, t.z);
+            float midpoint = abs((float)dx - 0.5);
+            float falloff = smoothstep(0.40 * zone_radius, 0.80 * zone_radius, midpoint);
+            support = max(support, edge_support * (1.0 - falloff));
+        }
+        prev_shift = shift;
+        prev_strength = t.z;
     }
+    // Retain the nearest step's position, level and height. Extend its
+    // layer separation only, never the source colours or the matte.
+    best.w = max(best.w, support);
     return best;
 }
 
@@ -401,6 +452,7 @@ struct Split {
     float alpha;      // cover of the near layer
     float3 near_c;    // near layer's colour (plane units)
     float3 far_c;     // far layer's colour (plane units)
+    float4 background; // normalized far reference and its coverage
 };
 
 Split split_layers(float2 uv, LayerPoint lp, float3 picture) {
@@ -408,10 +460,12 @@ Split split_layers(float2 uv, LayerPoint lp, float3 picture) {
     s.alpha = 1.0;
     s.near_c = picture;
     s.far_c = picture;
+    s.background = 0.0;
     if (lp.dist >= zone_radius) return s;
     s.alpha = lp.side >= 0.5 ? 1.0 : 0.0;
     float4 near_ref = ref_colour(LayD, uv);
     float4 far_ref = ref_colour(LayE, uv);
+    s.background = far_ref;
     float3 pic = saturate(picture * plane_scale);
     float3 far_bg = lerp(pic, far_ref.xyz, smoothstep(0.02, 1.0, far_ref.w));
     float tail_reach = min(4.0, 0.75 * zone_radius);
@@ -454,18 +508,45 @@ Split split_layers(float2 uv, LayerPoint lp, float3 picture) {
 }
 
 float3 layer_eye(float2 uvd, float eyeSign) {
+    float3 original = source_yuv(uvd);
+    if (!in_active_content(uvd)) return original;
+    [branch] if (floating_window > 0.5) {
+        // A crossed virtual aperture: left edge in L, right edge in R.
+        // Fixed within the shot, independent of edge noise and mask cadence.
+        float width = project_comfort_disparity(
+            max_disp * comfortable_depth_offset(1.0));
+        float distance_x = eyeSign > 0.0 ? uvd.x : 1.0 - uvd.x;
+        if (distance_x < width) {
+            float3 black = plane_scale > 1.5 ?
+                float3(64, 512, 512) / 1023.0 : float3(16, 128, 128) / 255.0;
+            return black / plane_scale;
+        }
+    }
+
+    // Until the two solutions meet a split they follow exactly the same
+    // trajectory. Test every iteration (including bilinear taps), not just
+    // the destination. A single divergence requires the complete far solve.
     float xn = uvd.x, xf = uvd.x;
+    bool same = fast_layers > 0.5;
     [unroll] for (int k = 0; k < 4; ++k) {
-        float2 un = float2(saturate(xn), uvd.y);
-        float2 uf = float2(saturate(xf), uvd.y);
-        xn = uvd.x - eyeSign * 0.5 *
-             disp_for_nearness(un, layer_point(un).near_d);
-        xf = uvd.x - eyeSign * 0.5 *
-             disp_for_nearness(uf, layer_point(uf).far_d);
+        float2 q = float2(saturate(xn), uvd.y);
+        LayerPoint lp = layer_point(q);
+        same = same && lp.near_d == lp.far_d;
+        xn = uvd.x - eyeSign * 0.5 * disp_for_nearness(q, lp.near_d);
     }
     float2 un = float2(saturate(xn), uvd.y);
+    LayerPoint at_near = layer_point(un);
+    [branch] if (same && at_near.dist >= zone_radius) return source_yuv(un);
+    [branch] if (same) {
+        xf = xn;
+    } else {
+        [unroll] for (int j = 0; j < 4; ++j) {
+            float2 q = float2(saturate(xf), uvd.y);
+            xf = uvd.x - eyeSign * 0.5 * disp_for_nearness(q, layer_point(q).far_d);
+        }
+    }
     float2 uf = float2(saturate(xf), uvd.y);
-    float3 eye;
+    float3 eye = 0.0;
     if (far_free < 0.5) {
         float4 near_part = near_layer_v1(un, layer_point(un), source_yuv(un));
         float3 far_part = far_layer_v1(uf, layer_point(uf), source_yuv(uf));
@@ -473,11 +554,50 @@ float3 layer_eye(float2 uvd, float eyeSign) {
     } else {
         Split near_part = split_layers(un, layer_point(un), source_yuv(un));
         Split far_part = split_layers(uf, layer_point(uf), source_yuv(uf));
+        // Only a newly exposed part of the far layer may use memory.
+        // The near layer, soft matte and already visible background are fixed.
+        float reveal = (1.0 - near_part.alpha) * far_part.alpha *
+                       smoothstep(0.25, 1.0, abs(un.x - uf.x) / inv_w);
+        // Subsampled chroma and luma do not cover the same foreground
+        // fraction. When the old silhouette is uncovered, use the far
+        // chroma only if the visible background agrees with its reference.
+        // Memory and future samples, when validated, still take priority.
+        float3 bg = far_part.background.xyz;
+        float3 delta = near_part.far_c * plane_scale - bg;
+        float flat = 1.0 - smoothstep(0.015, 0.045, length(delta));
+        float clean = smoothstep(0.02, 0.20, reveal) * flat *
+                      smoothstep(0.25, 0.95, far_part.background.w);
+        far_part.far_c.yz = lerp(far_part.far_c.yz, bg.yz / plane_scale, clean);
+        [branch] if (reveal > 0.001 && (temporal_fill != 0 || lookahead_fill != 0)) {
+            float dir = un.x < uf.x ? -1.0 : 1.0;
+            float2 donor = saturate(float2(un.x + dir * 2.0 * inv_w, uf.y));
+            float3 spatial = far_part.far_c;
+            float3 recovered = spatial;
+            // Do not validate against a donor on the wrong side of a step.
+            float donor_d = Geometry.SampleLevel(linSmp, source_to_depth_uv(donor), 0).r;
+            float far_d = layer_point(uf).far_d;
+            float matches = 1.0 - smoothstep(0.035, 0.10, abs(donor_d - far_d));
+            [branch] if (temporal_fill != 0 && matches > 0.0) {
+                float4 remembered;
+                float trust = validated_plate_trust(uf, donor, dir, remembered);
+                // The three far-side taps already validate both colour and
+                // contrast. A second veto against the spatial blur would
+                // discard the very texture (e.g. stripes) memory restores.
+                recovered = lerp(spatial, remembered.xyz, trust);
+            }
+            [branch] if (lookahead_fill != 0 && matches > 0.0) {
+                WarpInfo w = (WarpInfo)0;
+                w.fill = reveal;
+                w.background_uv = donor;
+                w.destination_uv = uf;
+                float4 future = lookahead_candidate(w, spatial);
+                recovered = lerp(recovered, future.xyz, future.w);
+            }
+            far_part.far_c = lerp(spatial, recovered, reveal * matches);
+        }
         eye = lerp(far_part.far_c, near_part.near_c, near_part.alpha);
     }
-    // An encoded matte stays at the screen plane, untouched.
-    float3 untouched = source_yuv(uvd);
-    return in_active_content(uvd) ? eye : untouched;
+    return eye;
 }
 
 Eyes2 PS_LayersLuma(VSOut i) {

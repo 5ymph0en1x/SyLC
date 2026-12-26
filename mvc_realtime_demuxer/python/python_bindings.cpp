@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 #include <vector>
 #include "mvc_demuxer.h"
 #include "mvc_matroska_demuxer.h"
@@ -16,14 +17,17 @@
 #include "mvc_decoder.h"
 #include "frame_ring_buffer.h"
 #include "native_renderer.h"   // gated internally on SYLC_NATIVE_RENDERER
+#include "../shutter/shutter_screen.h"
 #include "depth_engine.h"      // DepthEngine itself is unguarded, but its .cpp is only
                                 // compiled under BUILD_NATIVE_RENDERER (see CMakeLists.txt);
                                 // usage below stays inside #ifdef SYLC_NATIVE_RENDERER
+#include "face_relief.h"
 #include "depth_stabilizer.h"  // same gating as depth_engine.h above
 #include "synth3d_temporal_filter.h"
 #include "cut_gate.h"          // header-only; same gating as depth_engine.h above
 #include "shared_depth_service.h"  // synth3d_flow::estimate_flow test surface
 #ifdef SYLC_NATIVE_RENDERER
+#include "../shutter/eye_light.h"
 #include "stereo_lab.h"
 #ifdef SYLC_NVOF_CUDA
 #include "nvof_flow.h"
@@ -158,9 +162,15 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
         .def_readwrite("trackCount", &MVCDemuxer::VideoInfo::trackCount);
 
     // Expose MVCDemuxer
+    // RULE for every demuxer below: a call that reads the file releases the GIL. A cold
+    // Blu-ray takes up to 40 s to open; holding the lock froze the whole player meanwhile,
+    // and Windows closed it (2026-12-19). The demuxers belong to the thread that reads them;
+    // what another thread may call during a read (request_abort, the subtitle choice, the
+    // stream tap) is made for it on the C++ side.
     py::class_<MVCDemuxer>(m, "MVCDemuxer")
         .def(py::init<>())
         .def("open", &MVCDemuxer::open,
+             py::call_guard<py::gil_scoped_release>(),
              "Open an MKV file for demuxing",
              py::arg("file_path"))
         .def("close", &MVCDemuxer::close,
@@ -351,6 +361,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
     py::class_<MVCMatroskaDemuxer>(m, "MVCMatroskaDemuxer")
         .def(py::init<>())
         .def("open", &MVCMatroskaDemuxer::open,
+             py::call_guard<py::gil_scoped_release>(),
              "Open an MKV file with full Matroska parsing",
              py::arg("file_path"))
         .def("close", &MVCMatroskaDemuxer::close,
@@ -369,6 +380,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("duration_ms"),
              "Provide external duration hint in milliseconds when container lacks Duration")
         .def("rewind_after_failed_seek_ms", &MVCMatroskaDemuxer::rewind_after_failed_seek_ms,
+             py::call_guard<py::gil_scoped_release>(),
              py::arg("timestamp_ms"), py::arg("backoff_ms") = 5000,
              "Rewind slightly after a failed seek to recover an IDR frame")
         .def("read_next_frame_pair",
@@ -415,6 +427,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("ring_buffer"),
              "Demux next frame pair into a native ring buffer (zero-copy)")
         .def("seek", &MVCMatroskaDemuxer::seek,
+             py::call_guard<py::gil_scoped_release>(),
              "Seek to timestamp in milliseconds",
              py::arg("timestamp_ms"))
         .def("getLastCueTimestamp", &MVCMatroskaDemuxer::getLastCueTimestamp,
@@ -422,6 +435,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
         .def("getCuesTimestamps", &MVCMatroskaDemuxer::getCuesTimestamps,
              "V8 SEEK OPTIMIZATION: Get all keyframe timestamps from Cues index (sorted list in ms)")
         .def("seekToCue", &MVCMatroskaDemuxer::seekToCue,
+             py::call_guard<py::gil_scoped_release>(),
              py::arg("cue_timestamp_ms"),
              "V8 SEEK OPTIMIZATION: Seek directly to a known Cue timestamp (faster than seek())")
         // ========== SUBTITLE STREAMING METHODS ==========
@@ -478,6 +492,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
     py::class_<MVCM2TSDemuxer>(m, "MVCM2TSDemuxer")
         .def(py::init<>())
         .def("open", &MVCM2TSDemuxer::open,
+             py::call_guard<py::gil_scoped_release>(),
              "Open an M2TS or TS file (Blu-ray 3D)",
              py::arg("file_path"))
         .def("close", &MVCM2TSDemuxer::close,
@@ -540,6 +555,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("ring_buffer"),
              "Demux next frame pair into a native ring buffer (zero-copy)")
         .def("seek", &MVCM2TSDemuxer::seek,
+             py::call_guard<py::gil_scoped_release>(),
              "Seek to a nearby clean IDR for a normalized timestamp",
              py::arg("timestamp_ms"))
         .def("set_external_duration_ms",
@@ -560,12 +576,15 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
     py::class_<SSIFParser>(m, "SSIFParser")
         .def(py::init<>())
         .def("parse", &SSIFParser::parse,
+             py::call_guard<py::gil_scoped_release>(),
              "Parse an SSIF file",
              py::arg("ssif_path"))
         .def_static("detect_ssif_path", &SSIFParser::detectSSIFPath,
+             py::call_guard<py::gil_scoped_release>(),
              "Auto-detect SSIF path from M2TS path",
              py::arg("m2ts_path"))
         .def_static("has_ssif", &SSIFParser::hasSSIF,
+             py::call_guard<py::gil_scoped_release>(),
              "Check if SSIF file exists for given M2TS",
              py::arg("m2ts_path"));
 
@@ -583,6 +602,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
     py::class_<MVCSSIFDemuxer>(m, "MVCSSIFDemuxer")
         .def(py::init<>())
         .def("open", &MVCSSIFDemuxer::open,
+             py::call_guard<py::gil_scoped_release>(),
              "Open an SSIF file or M2TS file (auto-detects SSIF)",
              py::arg("file_path"))
         .def("open_dual", &MVCSSIFDemuxer::openDual,
@@ -656,6 +676,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("ring_buffer"),
              "Demux next SSIF frame pair into a native ring buffer (zero-copy)")
         .def("seek", &MVCSSIFDemuxer::seek,
+             py::call_guard<py::gil_scoped_release>(),
              "Seek to timestamp in milliseconds",
              py::arg("timestamp_ms"))
         .def("set_external_duration_ms", &MVCSSIFDemuxer::setExternalDurationMs,
@@ -900,6 +921,73 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              "Create the flip-model swapchain on an existing HWND (int). "
              "hdr=False -> 8-bit SDR (G22/gamma, no EOTF; matches Qt on an SDR display); "
              "hdr=True -> FP16 scRGB linear (needs in-shader EOTF + SDR-white scaling).")
+        .def("initialize_shutter",
+             [](sylc::NativeRenderer& r, uint64_t hwnd, uint32_t width, uint32_t height,
+                const std::wstring& device, double hz, int refreshes, int beats, double picture_ms,
+                double offset_ms, double lit, double scan, bool swap_eyes,
+                const std::wstring& leap_program, bool use_leap, bool hdr, int ahead, bool by_opening) {
+                 sylc::ShutterPlan plan;
+                 plan.hwnd = hwnd; plan.width = width; plan.height = height;
+                 plan.device = device; plan.screen_hz = hz;
+                 plan.refreshes = refreshes; plan.beats = beats; plan.picture_ms = picture_ms;
+                 plan.offset_ms = offset_ms; plan.lit = lit; plan.scan = scan; plan.swap_eyes = swap_eyes;
+                 plan.leap_program = leap_program; plan.use_leap = use_leap; plan.hdr = hdr; plan.ahead = ahead;
+                 plan.by_opening = by_opening;
+                 py::gil_scoped_release release;
+                 return r.initialize_shutter(plan);
+             },
+             py::arg("hwnd"), py::arg("width"), py::arg("height"), py::arg("device"), py::arg("hz"),
+             py::arg("refreshes"), py::arg("beats"), py::arg("picture_ms"), py::arg("offset_ms"),
+             py::arg("lit"), py::arg("scan"), py::arg("swap_eyes"), py::arg("leap_program") = std::wstring(),
+             py::arg("use_leap") = true, py::arg("hdr") = false, py::arg("ahead") = 4,
+             py::arg("by_opening") = false,
+             "In place of initialize(): both eyes shown in turn on a fast screen for shutter glasses, "
+             "which a Leap Motion beats. present() then queues a pair of eyes and never waits. "
+             "hdr=True: FP16 scRGB, as initialize(); fails when the screen does not take it.")
+        .def("set_shutter_due", &sylc::NativeRenderer::set_shutter_due, py::arg("pts_ms"), py::arg("in_ms"),
+             "For the next present() only: the picture's place in the film, and in how many ms its "
+             "sound is heard. Without it the pair is shown at once.")
+        .def("set_shutter", &sylc::NativeRenderer::set_shutter, py::arg("offset_ms"), py::arg("lit"),
+             py::arg("scan"), py::arg("swap_eyes"))
+        .def("shutter_forget", &sylc::NativeRenderer::shutter_forget,
+             "A seek: the pairs that wait belong to the moment that was left.")
+        .def("shutter_suspend", &sylc::NativeRenderer::shutter_suspend,
+             "The window is hidden: nothing is presented and the glasses are let go until the next present().")
+        .def("shutter_stats",
+             [](sylc::NativeRenderer& r) {
+                 sylc::ShutterTold t;
+                 { py::gil_scoped_release release; t = r.shutter_told(); }
+                 py::dict d;
+                 d["hdr"] = t.hdr;
+                 d["relief"] = t.relief; d["failed"] = t.failed; d["failure"] = t.failure;
+                 d["row_short"] = t.row_short; d["variable_refresh"] = t.variable_refresh;
+                 d["screen_hz"] = t.screen_hz; d["beats_hz"] = t.beats_hz; d["lit"] = t.lit;
+                 d["pictures"] = t.pictures; d["hitches"] = t.hitches;
+                 d["on_time"] = t.on_time; d["off_time"] = t.off_time;
+                 d["pairs"] = t.pairs; d["late"] = t.late; d["skipped"] = t.skipped; d["refused"] = t.refused;
+                 d["longer"] = t.longer; d["shorter"] = t.shorter;
+                 d["by_opening"] = t.by_opening; d["on_grid"] = t.on_grid; d["away_ms"] = t.away_ms;
+                 d["slips"] = t.slips;
+                 py::list slipped;
+                 for (const sylc::ShutterSlip& s : t.slipped)
+                     slipped.append(py::make_tuple(s.ago_ms, s.refreshes, s.woke_ms, s.card_behind));
+                 d["slipped"] = slipped;
+                 d["stale"] = t.stale; d["screen_restarts"] = t.screen_restarts;
+                 d["lag"] = t.lag; d["way"] = t.way; d["gpu_priority"] = t.gpu_priority;
+                 d["leap"] = t.leap; d["orders"] = t.orders; d["orders_skipped"] = t.orders_skipped;
+                 return d;
+             },
+             "How the shutter output goes; also watches for a variable refresh rate (row_short).")
+        .def("render_readback_eye",
+             [](sylc::NativeRenderer& r, int eye) {
+                 std::vector<uint8_t> out; uint32_t w = 0, h = 0; std::string err;
+                 bool ok;
+                 { py::gil_scoped_release release; ok = r.render_readback_eye(eye, out, w, h, err); }
+                 if (!ok) throw std::runtime_error("render_readback_eye: " + err);
+                 py::array_t<uint8_t> a({py::ssize_t(h), py::ssize_t(w), py::ssize_t(4)});
+                 std::memcpy(a.mutable_data(), out.data(), out.size());
+                 return a;
+             }, py::arg("eye"), "Tests: what stereo_mode 4 draws for one eye (0 left, 1 right).")
         .def("resize", &sylc::NativeRenderer::resize,
              py::arg("width"), py::arg("height"),
              py::call_guard<py::gil_scoped_release>(),
@@ -987,6 +1075,36 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
         .def("set_range_mode", &sylc::NativeRenderer::set_range_mode, py::arg("mode"),
              "0: luma and chroma expanded from video range as the standard says, for every "
              "source; 1: the former decoding of SDR pictures (chroma not expanded).")
+        .def("synth3d_set_relief", &sylc::NativeRenderer::synth3d_set_relief,
+             py::arg("volume"), py::arg("window"), py::arg("fast") = true)
+        .def("synth3d_batch", &sylc::NativeRenderer::synth3d_batch)
+        .def("synth3d_export_mode", &sylc::NativeRenderer::synth3d_export_mode)
+        .def("synth3d_wait", &sylc::NativeRenderer::synth3d_wait,
+             py::call_guard<py::gil_scoped_release>())
+        .def("synth3d_reuse", &sylc::NativeRenderer::synth3d_reuse)
+        .def("synth3d_lead", [](sylc::NativeRenderer& r, py::array y,
+                                py::array u, py::array v, double pts, uint64_t token) {
+            // AVFrame/ctypes can supply an equivalent, non-interned dtype.
+            // Compare NumPy's representation including byte order.
+            const bool wide = y.dtype().equal(py::dtype::of<uint16_t>());
+            if (!wide && !y.dtype().equal(py::dtype::of<uint8_t>())) return false;
+            const uint8_t* planes[3];
+            uint32_t strides[3];
+            int i = 0;
+            for (const auto& a : {y, u, v}) {
+                if (a.ndim() != 2 || !a.dtype().equal(y.dtype()) ||
+                    a.shape(0) <= 0 || a.shape(1) <= 0 ||
+                    a.shape(0) > 16384 || a.shape(1) > 16384 ||
+                    a.strides(1) != a.itemsize() || a.strides(0) > UINT32_MAX ||
+                    a.strides(0) < a.shape(1) * a.itemsize()) return false;
+                planes[i] = static_cast<const uint8_t*>(a.data());
+                strides[i++] = static_cast<uint32_t>(a.strides(0));
+            }
+            if (u.shape(0) != v.shape(0) || u.shape(1) != v.shape(1)) return false;
+            py::gil_scoped_release release;
+            return r.synth3d_lead(planes, strides, uint32_t(y.shape(1)),
+                uint32_t(y.shape(0)), uint32_t(u.shape(1)), uint32_t(u.shape(0)), wide, pts, token);
+        }, py::arg("y"), py::arg("u"), py::arg("v"), py::arg("pts"), py::arg("token") = 0)
         .def("set_video_time_ms", &sylc::NativeRenderer::set_video_time_ms,
              py::arg("video_time_ms"),
              "Attach the exact media PTS (milliseconds) to the planes uploaded "
@@ -1011,7 +1129,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                      // which the old c_style cast silently deep-copied every frame.
                      if (py::isinstance<py::array>(planes[i])) {
                          auto a = planes[i].cast<py::array>();
-                         if (a.ndim() == 2 && a.dtype().is(py::dtype::of<uint8_t>())
+                         if (a.ndim() == 2 && a.dtype().equal(py::dtype::of<uint8_t>())
                                  && a.strides(1) == 1
                                  && a.strides(0) >= a.shape(1)) {
                              const uint32_t h = static_cast<uint32_t>(a.shape(0));
@@ -1057,7 +1175,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                      // upload_plane16 honors the (byte) row stride.
                      if (py::isinstance<py::array>(planes[i])) {
                          auto a = planes[i].cast<py::array>();
-                         if (a.ndim() == 2 && a.dtype().is(py::dtype::of<uint16_t>())
+                         if (a.ndim() == 2 && a.dtype().equal(py::dtype::of<uint16_t>())
                                  && a.strides(1) == static_cast<py::ssize_t>(sizeof(uint16_t))
                                  && a.strides(0) >= a.shape(1) * static_cast<py::ssize_t>(sizeof(uint16_t))) {
                              const uint32_t h = static_cast<uint32_t>(a.shape(0));
@@ -1111,6 +1229,24 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                  return r.upload_hud(a.data(), w, h, stride);
              },
              py::arg("rgba"), "Upload an HxWx4 uint8 RGBA playback HUD.")
+        .def("set_hud_with_preview",
+             [](sylc::NativeRenderer& r,
+                py::array_t<uint8_t, py::array::c_style> a, uint32_t x, uint32_t y,
+                py::array_t<uint16_t, py::array::c_style> luma,
+                py::array_t<uint16_t, py::array::c_style> u,
+                py::array_t<uint16_t, py::array::c_style> v) {
+                 if (a.ndim() != 3 || a.shape(2) != 4 || luma.ndim() != 2 ||
+                     u.ndim() != 2 || v.ndim() != 2 || !luma.size() ||
+                     luma.shape(0) != 2*u.shape(0) || luma.shape(1) != 2*u.shape(1) ||
+                     u.shape(0) != v.shape(0) || u.shape(1) != v.shape(1))
+                     throw py::value_error("Expected an RGBA HUD and 4:2:0 preview planes");
+                 sylc::NativeRenderer::HudPreview p{
+                     {luma.data(), u.data(), v.data()}, x, y,
+                     uint32_t(luma.shape(1)), uint32_t(luma.shape(0))};
+                 return r.upload_hud(a.data(), uint32_t(a.shape(1)), uint32_t(a.shape(0)),
+                                     uint32_t(a.strides(0)), &p);
+             },
+             "Upload an RGBA HUD and a 10-bit YUV thumbnail at pixel (x,y).")
         .def("clear_frame", &sylc::NativeRenderer::clear_frame,
              "Forget the current frame (present() falls back to black).")
         .def("pause", &sylc::NativeRenderer::pause,
@@ -1227,10 +1363,10 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                      throw std::runtime_error(
                          "lookahead YUV and flow channels must be 2-D arrays");
                  }
-                 const bool is8 = y.dtype().is(py::dtype::of<uint8_t>());
-                 const bool is16 = y.dtype().is(py::dtype::of<uint16_t>());
-                 if ((!is8 && !is16) || !u.dtype().is(y.dtype()) ||
-                     !v.dtype().is(y.dtype())) {
+                 const bool is8 = y.dtype().equal(py::dtype::of<uint8_t>());
+                 const bool is16 = y.dtype().equal(py::dtype::of<uint16_t>());
+                 if ((!is8 && !is16) || !u.dtype().equal(y.dtype()) ||
+                     !v.dtype().equal(y.dtype())) {
                      throw std::runtime_error(
                          "lookahead Y/U/V must share uint8 or uint16 dtype");
                  }
@@ -1307,7 +1443,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
         .def("synth3d_set_ramp_ms", &sylc::NativeRenderer::synth3d_set_ramp_ms,
              py::arg("ramp_ms"), py::call_guard<py::gil_scoped_release>(),
              "Debug: override the post-cut/seek ease-out ramp duration in ms "
-             "(default 300). 0 disables the ramp (full disparity always applied). "
+             "(default 0). A positive duration overrides late-cut recovery. "
              "No-op when synth3d has never been enabled.")
         .def("synth3d_set_test_depth",
              [](sylc::NativeRenderer& r, py::object depth) {
@@ -1855,10 +1991,19 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
     // before any renderer/warp work exists. The CPU-side preprocessing (nearest
     // resize + ImageNet normalization, HWC->CHW) mirrors what Task 4's real
     // pipeline will eventually do on the GPU.
+    m.def("_shutter_light_test",
+          [](bool hdr, float value, double lit, double first, double per_row, int rows) {
+              sj3d::Strip strip;
+              strip.top = 0, strip.bottom = rows, strip.first = first, strip.per_row = per_row;
+              py::gil_scoped_release release;
+              return sj3d::rows_of_light(hdr, value, strip, lit, rows);
+          },
+          py::arg("hdr"), py::arg("value"), py::arg("lit"), py::arg("first"), py::arg("per_row"), py::arg("rows"),
+          "Test only: the light each row of an even eye is given by the shutter output.");
     m.def("depth_infer_test",
           [](const std::wstring& model, const std::wstring& ort_dir,
              py::array_t<uint8_t, py::array::c_style | py::array::forcecast> rgb,
-              int side, int grid_width, int grid_height) {
+              int side, int grid_width, int grid_height, bool return_provider) -> py::object {
               if (rgb.ndim() != 3 || rgb.shape(2) != 3)
                   throw std::runtime_error("rgb must be HxWx3 uint8");
               if (side <= 0)
@@ -1906,12 +2051,17 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                   if (!eng.infer(model_input.data(), out.mutable_data(), err))
                       throw std::runtime_error("infer: " + err);
               }
+              // Report the provider of this very session. A correct map can
+              // also come from the CPU fallback when TensorRT fails to load.
+              if (return_provider) return py::make_tuple(out, std::string(eng.provider()));
               return out;
           },
           py::arg("model_path"), py::arg("ort_dir"), py::arg("rgb"),
           py::arg("side") = kDefaultDepthSide,
           py::arg("grid_width") = 0, py::arg("grid_height") = 0,
+          py::arg("return_provider") = false,
           "Test-only: uint8 HxWx3 RGB -> side x side float32 depth map via DepthEngine "
+          "or (map, provider) when return_provider=True. "
           "(ORT provider ladder TensorRT/DirectML/CPU). CPU-side resize+normalize. "
           "side must match the grid the model was exported for (756 default, 518 for "
           "the faster presets); a fixed-shape mismatch fails init with a named error.");
@@ -2209,6 +2359,9 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
           "steady-clock age; the NONE sentinel (-1e9) passes through "
           "undecayed.");
 
+    m.def("_synth3d_choose_pts", [](const std::vector<double>& pts, double target) {
+        return SharedDepthService::choose_pts(pts.data(), int(pts.size()), target);
+    });
     m.def("_synth3d_shot_gate_test",
           [](double map_video_ms, double presented_video_ms,
              double cut_pts_ms) {
@@ -2223,16 +2376,60 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
           "presented, with the +-4 ms media-clock jitter tolerance). Any "
           "negative/invalid clock never gates.");
 
+    // Deterministic regression surface. No model or image fixture required.
+    m.def("_synth3d_face_relief_test",
+          [](py::array_t<float, py::array::c_style | py::array::forcecast> nose,
+             py::array_t<double, py::array::c_style | py::array::forcecast> pts,
+             py::array_t<bool, py::array::c_style | py::array::forcecast> resets,
+             float score, float occluder) {
+              if (nose.ndim()!=1 || pts.ndim()!=1 || resets.ndim()!=1 ||
+                  nose.size()!=pts.size() || nose.size()!=resets.size())
+                  throw py::value_error("expected three matching vectors");
+              FaceRelief f;
+              py::list frames;
+              for (py::ssize_t t = 0; t < nose.size(); ++t) {
+                  FaceRelief::Observation o;
+                  for (auto& p : o.points) p = {40.f,40.f,0.f};
+                  // A fan of triangles around vertex 1, anchored at z=0.
+                  o.cx = o.cy = o.size = 32.f;
+                  o.roi.side = 48.f;
+                  o.score = score;
+                  if (std::isfinite(nose.data()[t])) {
+                      o.points[1] = {32.5f,32.5f,nose.data()[t]};
+                      o.points[19] = {46.f,32.f,0.f};
+                      o.points[274] = {32.f,46.f,0.f};
+                  } else o.size = 0;
+                  std::vector<uint16_t> depth(64*64,39321);
+                  if (occluder >= 0 && occluder <= 1)
+                      depth[32*64+32] = uint16_t(occluder*65535.f+.5f);
+                  const auto r = f.apply(o,depth,64,64,pts.data()[t],resets.data()[t],.25f);
+                  frames.append(py::make_tuple(depth[32*64+32]/65535.f,
+                      depth[0]/65535.f,r.convergence,r.tracked));
+              }
+              return frames;
+          }, py::arg("nose"), py::arg("pts"), py::arg("reset"),
+             py::arg("score") = .9f, py::arg("occluder") = -1.f);
+
+    m.def("_synth3d_cut_recovery_test",
+          [](const std::vector<std::tuple<double, double, bool, bool>>& frames) {
+              SharedDepthService::CutRecovery recovery;
+              std::vector<float> gains;
+              for (const auto& [pts, cut, clean, blocked] : frames)
+                  gains.push_back(recovery.update(pts, cut, clean, blocked));
+              return gains;
+          }, py::arg("frames"));
+
     m.def("_synth3d_cut_reset_budget_test",
-          [](float requested_max_disp, bool cut_crossed) {
+          [](float requested_max_disp, bool cut_crossed,
+             double map_ms, double snap_ms, double cut_ms, double presented_ms) {
               return SharedDepthService::cut_reset_disparity_budget(
-                  requested_max_disp, cut_crossed);
+                  requested_max_disp, cut_crossed,
+                  SharedDepthService::clean_cut_map(map_ms, snap_ms, cut_ms, presented_ms));
           },
           py::arg("requested_max_disp"), py::arg("cut_crossed"),
-          "Test surface for the exact-T0 production invariant: a newly "
-          "reached cut forces the disparity/diagnostic budget to zero, "
-          "independently of map identity; a non-boundary frame preserves "
-          "the requested budget.");
+          py::arg("map_ms") = -1., py::arg("snap_ms") = -1.,
+          py::arg("cut_ms") = -1., py::arg("presented_ms") = -1.,
+          "Boundary budget for the selected map and its own history reset.");
 
     m.def("_synth3d_boundary_signal_test",
           [](float histogram_distance, float scene_cut_threshold) {
@@ -2839,7 +3036,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                 py::array_t<float, py::array::c_style | py::array::forcecast> raw,
                 py::object motion_obj, float scene_change,
                 py::object confidence_obj, py::object boundary_obj,
-                py::object fine_structure_obj) {
+                py::object fine_structure_obj, bool continuing_source) {
                  if (raw.ndim() != 1 || static_cast<size_t>(raw.shape(0)) != self.size())
                      throw std::runtime_error(
                          "raw must be a 1D float32 array of length " +
@@ -2900,7 +3097,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
                      was_cut = self.step(raw.data(), out.mutable_data(),
                                           motion_ptr, scene_change,
                                           confidence_ptr, boundary_ptr,
-                                          fine_structure_ptr);
+                                          fine_structure_ptr, continuing_source);
                  }
                  return py::make_tuple(out, was_cut);
              },
@@ -2909,6 +3106,7 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              py::arg("confidence") = py::none(),
              py::arg("surface_boundary") = py::none(),
              py::arg("fine_structure") = py::none(),
+             py::arg("continuing_source") = false,
              "raw model output (float32 1D, length n) -> (out_q16 uint16 1D, was_cut bool).")
         .def_readwrite("alpha", &DepthStabilizer::alpha)
         .def_readwrite("alpha_static", &DepthStabilizer::alpha_static)

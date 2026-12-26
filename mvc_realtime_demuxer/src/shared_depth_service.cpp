@@ -3,6 +3,7 @@
 #include "shared_depth_service.h"
 
 #include "depth_engine.h"
+#include "face_relief.h"
 #include "depth_stabilizer.h"
 #include "synth3d_temporal_filter.h"
 #include "cut_gate.h"
@@ -1945,9 +1946,19 @@ void build_geometry_map(const std::vector<uint16_t>& depth_q16,
 
 std::shared_ptr<SharedDepthService> SharedDepthService::acquire_attached(
         const std::wstring& model_path, const std::wstring& ort_dir,
-        int width, int height, uint64_t client_id) {
+        int width, int height, uint64_t client_id, bool offline) {
     if (width <= 0) width = kDefaultSide;
     if (height <= 0) height = width;
+    // Each export owns its timeline. Never steal the playback leader or
+    // change the worker scheduling of a running movie.
+    if (offline) {
+        auto service = std::shared_ptr<SharedDepthService>(
+            new SharedDepthService(model_path, ort_dir, width, height));
+        service->offline_ = true;
+        service->attach(client_id);
+        service->start_worker();
+        return service;
+    }
     const std::wstring key = service_key(model_path, ort_dir, width, height);
     return service_registry().acquire_attached(
         key, client_id, [&] {
@@ -2048,7 +2059,9 @@ void SharedDepthService::attach(uint64_t client_id) {
     }
     {
         std::lock_guard<std::mutex> lk(output_mtx_);
-        latest_.reset();
+        ++timeline_epoch_;
+        history_.clear();
+        selections_.clear();
         ++output_sequence_;
         output_time_ = {};
         output_video_ms_ = -1.0;
@@ -2056,6 +2069,17 @@ void SharedDepthService::attach(uint64_t client_id) {
     last_snap_ms_.store(-1, std::memory_order_release);
     last_snap_video_ms_.store(-1.0, std::memory_order_release);
     suggested_convergence_.store(0.5f, std::memory_order_release);
+    // A warm model can serve an earlier position of a different title.
+    last_submitted_video_ms_.store(-1.0);
+    consumed_video_ms_.store(-1.0);
+    lookahead_cut_ms_.store(kLookaheadNone);
+    lookahead_storm_ms_.store(kLookaheadNone);
+    {
+        std::lock_guard<std::mutex> lk(cut_pts_mtx_);
+        cut_pts_.clear();
+        cut_consumed_.clear();
+        recovery_ = {};
+    }
     reset_attach_.fetch_add(1, std::memory_order_relaxed);
     reset_stabilizer_.store(true, std::memory_order_release);
     crop_top_.store(0, std::memory_order_release);
@@ -2112,7 +2136,9 @@ bool SharedDepthService::wants_input(uint64_t client_id,
     // that stopped presenting. `taps` vs `busy` separates them: both climbing
     // means the renderer is calling and the WORKER owes the map; taps flat
     // means the renderer really did stop.
-    if (input_fresh_) {
+    // Admit the announced T0 even if a pre-cut observation is pending.
+    // The usual lease and monotone PTS checks still apply.
+    if (input_fresh_ && !is_cut_frame(video_time_ms)) {
         input_busy_.fetch_add(1, std::memory_order_relaxed);
         return false;  // worker already owes us this map
     }
@@ -2127,7 +2153,7 @@ bool SharedDepthService::wants_input(uint64_t client_id,
     const double last_pts =
         last_submitted_video_ms_.load(std::memory_order_acquire);
     if (video_time_ms >= 0.0 && last_pts >= 0.0 &&
-        std::abs(video_time_ms - last_pts) <= kPtsJitterMs) {
+        video_time_ms <= last_pts + kPtsJitterMs) {
         duplicate_pts_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -2184,7 +2210,8 @@ bool SharedDepthService::submit(
         std::vector<float>& full_frame_luma,
         double video_time_ms,
         std::chrono::steady_clock::time_point capture_time,
-        int source_width, int source_height) {
+        int source_width, int source_height, uint64_t input_epoch,
+        float content_aspect) {
     const size_t pixels = static_cast<size_t>(width_) * height_;
     if (chw.size() != 3 * pixels ||
         (!full_frame_luma.empty() && full_frame_luma.size() != pixels) ||
@@ -2195,7 +2222,7 @@ bool SharedDepthService::submit(
         video_time_ms = -1.0;
     {
         std::lock_guard<std::mutex> lk(input_mtx_);
-        if (leader_id_ != client_id) return false;
+        if (leader_id_ != client_id || (input_epoch && input_epoch != epoch())) return false;
         // Copies can already be in the renderer's asynchronous staging ring
         // when wants_input() first observes a repeated pause PTS. Reject them
         // here as the authoritative second gate, before any temporal state or
@@ -2203,7 +2230,7 @@ bool SharedDepthService::submit(
         const double last_pts =
             last_submitted_video_ms_.load(std::memory_order_acquire);
         if (video_time_ms >= 0.0 && last_pts >= 0.0 &&
-            std::abs(video_time_ms - last_pts) <= kPtsJitterMs) {
+            video_time_ms <= last_pts + kPtsJitterMs) {
             duplicate_pts_.fetch_add(1, std::memory_order_relaxed);
             leader_seen_ = Clock::now();
             return false;
@@ -2213,12 +2240,17 @@ bool SharedDepthService::submit(
         // round 6b: source_ms alternating 42/83 ms and ~20% of the pipeline's
         // throughput lost). The worker always wants the FRESHEST frame; an
         // overwritten one was stale by definition.
+        // A later staging copy can land while T0 still awaits inference.
+        // Preserve T0 unless the incoming frame opens another shot.
+        if (input_fresh_ && is_cut_frame(input_video_time_ms_) &&
+            !is_cut_frame(video_time_ms)) return false;
         input_mailbox_.swap(chw);
         input_full_frame_luma_.swap(full_frame_luma);
         input_capture_time_ = capture_time;
         input_video_time_ms_ = video_time_ms;
         input_source_width_ = std::max(0, source_width);
         input_source_height_ = std::max(0, source_height);
+        input_content_aspect_ = content_aspect;
         input_fresh_ = true;
         if (video_time_ms >= 0.0)
             last_submitted_video_ms_.store(
@@ -2242,14 +2274,75 @@ bool SharedDepthService::submit(
     return true;
 }
 
+bool SharedDepthService::wait_for_pts(double pts, uint64_t generation, int timeout_ms) {
+    if (!offline_ || !std::isfinite(pts)) return false;
+    std::unique_lock<std::mutex> lock(output_mtx_);
+    auto match = [&] {
+        return running() && (pts < 0 || (generation == epoch() && !history_.empty() &&
+               std::abs(history_.back().pts - pts) <= 0.001));
+    };
+    published_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return match() || state_.load() == State::Error || stop_.load() ||
+               (pts >= 0 && generation != epoch());
+    });
+    return match();
+}
+
+bool SharedDepthService::owns_input(uint64_t client_id) const {
+    std::lock_guard<std::mutex> lk(input_mtx_);
+    return client_id && leader_id_ == client_id;
+}
+
+bool SharedDepthService::is_cut_frame(double pts) const {
+    const double cut = latest_presented_cut(pts);
+    return cut >= 0. && std::abs(pts - cut) <= kPtsJitterMs;
+}
+
+float SharedDepthService::cut_gain(uint64_t generation, double pts,
+                                   double boundary, bool clean, bool blocked) {
+    std::lock_guard<std::mutex> lk(cut_pts_mtx_);
+    if (generation != epoch()) return 0.f;
+    return recovery_.update(pts, boundary, clean, blocked);
+}
+
+bool SharedDepthService::input_leader(uint64_t client_id) const {
+    std::lock_guard<std::mutex> lk(input_mtx_);
+    return leader_id_ == client_id || !leader_id_ ||
+           Clock::now() - leader_seen_ > kLeaderLease;
+}
+
+int SharedDepthService::choose_pts(const double* pts, int n, double target) {
+    if (!std::isfinite(target) || target < 0.0) return n - 1;
+    int best = -1;
+    for (int i = 0; i < n; ++i) {
+        if (pts[i] >= 0.0 && pts[i] <= target + 0.001 &&
+            (best < 0 || pts[i] >= pts[best])) best = i;
+    }
+    return best;
+}
+
 std::shared_ptr<const SharedDepthService::GeometryFrame> SharedDepthService::snapshot(
         uint64_t after_sequence, uint64_t& sequence,
-        double& source_video_ms) const {
+        double& source_video_ms, double target_ms, uint64_t batch) const {
     std::lock_guard<std::mutex> lk(output_mtx_);
-    sequence = output_sequence_;
-    source_video_ms = output_video_ms_;
-    if (!latest_ || output_sequence_ == after_sequence) return {};
-    return latest_;
+    auto use = [&](const Publication& p) {
+        sequence = p.seq;
+        source_video_ms = p.pts;
+        return sequence == after_sequence ? nullptr : p.frame;
+    };
+    if (batch)
+        for (const auto& sel : selections_)
+            if (sel.batch == batch && sel.pts == target_ms) return use(sel.map);
+    double pts[6];
+    int count = 0;
+    for (const auto& p : history_) pts[count++] = p.pts;
+    const int index = choose_pts(pts, count, target_ms);
+    const Publication selected = index < 0 ? Publication{} : history_[index];
+    if (batch) {
+        selections_.push_back({batch, target_ms, selected});
+        if (selections_.size() > 3) selections_.pop_front();
+    }
+    return use(selected);
 }
 
 void SharedDepthService::notify_seek(int cause) {
@@ -2258,10 +2351,21 @@ void SharedDepthService::notify_seek(int cause) {
         case kResetAttach:   reset_attach_.fetch_add(1, std::memory_order_relaxed); break;
         default:             reset_seek_.fetch_add(1, std::memory_order_relaxed); break;
     }
-    reset_stabilizer_.store(true, std::memory_order_release);
-    // A seek may legitimately land on a PTS seen before the jump. The new
-    // epoch must be allowed to submit it once.
-    last_submitted_video_ms_.store(-1.0, std::memory_order_release);
+    {
+        std::scoped_lock lk(input_mtx_, output_mtx_);
+        ++timeline_epoch_;
+        published_cv_.notify_all();
+        input_fresh_ = false;
+        history_.clear();
+        selections_.clear();
+        output_time_ = {};
+        output_video_ms_ = -1.0;
+        last_snap_video_ms_.store(-1.0);
+        last_snap_ms_.store(-1);
+        last_submitted_video_ms_.store(-1.0);
+        consumed_video_ms_.store(-1.0);
+        reset_stabilizer_.store(true, std::memory_order_release);
+    }
     // Advisory events belong to the pre-seek timeline. The NONE sentinel,
     // never -1.0: a small negative is real hold-window data.
     lookahead_cut_ms_.store(kLookaheadNone, std::memory_order_release);
@@ -2271,6 +2375,8 @@ void SharedDepthService::notify_seek(int cause) {
     // (backward seek) or fake one (forward seek across a cut).
     std::lock_guard<std::mutex> lk(cut_pts_mtx_);
     cut_pts_.clear();
+    cut_consumed_.clear();
+    recovery_ = {};
 }
 
 void SharedDepthService::set_lookahead_advisory(double cut_in_ms,
@@ -2537,7 +2643,11 @@ void SharedDepthService::set_error(const std::string& message) {
         for (char& c : error_)
             if (c == '\n' || c == '\r' || c == '\t') c = ' ';
     }
-    state_.store(State::Error, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(output_mtx_);
+        state_.store(State::Error, std::memory_order_release);
+    }
+    published_cv_.notify_all();
 }
 
 namespace {
@@ -2797,6 +2907,8 @@ void SharedDepthService::worker_main() {
         provider_ = engine.provider();
         error_.clear();
     }
+    FaceRelief faces;
+    if (!stop_.load(std::memory_order_acquire)) faces.open(engine, model_path_, ort_dir_);
     // Start-up (2D->3D reactivity, lot 4).  The first inference of a freshly
     // loaded engine is not like the others: 560 to 690 ms measured (TensorRT
     // and DirectML alike) against 5 to 45 ms from the second one on.  It used
@@ -2827,7 +2939,11 @@ void SharedDepthService::worker_main() {
                          blank_confidence.data());
         }
     }
-    state_.store(State::Running, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(output_mtx_);
+        state_.store(State::Running, std::memory_order_release);
+    }
+    published_cv_.notify_all();
 
     // Local copy of the immutable instance grid: every buffer below, and every
     // parallel/flow/tile bound, is derived from it.
@@ -2845,6 +2961,7 @@ void SharedDepthService::worker_main() {
     // pending map's flow task is joined at the TOP of each iteration, before
     // any buffer it reads (the recycled context's luma) can be overwritten.
     struct MapCtx {
+        uint64_t epoch = 0;
         std::vector<float> input;              // CHW RGB (geometry + retry)
         std::vector<float> luma;
         std::vector<float> motion;
@@ -2858,6 +2975,7 @@ void SharedDepthService::worker_main() {
         // Phase 1 (04/08) : candidat DÉCODEUR rasterisé à la prep (grille),
         // troisième entrée de la fusion à l'étage S. Vide = pas d'indice.
         std::vector<float> hint_x, hint_y, hint_q;
+        std::future<FaceRelief::Observation> face_task;
         std::future<void> flow_task;           // direction causale
         std::future<void> future_task;         // direction future
         double flow_task_ms = 0.0;
@@ -3036,7 +3154,8 @@ void SharedDepthService::worker_main() {
     // Pipeline switch: SYLC_DEPTH_PIPELINE=0 keeps ONE code path but waits
     // for each inference right after submitting it (sequential timing) —
     // the behavioural rollback for the round-6b overlap.
-    bool pipeline_enabled = true;
+    // An encoder cannot submit frame N+1 while it is waiting for N.
+    bool pipeline_enabled = !offline_;
     {
         char* env = nullptr;
         size_t len = 0;
@@ -3097,6 +3216,7 @@ void SharedDepthService::worker_main() {
         // time the worker sat waiting on the pool was never counted.
         joinwait_ms_accum += std::chrono::duration<double, std::milli>(
             Clock::now() - joinwait_start).count();
+        if (done.epoch != epoch()) return true;  // seek during GPU work
         std::vector<float>& raw = result.raw;
         std::vector<float>& raw_confidence = result.confidence;
         auto& luma = done.luma;
@@ -3321,14 +3441,27 @@ void SharedDepthService::worker_main() {
         if (source_cut || done.boundary_cut)
             scene_signal = boundary_scene_signal(
                 histogram_distance, stabilizer.scene_cut_threshold);
+        // The monocular estimator can change scale during a pan. Compare
+        // the two *source* luma fields before promoting a depth outlier to
+        // an edit. Histogram alone cannot distinguish matching compositions.
+        bool continuing_source = false;
+        if (done.have_prev && !source_cut_step && !done.boundary_cut &&
+            histogram_distance < .08f && done.motion_sum < .085*n &&
+            done.source_dt_ms <= 100.f && prev_luma.size() == n) {
+            double x=0, y=0, xx=0, yy=0, xy=0, count=0;
+            for (size_t i = 0; i < n; i += 17) {
+                const double a = prev_luma[i], b = luma[i];
+                x += a; y += b; xx += a*a; yy += b*b; xy += a*b; ++count;
+            }
+            const double vx = xx - x*x/count, vy = yy - y*y/count;
+            continuing_source = std::min(vx,vy) > .0001*count &&
+                xy - x*y/count > .55*std::sqrt(vx*vy);
+        }
         bool cut = stabilizer.step(
             raw.data(), q16.data(),
             done.have_prev ? motion.data() : nullptr,
             scene_signal, confidence.data(),
-            surface_boundary.data(), fine_structure.data());
-        // Snapshot the cause before the optional temporal-window retry resets
-        // the stabilizer. Previously that retry made a real geometry snap
-        // disappear from `cuts`, preventing any evidence-based threshold work.
+            surface_boundary.data(), fine_structure.data(), continuing_source);
         const bool detected_depth_cut = stabilizer.last_depth_cut();
         const bool detected_scene_cut = stabilizer.last_scene_cut();
         const float detected_depth_residual =
@@ -3461,8 +3594,6 @@ void SharedDepthService::worker_main() {
                          std::memory_order_release);
         history_support_.store(stabilizer.last_history_support(),
                                std::memory_order_release);
-        suggested_convergence_.store(stabilizer.suggested_convergence(),
-                                     std::memory_order_release);
         if (cut) {
             cuts_.fetch_add(1, std::memory_order_acq_rel);
             if (done.boundary_cut)
@@ -3507,6 +3638,15 @@ void SharedDepthService::worker_main() {
                 temporal_has_flow ? flow_reliability.data() : nullptr,
                 confidence.data(), surface_boundary.data(),
                 done.source_dt_ms);
+            // Add anatomical detail AFTER the temporal DA3 pyramid. No
+            // correction is ever reintroduced into its history or flow.
+            FaceRelief::Result facial{stabilizer.suggested_convergence()};
+            if (done.face_task.valid()) {
+                const auto observation = done.face_task.get();
+                facial = faces.apply(observation, q16, width, height, video_time_ms,
+                                     geometry_temporal_reset || !done.have_prev,
+                                     stabilizer.suggested_convergence());
+            }
             const bool gpu_ownership =
                 gpu_ownership_enabled_.load(std::memory_order_acquire);
             auto published = std::make_shared<GeometryFrame>();
@@ -3620,7 +3760,15 @@ void SharedDepthService::worker_main() {
             stab_ms_accum += std::chrono::duration<double, std::milli>(
                 Clock::now() - geometry_start).count();
             std::lock_guard<std::mutex> lk(output_mtx_);
-            latest_ = std::move(published);
+            if (done.epoch != epoch()) return true;
+            published->convergence = facial.convergence;
+            published->face_score = facial.score;
+            published->face_z = facial.anchor;
+            published->face_ms = facial.ms;
+            published->face_model = faces.model_points();
+            published->face_tracked = facial.tracked;
+            suggested_convergence_.store(facial.convergence, std::memory_order_release);
+            published->snap_video_ms = last_snap_video_ms();
             ++output_sequence_;
             output_time_ = Clock::now();
             // Shot identity (04/08): the map travels with the media PTS of
@@ -3628,6 +3776,9 @@ void SharedDepthService::worker_main() {
             // renderer test cross-shot state instead of racing deadlines.
             output_video_ms_ =
                 valid_video_time ? video_time_ms : -1.0;
+            history_.push_back({output_sequence_, output_video_ms_, std::move(published)});
+            if (history_.size() > 6) history_.pop_front();
+            if (offline_) published_cv_.notify_all();
         }
 
         ++fps_count;
@@ -3732,6 +3883,7 @@ void SharedDepthService::worker_main() {
         // lecture concurrente.
         const auto recycle_start = Clock::now();
         mark_worker_phase(9);
+        if (cur.face_task.valid()) cur.face_task.get();
         if (cur.flow_task.valid()) cur.flow_task.get();
         if (cur.future_task.valid()) cur.future_task.get();
         joinwait_ms_accum += std::chrono::duration<double, std::milli>(
@@ -3741,6 +3893,7 @@ void SharedDepthService::worker_main() {
         double video_time_ms = -1.0;
         int source_width = 0;
         int source_height = 0;
+        float content_aspect = 0;
         const auto inwait_start = Clock::now();
         mark_worker_phase(1);
         {
@@ -3752,12 +3905,14 @@ void SharedDepthService::worker_main() {
             // A timeout produced no map: it must not pollute the per-map
             // averages, so nothing is accumulated on this path.
             if (!input_fresh_) continue;
+            cur.epoch = epoch();
             cur.input.swap(input_mailbox_);
             full_frame_luma.swap(input_full_frame_luma_);
             capture_time = input_capture_time_;
             video_time_ms = input_video_time_ms_;
             source_width = input_source_width_;
             source_height = input_source_height_;
+            content_aspect = input_content_aspect_;
             input_fresh_ = false;
         }
 
@@ -3776,7 +3931,12 @@ void SharedDepthService::worker_main() {
         have_cycle_top = true;
 
         mark_worker_phase(2);
-        const bool reset = reset_stabilizer_.exchange(false, std::memory_order_acq_rel);
+        bool reset;
+        {
+            std::lock_guard<std::mutex> lk(input_mtx_);
+            if (cur.epoch != epoch()) continue;
+            reset = reset_stabilizer_.exchange(false, std::memory_order_acq_rel);
+        }
         if (reset) {
             map_reset_.fetch_add(1, std::memory_order_relaxed);
             // A seek moved the content: the in-flight PRE-seek map must not
@@ -4081,8 +4241,14 @@ void SharedDepthService::worker_main() {
         // which alone would never confirm here) and re-arms, so flow is
         // suppressed and the temporal window re-primed on the exact first
         // post-cut observation.
-        const bool source_cut =
-            cut_gate.update(cur.boundary_cut, histogram_distance);
+        // In the pipelined case finish_map(prior) can date a confirmed
+        // histogram change on the spike itself. Do not cut again one frame
+        // later when the causal gate sees the quiet frame that confirms it.
+        const bool confirmed = cut_gate.update(cur.boundary_cut, histogram_distance);
+        const bool already_dated = input_views == 1 && have_pending && prior.have_prev &&
+            prior.histogram_distance >= stabilizer.scene_cut_threshold &&
+            histogram_distance < stabilizer.scene_cut_threshold*.5f;
+        const bool source_cut = confirmed && (cur.boundary_cut || !already_dated);
         cur.source_cut = source_cut;
         cur.histogram_distance = histogram_distance;
         cur.motion_sum = motion_sum;
@@ -4153,7 +4319,10 @@ void SharedDepthService::worker_main() {
         }
         // La direction FUTURE du map en attente : sa « next » est la frame
         // tout juste préparée. Jointe dans son étage S ci-dessous.
-        if (have_pending && prior.flow_ran) {
+        // Never send pixels from a new shot into the preceding shot's
+        // bidirectional flow. The causal fallback is already calibrated.
+        if (have_pending && prior.flow_ran && !source_cut &&
+            histogram_distance < stabilizer.scene_cut_threshold) {
             prior.future_task = std::async(std::launch::async, [&]() {
                 const auto t0 = Clock::now();
                 synth3d_flow::DenseFlow future = synth3d_flow::estimate_flow(
@@ -4196,24 +4365,30 @@ void SharedDepthService::worker_main() {
         // one while it runs. This ordering IS the round-6b pipeline.
         mark_worker_phase(3);
         pipe.submit(temporal_input, cur.seq);
+        if (faces.model_points()) {
+            const float aspect = content_aspect > .2f && content_aspect < 6.f ?
+                content_aspect : float(width)/height;
+            // Each task reads one immutable slot. Recycling and shutdown
+            // join that slot before its CHW buffer or ORT session can go away.
+            const auto hint = !source_cut && !prior.source_cut && cur.have_prev && prior.have_prev &&
+                histogram_distance < .10f ? faces.hint(video_time_ms) : FaceRelief::Hint{};
+            cur.face_task = std::async(std::launch::async,
+                [&faces, &cur, width, height, aspect, hint] {
+                    return faces.observe(cur.input.data(),width,height,aspect,hint);
+                });
+        }
 
         have_previous_image = true;
 
-        if (pipeline_enabled) {
-            if (have_pending) {
-                // S(prior) : sa cible de transport est la luma de `grand`
-                // (le map d'avant lui) et son FUTUR est `cur`, tout juste
-                // préparé — le K=1 du flot biface est structurellement
-                // gratuit dans ce pipeline.
-                if (!finish_map(prior, grand.luma, &cur, cur.input)) break;
-            }
-            have_pending = true;
-        } else {
-            // Rollback timing (SYLC_DEPTH_PIPELINE=0): same code path, but the
-            // freshly submitted inference is consumed immediately (no future
-            // direction, no look-ahead cut verdict).
+        if (have_pending) {
+            if (!finish_map(prior, grand.luma, &cur, cur.input)) break;
+        }
+        // Confirmed T0 has no cross-cut flow or pending cut verdict.
+        // Publish it as soon as inference completes, even if the next
+        // readback is late. Only the worker waits, never presentation.
+        have_pending = pipeline_enabled && !(cur.boundary_cut && source_cut);
+        if (!have_pending) {
             if (!finish_map(cur, prior.luma, nullptr, cur.input)) break;
-            have_pending = false;
         }
         flip = (flip + 1) % 3;
     }
@@ -4221,7 +4396,10 @@ void SharedDepthService::worker_main() {
     // calls engine.infer() and an explicit stop() here beats relying on
     // destruction order while a session teardown races a late job.
     pipe.stop();
-    engine.shutdown();
+    for (auto& slot : ctx_ring)
+        if (slot.face_task.valid()) slot.face_task.wait();
+    // faces owns CPU sessions borrowing engine's environment. Destruction
+    // order releases them before DepthEngine unloads onnxruntime.dll.
 }
 
 #endif  // SYLC_NATIVE_RENDERER

@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from sylc.i18n import tr
 
 # 1 MiB. Large enough that the per-chunk progress callback and cancel check are
 # free relative to the socket read, small enough that Cancel feels immediate.
@@ -385,7 +386,7 @@ def download_pack(manifest, pack_key, dest_dir, progress=None, cancel=None,
     free = _free_bytes(dest_dir)
     if free < needed:
         raise NotEnoughSpace(
-            f"{needed/1e9:.2f} GB needed, {free/1e9:.2f} GB free")
+            tr("{needed:.2f} GB needed, {free:.2f} GB free", needed=needed/1e9, free=free/1e9))
 
     # One file failing has to stop the other five -- otherwise a SHA-256
     # mismatch on the first file still costs the user the full download of the

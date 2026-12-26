@@ -49,8 +49,11 @@ bool MVCSSIFDemuxer::open(const std::string& path) {
     dualFileMode_ = false;
     basePesFlushCount_ = 0;
     mvcPesFlushCount_ = 0;
+    abortRequested_.store(false, std::memory_order_relaxed);   // an abort from here on is ours
 
     std::cout << "[MVCSSIFDemuxer] Opening SSIF 3D stream: " << path << std::endl;
+
+    const M2TSReader::HeadOnly ssifHead(*ssifReader_), baseHead(*baseReader_), depHead(*dependentReader_);
 
     // Determine if path is .ssif or .m2ts
     std::string ssifPath = path;
@@ -134,7 +137,8 @@ bool MVCSSIFDemuxer::open(const std::string& path) {
     // Phase 1: Detect PIDs from PMT first (read enough packets to find PAT/PMT)
     uint16_t basePid = 0;
     uint16_t mvcPid = 0;
-    for (int i = 0; i < 1000 && probeReader->readPacket(packet); i++) {
+    for (int i = 0; i < 1000 && !abortRequested_.load(std::memory_order_relaxed) &&
+                    probeReader->readPacket(packet); i++) {
         auto videoPids = probeReader->getVideoPids();
         if (!videoPids.empty() && basePid == 0) {
             // Detect PIDs from PMT stream types
@@ -167,6 +171,12 @@ bool MVCSSIFDemuxer::open(const std::string& path) {
         }
     }
 
+    if (abortRequested_.load(std::memory_order_relaxed)) {
+        std::cerr << "[MVCSSIFDemuxer] Opening given up" << std::endl;
+        close();
+        return false;
+    }
+
     if (basePid == 0) {
         std::cerr << "[MVCSSIFDemuxer] Failed to detect video PIDs" << std::endl;
         close();
@@ -193,7 +203,8 @@ bool MVCSSIFDemuxer::open(const std::string& path) {
     // Use baseReader_ which is opened on the base .m2ts file
     baseReader_->seek(0);
 
-    for (int i = 0; i < maxProbePackets && baseReader_->readPacket(packet) && !hasCodecPrivate_; i++) {
+    for (int i = 0; i < maxProbePackets && !abortRequested_.load(std::memory_order_relaxed) &&
+                    baseReader_->readPacket(packet) && !hasCodecPrivate_; i++) {
         // Only process packets from base stream for codec_private
         if (packet.pid == basePid) {
             processVideoPacket(packet, true);
@@ -216,6 +227,12 @@ bool MVCSSIFDemuxer::open(const std::string& path) {
                 }
             }
         }
+    }
+
+    if (abortRequested_.load(std::memory_order_relaxed)) {
+        std::cerr << "[MVCSSIFDemuxer] Opening given up" << std::endl;
+        close();
+        return false;
     }
 
     if (!hasCodecPrivate_) {
@@ -305,10 +322,13 @@ bool MVCSSIFDemuxer::openDual(const std::string& basePath, const std::string& de
 
     // Fresh state (openDual may be called on a reused object, but tests use a fresh one).
     close();
+    abortRequested_.store(false, std::memory_order_relaxed);   // an abort from here on is ours
     hasCodecPrivate_ = false;
     hasSPS_ = false;
     hasPPS_ = false;
     codecPrivate_.clear();
+
+    const M2TSReader::HeadOnly baseHead(*baseReader_), depHead(*dependentReader_);
 
     // Open both independent readers.
     if (!baseReader_->open(basePath)) {
@@ -412,9 +432,13 @@ bool MVCSSIFDemuxer::openDual(const std::string& basePath, const std::string& de
     selectedSubtitlePid_ = 0;
     subtitlePesStates_.clear();
     subtitleQueue_.clear();
-    abortRequested_.store(false, std::memory_order_relaxed);
     sawEof_ = false;
 
+    if (abortRequested_.load(std::memory_order_relaxed)) {
+        std::cerr << "[SSIF-DUAL] Opening given up" << std::endl;
+        close();
+        return false;
+    }
     isOpen_ = true;
     std::cout << "[SSIF-DUAL] openDual complete (dual-file mode, "
               << (hasCodecPrivate_ ? "codec_private ready" : "inline params") << ")" << std::endl;
@@ -449,6 +473,7 @@ bool MVCSSIFDemuxer::readNextFramePair(FramePair& framePair) {
     if (!isOpen_) {
         return false;
     }
+    applySubtitleChoice();
 
     if (dualFileMode_) {
         // DUAL-FILE MODE: base from 00001.m2ts, dependent from 00002.m2ts (no interleave gaps)
@@ -1470,6 +1495,7 @@ bool MVCSSIFDemuxer::seek(int64_t timestampMs) {
         return false;
     }
     if (timestampMs < 0) timestampMs = 0;
+    applySubtitleChoice();
     sawEof_ = false;   // a seek re-arms reading; EOF is a property of a position
 
     // TIMELINE GUARD: if a seek runs before the first pair ever matched (fresh open at a
@@ -1676,14 +1702,21 @@ std::vector<uint16_t> MVCSSIFDemuxer::getSubtitlePids() const {
     return pids;
 }
 
-void MVCSSIFDemuxer::setSubtitlePid(int pid) {
+void MVCSSIFDemuxer::applySubtitleChoice() {
+    const int pid = requestedSubtitlePid_.exchange(-1, std::memory_order_acq_rel);
+    if (pid < 0) return;
     selectedSubtitlePid_ = pid;
     subtitlePesStates_.clear();
     subtitleQueue_.clear();
+}
+
+void MVCSSIFDemuxer::setSubtitlePid(int pid) {
+    requestedSubtitlePid_.store(pid < 0 ? 0 : pid, std::memory_order_release);
     std::cout << "[SSIF-DUAL] subtitle PID set to 0x" << std::hex << pid << std::dec << std::endl;
 }
 
 bool MVCSSIFDemuxer::readSubtitleBlock(int64_t& timestampMs, std::vector<uint8_t>& data) {
+    applySubtitleChoice();
     if (subtitleQueue_.empty()) return false;
     SubtitleBlock& b = subtitleQueue_.front();
     timestampMs = b.timestampMs;

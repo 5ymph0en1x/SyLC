@@ -18,6 +18,7 @@ import logging
 from PySide6.QtWidgets import QMainWindow
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent, QMouseEvent
+from sylc.i18n import tr
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +267,8 @@ class _BorderlessOutputWindow(QMainWindow):
 
         except Exception as e:
             logger.error(f"[D3D11-WINDOW] Failed to enter fullscreen: {e}")
+            if self._display_switch is not None:
+                self._display_switch.release()
 
     def exit_fake_fullscreen(self):
         """Exit fullscreen mode."""
@@ -379,8 +382,10 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
         self.auto_display_mode = True
         self.content_fps_provider = None
         from sylc.display_mode import FramePackDisplaySwitch
+        from sylc.framepack_trial import FramePackTrial
         self._display_switch = FramePackDisplaySwitch(
             size=(FRAMEPACK_WIDTH, FRAMEPACK_HEIGHT))
+        self._display_switch.trial = FramePackTrial(self, self._display_switch)
         self.displayModeReady.connect(self._sync_display_mode)
         self._display_switch.on_mode_ready = self.displayModeReady.emit
         self._last_geometry_mode = 'framepack'
@@ -412,7 +417,7 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
         logger.info("[D3D11-WINDOW] Framepacking3DWindow created (D3D11)")
 
     def _show_output_in_title(self, hdr):
-        title = "3D Frame-Packed Output"
+        title = tr("3D Frame-Packed Output")
         if hdr is not None:
             title += " — HDR" if hdr else " — SDR"
         self.setWindowTitle(title)
@@ -564,7 +569,7 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
 
 
 # UI copy is English throughout the application.
-_EYE_TITLES = {'left': "SyLC — Left Eye", 'right': "SyLC — Right Eye"}
+_EYE_TITLES = {'left': tr("SyLC — Left Eye"), 'right': tr("SyLC — Right Eye")}
 
 
 class EyeOutputWindow(_BorderlessOutputWindow):

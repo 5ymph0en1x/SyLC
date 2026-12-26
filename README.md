@@ -2,439 +2,377 @@
 
 # SyLC 3D Player
 
-<p align="center"><img src="assets/splash.png" alt="SyLC 3D Player Logo" width="250" /></p>
-<p align="center"><img src="assets/GUI.jpg" alt="SyLC 3D Player Interface" width="1000" /></p>
+<img src="assets/splash.png" alt="SyLC 3D Player" width="220" />
 
-### A free, open-source player for the 3D format the industry left behind.
+**A free, open-source Windows player for everyone who kept their 3D Blu-rays.**
 
-*Stereoscopic 3D Blu-ray (MVC) playback, decoded from scratch, rendered in native HDR — given to the community, no strings attached.*
-
-![Version](https://img.shields.io/badge/version-5.5.2-1f6feb?style=for-the-badge)
-![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![License](https://img.shields.io/badge/license-free%20%26%20open--source-2ea44f?style=for-the-badge)
-
-![3D](https://img.shields.io/badge/3D-MVC%20stereoscopic-e10098?style=for-the-badge)
+[![Version](https://img.shields.io/badge/version-5.7.0-1f6feb?style=for-the-badge)](docs/releases/v5.7.0.md)
+![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge)
+![Stereo MVC](https://img.shields.io/badge/3D-MVC-e10098?style=for-the-badge)
 ![HDR](https://img.shields.io/badge/HDR-Direct3D%2011-5c2d91?style=for-the-badge)
-![Decoder](https://img.shields.io/badge/decoder-edge264%20BSD-fe7a16?style=for-the-badge)
-![Audio](https://img.shields.io/badge/audio-libmpv-eb5d2a?style=for-the-badge)
+[![License](https://img.shields.io/badge/license-GPL%20v3-2ea44f?style=for-the-badge)](LICENSE)
+
+[**Download for Windows**](https://github.com/5ymph0en1x/SyLC/releases) · [**What's new in 5.7.0**](docs/releases/v5.7.0.md) · [Get started](#get-started) · [Wiki](https://github.com/5ymph0en1x/SyLC/wiki) · [Build from source](#build-from-source)
+
+<img src="assets/GUI.jpg" alt="SyLC playback window with the timeline and controls" width="1000" />
 
 </div>
 
----
-
 ## Why this exists
 
-In 2017 the industry quietly killed 3D. Blu-ray players stopped shipping it, TVs dropped it, and the software that could play **3D Blu-rays** — encoded in a format called **MVC** — was discontinued one app at a time. The discs didn't disappear. The collections didn't disappear. The *players* did.
+I kept my 3D Blu-rays. One by one, the players that could show them in 3D disappeared.
+The strange thing was that a film could still open, play smoothly and sound perfect
+while an entire camera view went missing.
 
-And here's the cruel part: **MVC can't be played by the tools everyone already has.** When you rip a 3D Blu-ray to an MKV, you get an H.264 stream carrying **two interleaved camera views** — left and right eye, the second view encoded as differences against the first. FFmpeg — the engine inside VLC, MPC-HC, and nearly every "it plays everything" player — **decodes only the base view and silently throws the 3D away.** You get a flat 2D picture and no warning. The depth is *in the file*. Nothing on your machine will show it to you.
+A 3D Blu-ray stores one view as ordinary H.264 video. The second view uses information
+from the first to reconstruct what the other camera saw. A player that reads only
+the base view gives you a perfectly convincing 2D film.
 
-**SyLC 3D Player is the answer to that problem.** It is a complete, from-scratch stereoscopic pipeline — its own MVC decoder, its own demuxer, its own HDR renderer — built over months specifically so that your 3D library plays again, in full quality, on modern hardware. It is **free, open-source, and unencumbered**. No license, no activation, no trial, no telemetry.
+I built SyLC to get **both eyes** back on screen. It plays MVC discs and files,
+drives a 3D projector, converts ordinary films to stereo in real time and exports
+two-view video. It's free, with no account, activation or paid features.
 
-As far as we know, it is **the only actively-developed, open-source player that truly decodes MVC** — both eyes — and renders it in real HDR.
+## What's new in 5.7.0
 
----
+This release is about films that should have worked, and didn't.
 
-## What makes it unique
+- **Side-by-side and top-bottom H.264 films.** Most carry no 3D tag, and SyLC
+  took them for 2D. It now reads the layout from the file name and checks it
+  against the shape of the picture. Half-SBS and Half-OU keep their proportions.
+- **Your own subtitle files.** Drop an SRT, ASS or SUP file on the window, or
+  open it from the subtitle menu. It appears on every output, in both eyes.
+- **简体中文.** The interface speaks Simplified Chinese when Windows does.
+- **Shutter glasses on a fast screen.** On a display of 240 Hz or more, SyLC can
+  show each eye in turn to Sony infrared glasses. It needs a Leap Motion
+  prepared beforehand, which is a workshop project rather than an accessory:
+  the output stays hidden until you open the list with **Ctrl** held.
+- **A way back from "Out of Range".** If a display refuses frame packing, the
+  desktop returns by itself after 25 seconds.
+- **Slow discs no longer freeze the window**, and the sound keeps its exact pace.
 
-- 🧬 **It doesn't lean on FFmpeg for the hard part.** The 3D is decoded by a custom in-house H.264/**MVC** decoder that reconstructs *both* views — the thing mainstream players can't do.
-- 🎞️ **Every H.264 runs on the in-house decoder.** Not just MVC — plain 2D, **Full-SBS (FSBS)**, and H.264 in **MP4 / AVI / MOV / raw** all decode through edge264 and its pipeline; mpv is only a fallback for other codecs.
-- 🌈 **True HDR, not a tone-mapped fake.** Frames land in a 16-bit-float **scRGB** Direct3D 11 swapchain; a GPU shader does YUV→RGB and the stereo frame-packing in one pass. HDR10/PQ is preserved end to end.
-- 🥽 **Real 3D output.** Frame-packed stereo to a detached window for 3D TVs, projectors and HMDs — plus an embedded 2D preview.
-- 🎯 **Pixel-exact.** The decoder's luma output has been verified byte-for-byte against FFmpeg's base view. It's not "close enough" — it's correct.
-- 🪶 **Self-contained.** One executable, or one portable folder. Nothing to install, no codec packs, no system pollution.
-- 💿 **Archive your discs.** Image the 3D Blu-ray you're watching to a **byte-perfect `.iso`** from inside the player — one click, no admin, no external tool — so a failing optical drive can't take your collection with it.
-- 🔍 **A timeline that shows you where you'll land.** Hover the seek bar and a large preview thumbnail follows your cursor — decoded **in-process by the same engine as playback**, live even during MVC playback and on mounted Blu-ray ISOs. Click, and you land **exactly** on the frame the preview promised.
+Read the [release notes](docs/releases/v5.7.0.md) for upgrade instructions
+and the archive checksum.
 
----
+## And in 5.6.0
 
-## Under the hood
+The test for that release was simple. Could I sit through a film and forget
+I was watching a conversion?
 
-For the curious, here is what is actually happening between the file and your eyes — and why each step was hard enough to be interesting.
+- **Cuts feel steadier.** SyLC gives the first picture of a new shot priority.
+  When the depth map is ready, stereo stays at full strength. If the map is late,
+  depth returns gradually over the next few pictures.
+- **Faces have more shape.** A local 468-point mesh refines the main face in a
+  close-up. Automatic convergence follows the subject more closely. Manual
+  convergence stays where you set it.
+- **Cleaner outlines.** The renderer separates soft foreground edges from the
+  background, reducing broken outlines and doubled edges around hair and profiles.
+- **Human masks arrive sooner.** On a 23.976 fps HDR clip on an RTX 4090,
+  MatAnyone 2 delivered **23.79 new masks/s** in two passes. In each pass,
+  [419 of 430 pictures](#did-the-mask-arrive-in-time) had their own mask in time.
+- **Preview and projection work together.** The player adapts to the time needed
+  to calculate depth, even when the projector supplies the frames. Compatible
+  outputs can reuse the same stereo pair on the GPU.
+- **HDR reaches the timeline.** Pause the pointer for 100 ms to see a preview
+  with the film's brightness settings. FramePack shows one thumbnail per eye.
+  A second click on **AI** closes the menu in the same window.
+- **Check NVIDIA acceleration during playback.** Open **Depth models…** to
+  see the engine in use and its depth update rate. When verifying a model,
+  SyLC now checks that TensorRT itself produced a valid depth map.
+- **Frame-accurate depth for export.** When converting a 2D film to MV-HEVC,
+  the encoder waits for the depth map at each output timestamp.
 
-### 1. The decoder — `edge264`, taught to see in stereo
-The heart of the player is **[edge264](https://github.com/tvlabs/edge264)**, a remarkable single-translation-unit H.264 decoder with hand-written SIMD kernels — **SSE2→AVX2** on x86, **NEON** on ARM. It is fast, lean, and BSD-licensed. But like everything else, it spoke only 2D.
-
-This project extends it into a real **MVC (Annex H)** decoder: a second *dependent* view that predicts itself from the *base* view across the inter-view boundary, a per-view **decoded-picture-buffer** that has to honour `max_dec_frame_buffering` *separately* for each eye, SPS↔Subset-SPS fallback, PPS inheritance, frame-pairing, and graceful buffer-overflow handling so the two eyes never drift apart. Getting two interdependent H.264 bitstreams to march in lockstep, frame for frame, is most of the engineering.
-
-### 2. The demuxer — pulling two eyes out of one container
-A dedicated **C++ demuxer** (pybind11, on top of **libmatroska/libebml**) opens the MKV, finds the MVC track, and de-interleaves the base and dependent NAL units into the exact order the decoder expects — feeding a zero-copy ring buffer so decode never waits on I/O.
-
-The same native module now owns the complete hot path into edge264: it locates the
-decoder DLL, resolves and validates its C ABI, keeps compressed NAL storage alive
-until edge264's completion callback, copies returned planes into owned frame storage,
-and releases the Python GIL while decoding. Normal MVC playback therefore has no
-per-NAL Python/ctypes boundary. The older ctypes decoder remains only as an automatic
-safety fallback if native initialization fails repeatedly.
-
-### 3. The renderer — HDR all the way to the panel, in native C++ D3D11
-Decoded YUV planes are uploaded straight to the GPU. A **Direct3D 11** shader converts colour and assembles the stereo frame inside an **RGBA16F (scRGB)** HDR surface — the format Windows uses for native HDR — so there is no SDR round-trip and no OpenGL→DXGI copy tax. As of **4.1.0 the renderer is a ground-up _native C++ D3D11 engine_** (code-named *Tokyo #3*) that takes decoded planes **straight into D3D11 textures** with no per-frame Python/Qt copy — lower latency and less memory churn. It was pixel-validated byte-for-byte against the previous Qt renderer on real 3D hardware, and now **fully replaces it** — the Qt/RHI path is gone. For **Full-SBS** content each eye is **letterboxed into its frame-pack slot, never stretched**, so per-eye resolution is preserved.
-
-### 4. The real-time problem — and moving the hot path out of Python
-Audio rides on **libmpv**; video is slaved to mpv's clock so the two stay locked. For a long time MVC decode was **single-threaded** (the multiview decoder wasn't thread-safe), which made timing brutal: decoding a single key frame can take ~100 ms, and on a naïve loop that froze the picture once per GOP — a visible hitch every second. The fix was to **decouple presentation from decoding** (a dedicated presenter thread with back-pressure so the buffer absorbs the spikes) and then to wrestle the **CPython GIL** itself — `sys.setswitchinterval(0.0005)` was the decisive change that stopped the decode thread from starving the presenter. Result on a dense scene: **16 fps with 33 % dropped frames → a steady 24 fps with zero drops.**
-
-As of **4.5.0 the decoder itself is multithreaded** — a task-engine race and a scene-cut
-picture-ordering bug were hunted down and fixed. The current native pipeline chooses its
-worker count from the available logical/physical CPU budget (three workers on a typical
-4-core/8-thread Zen 2 handheld) and releases the GIL across native demux/decode calls.
-`SYLC_EDGE264_THREADS` remains available for controlled A/B qualification.
-
-### 5. 2D→3D — one depth engine, many surfaces, and a hard deadline
-
-Turning a flat film into stereo in real time is a scheduling problem before it
-is a machine-learning one. The model is the easy part: **Depth Anything V3**
-infers a depth map, the renderer warps the frame into a stereo pair. The hard
-part is that the answer is due **every 41.7 ms**, forever, while the same GPU is
-also decoding video and drawing two output surfaces.
-
-The pipeline that came out of it looks like this. A **single process-wide
-inference service** owns the model, so attaching more surfaces — embedded
-preview, frame-packed window, two projector eyes, SyLC Cast — never duplicates
-model work; one surface holds a short renewable *input leader* lease and does
-the GPU readback, and everyone consumes the same published map on their own
-device. The service worker overlaps stages deliberately: the GPU infers map *N*
-while the CPU runs boundary refinement, temporal fusion and geometry for map
-*N-1*, with optical flow farmed to a persistent thread pool. Depth is
-**temporally stabilized in video time, not compute time** — the two clocks are
-kept separate on purpose, so a faster or slower GPU changes how *often* the
-depth refreshes, never how the depth *behaves*.
-
-Cuts get special treatment, because a depth map is always a frame or two behind
-the picture it describes. **Three independent observers** report a shot
-boundary: a **look-ahead scout** that runs a miniature analysis of each decoded
-frame far enough ahead of presentation to see the cut coming, the source
-histogram, and the depth residual itself. The renderer flattens disparity
-through the transition rather than warping the first frame of a new shot with
-the previous shot's geometry, and the temporal history, the accumulated
-background plate and the depth EMA all re-prime on the confirmed cut.
-
-Detecting a cut is not the same as detecting a *change*, which is where this
-gets subtle. A flash and a hard cut both spike the same distance measure — so a
-detector armed on a bare threshold can only stay safe against flashes by keeping
-its bar high, and a genuine low-contrast cut below that bar is simply invisible.
-The scout therefore judges by **shape**, not magnitude: it arms on the
-exceedance and confirms on the return to calm, which a flash never does because
-the content after it is the content from before. That distinction is what makes
-the reset at every cut exhaustive rather than merely frequent.
-
-Then there is the contour, which is where a converted film gives itself away. A
-warp that stretches one picture has nothing to put behind a subject it has just
-moved aside, so it smears what is there: a halo around hair, a trail behind
-anything that flies. Since **5.5.1** the renderer draws **two layers wherever
-the depth takes a step** — the near subject and the background behind it are
-warped separately, each in its own colour, and the part of the background the
-subject was hiding is continued instead of stretched. A soft edge (defocus,
-hair) is a *mix* of both sides, so the two layers share that mix rather than
-each keeping a copy of it; the first version did not, and drew the contour
-twice. On a close-up, the stray thin lines along the contour fall from about
-3,200 per eye to about 240, and the contour's frame-to-frame flicker by a
-factor of ten. Away from a depth step nothing changes: a flat area or a gentle
-slope is still one picture.
-
-The honest part: in a blind test on a projector the two layers were preferred
-on sharp subjects — an actor's hair, a tall tower — and indistinguishable
-elsewhere, and the soft-edge refinement, measurable as it is, could not be seen
-at ordinary strength. It stays because it is never worse.
-
-Everything above is instrumented and readable at runtime — the 2D→3D menu
-footer reports the provider, the active preset and grid, the delivered depth
-rate and the age of the current map, and the log carries the full per-stage
-breakdown, down to which region of the depth worker is executing at any instant
-and where a decoded frame was last seen alive. That instrumentation is not
-decoration: the fixes promoted in 5.3.0 were found by reading it, two of them
-turned out to be the opposite of what the symptom suggested, and the freeze
-described below was solved only after the one counter that could have named it
-was finally written.
-
----
-
-## War stories
-
-Months of work hide inside a few one-line fixes. A taste:
-
-- **The "Frankenstein" banding.** Some demanding discs came out sliced with horizontal bands of wrong colour. The cause was buried deep in dequantization: when a picture declared a scaling matrix but supplied no lists and the sequence had none either, the decoder fell back to a **flat-16** matrix instead of the **H.264 default** matrices the spec mandates. One wrong fallback, an entire film corrupted. Fixed in the PPS parser.
-- **The decoder that worked everywhere but Windows.** Every slice failed with `EBADMSG`. The culprit: Windows' `<windows.h>` defines `min`/`max` as **macros**, which silently replaced edge264's own inline `min`/`max` and made the **CABAC** arithmetic diverge bit-for-bit. The fix is three characters — `NOMINMAX` — and finding it took considerably longer than typing it.
-- **The deadlock between two eyes.** Under load the per-view buffers could wedge against each other; it took an entry-guard bypass, a graceful frame-bump path, and a force-complete with chroma concealment to guarantee the stereo pair always advances.
-- **The corruption that wasn't ours.** Some 3D discs played with maddening, repeatable artifacts — a strobing band, a "stair-step" stutter, transient blocks of garbage, always in the same spots. After a long decoder hunt, the truth was humbler and stranger: the **optical drive itself was returning corrupt reads.** Imaging the very same disc to an `.iso` and playing *that* is flawless — the decoder had been right all along. That finding is exactly why 4.0.0 ships a built-in **disc→ISO archiver**: a clean image routes around a dying drive.
-
-- **The 4K film that converted faster than the 1080p one.** A 4K HEVC master hit 24 depth maps per second; the *same film* in 1080p H.264 managed 19.5. Same inference grid, same engine — and the 1080p file's GPU inference was measured **2.3× faster** (9 ms vs 21 ms). A component that is faster inside a system that is slower is never a throughput problem; it is a *phase* problem. The depth engine turned out to be idle-waiting 45 % of every cycle: the readback copy it needs was being issued but **not submitted** — a 1080p frame carries so little GPU work that the driver never accumulated enough to flush its command buffer on its own, so the copy was still unreadable a whole frame later, no work was handed to the engine at all, and it lost 41.7 ms. On the 4K path the heavy per-frame work flushed it implicitly, which is precisely why the *harder* file never missed. One `Flush()` after the copy: stalled hand-offs went from 436 in 1991 to **1**, and the cycle locked to 41.7 ms.
-- **The cut that tore one frame, every time.** Every shot change produced a single wavy, "gravitational-lensing" frame. The cut *detection* was never at fault — it is reliable — and every piece of temporal state (flow, plate, EMA, history) was correctly re-primed. The culprit was the **advisory** that carries the news: it was refreshed by a **10 Hz** timer while frames present at **24 fps**, so it stayed frozen for up to 100 ms. On the first frame of a new shot it still read "a cut is coming in +δ ms" — so the renderer re-opened up to 55 % of the disparity budget and kept filling disocclusions from a background plate made entirely of *the previous shot's* pixels. Dead-reckoning the advisory against its own age puts the deadline back where it belongs.
-- **The seek that cost a second of depth.** Every seek deliberately bounced the adaptive selection back through the square inference grid so the new position could re-earn its verdict. Sound in principle — a film really can switch between Scope and IMAX reels — but on a natively wide master the selection comes from the **coded frame dimensions**, and those belong to the file, not to the position: no seek can invalidate them. The detour was protecting nothing, and charging ~1-3 s of flat-then-square-then-flat depth and two full temporal re-primes for it. Now only a selection derived from an encoded matte still takes the safe route.
-- **The handle that ended the film.** Dragging the range's OUT to the very end of a 3D disc asked the decoder, in pause, for the last picture the disc announces. The disc's stream ends just short of that time: the decoder met the end of the stream first and closed the film, and the Export button waited in grey for a picture that could no longer come. In pause, the end of the stream now keeps the last picture on screen.
-- **The picture that stopped while everything stayed healthy.** The image froze, the audio played on, both windows froze together — and every diagnostic in the log looked fine. It cost two evenings, most of them spent dissecting the depth engine, which turned out to be the *victim*. The blind spot was a single refusal that moved no counter: when the depth worker has not yet taken the previous frame, the service declines the next one and returns silently. So a stalled worker (renderer locked out) and a stalled renderer (worker starving) wrote **byte-identical logs** — every hypothesis built on those counters was unfalsifiable. Two counters split them apart in one reproduction, and the answer was somewhere else entirely: HEVC delivery is a **one-token credit**. The decoder marks a single presentation pending, emits, and waits for the GUI to acknowledge before emitting again. One acknowledgement out of 361 never came back. Over the following 26 seconds the decoder produced 582 frames and dropped **576** of them, while decode, audio and the cut scout all ran at full cadence. A token held past one second is now reclaimed — a permanent freeze becomes a one-second hiccup — and every reclaim is counted and logged, because a guard that hides the defect it works around is worse than the defect. One honest footnote on that deadline: the freeze run showed a healthy round-trip peaking at 276 ms, but a later 4K Scope run peaked at **557 ms** with every credit returned, so one second sits 1.8× above the worst legitimate delay observed rather than the comfortable multiple the first figure implied.
-
-This is the kind of work that doesn't show up in a feature list — but it's the difference between "plays MVC" and *plays MVC correctly, every frame, on every disc.*
-
----
-
-## Features
-
-- **3D MVC playback** — H.264 Stereo High (profile 128), both views decoded in-house.
-- **All H.264 through edge264** — MVC, plain 2D, and **Full-SBS (FSBS)** all decode in-house; **mpv is only a fallback** for non-H.264 codecs or if edge264 can't handle a stream.
-- **Full-SBS (FSBS) 3D** — one H.264 stream carrying both eyes is detected, split, and frame-packed (each eye **letterboxed, not stretched**); a contextual on-screen badge confirms the detected format.
-- **Native C++ Direct3D 11 rendering** with **HDR (PQ and HLG)** preservation and high-quality scaling — the sole render path (the legacy Qt/RHI engine was removed in 4.1.0). **5.5.2 shows HDR in HDR, at last:** the player used to misread Windows' answer and took every display for SDR; it now reads the HDR state of the screen the window is on. An HDR film's highlights are folded into what the panel can really do (ITU-R BT.2390) instead of being cut, and the Picture format menu gains an **HDR brightness**: *As mastered* for a dark room, *Brighter*, or *Like the desktop* (the default), the film at the brightness you gave the Windows desktop. On an SDR display, an HDR film is converted with the same BT.2390 curve, and SDR colours are now decoded exactly as the standard says (video range, BT.709 for HD).
-- **2D→3D AI synthesis** — turn a flat film into stereo 3D in real time. A
-  bundled **Depth Anything V3** model estimates depth from the frames being
-  played and the renderer synthesizes the second eye from it, with temporal
-  stabilization and cut handling so the depth doesn't shimmer or jump at a cut.
-  Three **depth presets** in the 2D→3D menu — **Quality** (Base model, 756×756
-  inference grid), **Balanced** (same model, 518×518) and **Performance**
-  (Small model, 518×518) — trade depth detail against how often the depth map
-  refreshes; switchable during playback and remembered between sessions. Runs
-  on **DirectML** (any Direct3D 11 GPU, nothing to install); an **optional,
-  local, opt-in NVIDIA TensorRT** path lifts that refresh rate by ~1.7-2x on
-  supported cards. It is installed from inside the player — the **Depth
-  models…** dialog detects the GPU, downloads the runtime and either fetches
-  prebuilt engines for it or compiles them locally, then proves a real engine
-  builds and infers correctly on your machine before the player will use it.
-  No Python toolchain, and never required.
-  **5.3.0 makes the conversion coherent as well as real-time.** The converter
-  now combines the restored v5.2.1c image-forming reference with Stereo Lab's
-  cyclopean source ownership and sparse advective MatAnyone2 contours. It also
-  reaches the source cadence on ordinary 1080p H.264 films instead of
-  hovering around 19-20 depth maps per second (see the war story below), it
-  no longer tears the first frame of every new shot, and a click in the
-  timeline no longer costs a second of flat, half-finished depth. On
-  letterboxed or natively wide **Scope** masters it also detects the black
-  bars and infers on a **rectangular grid** — 756×322 instead of 756×756,
-  57 % fewer depth pixels, roughly twice the depth rate for the same picture,
-  because black bars carry no depth worth computing.
-  **5.3.1 makes the reset at every cut exhaustive.** Depth from before a shot
-  change could still survive into the frames after it, because a detector armed
-  on a bare threshold cannot tell a hard cut from a flash and had to stay blind
-  to low-contrast cuts to stay safe against flashes. The scout now judges by
-  shape rather than magnitude, boundaries seen twice no longer clear the
-  temporal history twice, and late boundaries are carried instead of expiring
-  unseen. The same release fixes a rare freeze in which the picture stopped
-  while the audio played on (see the war story below).
-  **5.5.1 cleans the contours.** Wherever the depth takes a step, the subject
-  and the background behind it are now drawn as **two layers**, so hair,
-  silhouettes and tall buildings keep their outline instead of a stretched halo
-  (live playback; on by default). Three quieter mistakes go with it: the depth
-  of an **HDR film** no longer depends on how the display is set, a shot is no
-  longer stabilized **upside down** after a cut every detector missed, and the
-  look-ahead scout now sees the cuts of **dark films**, which never reached its
-  absolute bar. Areas where the depth cannot be trusted stay with their
-  surroundings instead of dropping to the screen plane.
-- **Frame-packed 3D output** (detached window) + embedded 2D view.
-- **Automatic frame packing** *(5.5)* — with a 3D projector or TV attached,
-  turning 3D on is all there is to do: SyLC recognises the 3D display from its
-  EDID, sends the 3D output there fullscreen, switches it to the
-  **1920×2205** frame-packing mode at the film's rate (23.976 / 24 Hz) and
-  gives the desktop mode back afterwards. On NVIDIA GPUs the mode is created
-  in the driver when it is missing — no custom resolution to enter by hand
-  (once per display; the film pauses a few seconds for it). A display that
-  does not declare 3D is left strictly alone. **5.5.1 repairs its cadence:**
-  in 5.5.0, once a seek or a pause had interrupted the picture, a 23.976 Hz
-  frame-packed output was given 23 pictures a second and skipped three frames
-  every three seconds. Every frame is shown again.
-- **Export to Apple spatial video (MV-HEVC)** — a two-view `.mov` for Apple
-  Vision Pro, from a 3D Blu-ray (MVC), a full side-by-side or
-  top-bottom file, an MV-HEVC file (copied when it can be) or a film being
-  converted live in 2D→3D. **5.5.2 exports a part of the film:** *Export a
-  range…* opens a bar above the timeline. Drag its handles or press `I` / `O`:
-  each mark takes the very picture on screen, so what you see is what you get.
-  *Direct copy* cuts an MV-HEVC file without re-encoding (the handles snap to
-  its cut points); *Quality* and *Fast* re-encode the exact range, Blu-ray
-  playlists included. **And HDR stays HDR:** an HDR source (PQ or HLG) is
-  re-encoded in two-view 10-bit HEVC by NVIDIA's own encoder (it needs a GPU
-  that encodes two-view HEVC in 10 bits; elsewhere HDR is kept by the direct
-  copy only), or converted to SDR by the very function the screen uses.
-
-  <p align="center"><img src="assets/range_bar.png" alt="The range bar above the timeline: IN, OUT, duration, Quality | Fast, HDR | SDR, Export" width="900" /></p>
-  <p align="center"><img src="assets/hdr_menus.png" alt="The export menu with Keep HDR / Convert to SDR and Export a range, and the HDR brightness menu" width="560" /></p>
-
-- **Picture format for anamorphic lenses** *(5.5)* — independent horizontal and
-  vertical scaling of the picture, on every output (2D, frame packing, SBS,
-  Top-Bottom, Dual Projector, Glasses). Pick the **film format** (1.85 … 2.55)
-  to stretch the black bars off the panel and the **lens** (1.25x / 1.33x /
-  1.50x) to keep the geometry right; two sliders trim the rest. The lens is
-  remembered for the room, the film format for each title.
-- **Audio passthrough** *(5.5)* — the last row of the audio-track list hands
-  AC-3, E-AC-3, DTS, DTS-HD and TrueHD (Atmos / DTS:X included) to the receiver
-  as an untouched bitstream. A format the output refuses falls back to PCM
-  without stopping the picture.
-- **Broad container support** — **MKV / MP4 / AVI / MOV / FLV / WebM / raw `.h264`** (the native C++ demuxer + a libavformat-backed demuxer), all decoded by edge264.
-- **Raw Blu-ray streams** — plays **SSIF** (3D) and **M2TS** (2D) directly, *no remux*, with frame-accurate seeking.
-- **Open a whole Blu-ray** — point SyLC at a **disc/drive, a BDMV folder, or an `.iso`**; the feature film is auto-detected by **duration-based main-title detection** (3D SSIF preferred, 2D otherwise). ISO images are **auto-mounted without admin rights** and released on exit.
-- **2D Blu-ray → 3D** — flat **H.264, HEVC, VC-1 and MPEG-2** features use the native renderer and can be stereoscopised live; seamless multi-clip playlists keep one continuous movie/audio timeline.
-- **Archive a Blu-ray to ISO** — image the disc you're playing to a **byte-perfect `.iso`** from inside the player (no admin, no external tool); resilient to a flaky drive, with optional **SHA-256** verification.
-- **Non-H.264 compatibility** — VC-1 / MPEG-2 / HEVC… (incl. **2D Blu-rays**) play through libmpv at the correct aspect.
-- **PGS (Blu-ray) subtitles** — streamed in real time, **labelled by language** (from the disc's CLPI), and shown on **both the 3D and the 2D** views.
-- **Timeline preview thumbnails** — hover the seek bar for an instant **320×180 preview** with a time pill, decoded **in-process by edge264** (no external processes). Live during MVC playback, on mounted **Blu-ray ISOs**, and for packed-stereo sources (single eye shown); on physical discs the timeline fills itself from frames already decoded, at zero disc I/O. **Clicking lands exactly on the previewed frame** — Blu-ray open-GOP recovery points included.
-- **Multithreaded in-house decoding** — edge264 uses an adaptive worker count
-  (three on a typical 4C/8T handheld), with `SYLC_EDGE264_THREADS` available for
-  qualification; scene-cut ordering is fixed in the decoder.
-- **Live A/V sync trim** to cancel your system's audio-output latency — nudge it by ear with `[` and `]` (persisted across sessions). True container-PTS timestamps with micro-pacing keep lip-sync honest.
-- **Instant, smooth seeking** — no post-seek lag, audio back immediately, and the preview shows the exact landing frame before you click.
-- **Completely free** — every feature unlocked, forever.
-
-### Keyboard shortcuts
-| Key | Action |
-|---|---|
-| `Space` | Play / Pause |
-| `Esc` | Exit fullscreen |
-| `]` / `[` | Delay / advance the video for A/V sync (±50 ms) |
-| `I` / `O` | *Range bar open:* set IN / OUT on the picture shown |
-| `←` / `→` | *Range bar open:* move the last mark by a picture (`Shift`: a second; *Direct copy*: a cut point) |
-| `Enter` | *Range bar open:* export the range |
-| `Esc` | *Range bar open:* close the bar |
-
----
-
-## Native x64 build — no emulation
-
-| Flavor | Asset | Notes |
-|---|---|---|
-| **Portable folder** | `SyLC_3D_Player_v5.5.2-portable_win-x64.zip` | Unzip anywhere and run `SyLC_3D_Player.exe` — no extraction step, no installer. |
-
-Everything needed to play video — decoder, demuxer, audio, codecs, Python
-runtime — is bundled.
-
-The **2D→3D depth models** are not. Depth Anything V3 weighs 4.61 GB across the
-twenty exported graphs, so they live in a
-[HuggingFace repository](https://huggingface.co/Symphoenix/sylc_TRT) and are
-fetched from inside the player, via **Depth models…** in the 2D→3D menu. Two packs:
-**Small** (960 MB) makes all three depth presets work, **Base** (3.67 GB) is the
-quality upgrade. Downloads resume after an interruption, every file is SHA-256
-verified, and **no account is needed**.
-
-The **human matte** is fetched the same way. It is what keeps the outline of
-the people on screen clean in a 2D→3D conversion: MatAnyone 2, running in a
-PyTorch process of its own beside the player. Click **Human matte** in the
-2D→3D menu, right under **Depth models**, and the player assembles that
-runtime itself — its own Python, PyTorch, MatAnyone 2 and its checkpoints,
-3.09 GB to download and 4.84 GB on disk, every file checked against a pinned
-SHA-256 and fetched from its publisher (python.org, pytorch.org, pypi.org,
-github.com). It needs an **NVIDIA graphics card**, and it is optional: without
-it the conversion runs on depth alone. MatAnyone 2 is its authors' work under
-the **S-Lab License 1.0 (non-commercial use)**; the player shows that licence
-before the first byte and never redistributes any of it.
-
-The Windows module requires **AVX2**. edge264 contains baseline, x86-64-v2 and
-x86-64-v3 implementations and dispatches to the best supported one at runtime. Its
-SIMD hot loop therefore runs natively on Zen 2/Z2 A and other supported AVX2 CPUs:
-real silicon, no translation layer.
-*(The ARM64/NEON port lives in the codebase, but **5.5.2 ships Windows x64 only**.)*
-
----
-
-## System requirements
-
-Ryzen Z2 A / low-power Zen 2 qualification and tuning:
-[docs/Z2A_VALIDATION.md](docs/Z2A_VALIDATION.md).
-
-- **Windows 10/11 (x64)**.
-- A **Direct3D 11**-capable GPU (an HDR display to enjoy HDR).
-- A CPU with **AVX2** (standard since ~2013).
-- Input: a **3D MKV** (MVC track), a **raw Blu-ray stream** (`.ssif` / `.m2ts`), a **BDMV disc/folder**, or a **Blu-ray `.iso`**. Rip with **MakeMKV**, or just point SyLC at the disc. (Other 2D files fall back to libmpv when no native path applies.)
-
-> **No remux required for Blu-rays.** Open the **disc/drive**, the **BDMV folder**, or the **`.iso` directly** — SyLC mounts the image (no admin), finds the feature by duration, and streams its **SSIF (3D) or M2TS (2D)** straight off it. `.iso` opens via *Open file* or drag-and-drop; a disc/folder via the **disc** button or drag-and-drop.
-
----
+The [5.6.0 notes](docs/releases/v5.6.0.md) give the measurements and the
+limits of the conversion.
 
 ## Get started
 
-1. Download the asset for your platform from **Releases**.
-2. Unzip `SyLC_3D_Player_v5.5.2-portable_win-x64.zip` anywhere and run `SyLC_3D_Player.exe`.
-3. For **2D→3D AI conversion**: open the **2D→3D menu → Depth models…** and pick
-   a pack. Start with **Small** (960 MB) — every preset works on it. Skip this
-   if you only play 3D content; nothing else needs it. On an NVIDIA card, the
-   row below it — **Human matte** — installs the optional contour matte in one
-   click (3.09 GB, non-commercial licence).
-4. Open a video or Blu-ray — **MKV**, raw **`.ssif` / `.m2ts`**, **BDMV folder**, or **`.iso`** — via drag-and-drop, **Open file**, or the **disc** button. For a flat Blu-ray, enable **2D→3D** after the native decoder starts.
+You need **Windows 10 or 11 x64**, an **AVX2** CPU and a **Direct3D 11** GPU.
+For stereoscopic projection, connect a compatible 3D display. For HDR, enable
+HDR in Windows on the screen you intend to use.
 
-Nothing to install. Everything — decoder, demuxer, audio, codecs, Python runtime — is bundled.
+1. Download `SyLC_3D_Player_v5.7.0-portable_win-x64.zip` from
+   [Releases](https://github.com/5ymph0en1x/SyLC/releases). Choose the portable
+   ZIP under **Assets**. The source archives are for development.
+2. Extract the entire folder somewhere writable. Run `SyLC_3D_Player.exe`
+   alongside its `runtime`, `models` and `tools` folders. Python and the playback
+   codecs are already included.
+3. Drag a film, a Blu-ray folder or an ISO onto the player. Use the disc button
+   for an optical drive. For an MVC film, enable the 3D output and you're ready.
+   **Native 3D playback needs no AI downloads.**
 
----
+| What you have | What to do |
+|---|---|
+| 3D Blu-ray, BDMV folder, ISO, SSIF or MVC MKV | Open it directly. SyLC decodes the two views recorded on the disc. |
+| Side-by-side or top-bottom video | Check the stereo layout and eye order. Use the matching input mode if detection needs help. |
+| A 2D film or Blu-ray | Open **2D → 3D → Depth models…**, install **Small**, then enable conversion during native playback. |
+| MV-HEVC spatial video | Open the two-view file for playback or use the export range bar to save a clip. |
+
+### Choosing a depth model
+
+SyLC estimates depth locally. Start with **Small**, which supports all three presets.
+**Base** adds detail where the GPU has enough time to process it. Downloads resume
+after an interruption and SyLC checks each file against the [model manifest](models/MANIFEST.json).
+
+| Component | Where to find it | When to use it |
+|---|---|---|
+| DirectML and the two face models | Included in the ZIP | The standard inference engine and close-up refinement |
+| Depth Anything V3 Small | **Depth models…** · about 960 MiB | First conversion, lighter GPUs or higher refresh rates |
+| Depth Anything V3 Base | **Depth models…** · about 3.67 GiB | More detailed depth with Balanced or Quality |
+| NVIDIA TensorRT | **Depth models…** on supported NVIDIA GPUs | Optional inference acceleration |
+| MatAnyone 2 | **Human matte…** · about 3.09 GiB to download | Optional person outlines on supported NVIDIA GPUs, under the [non-commercial S-Lab licence](NOTICE-THIRD-PARTY.md) |
+
+**Performance** uses a smaller model. **Balanced** and **Quality** favour detail.
+On wide films, SyLC can use a rectangular inference grid to avoid spending time
+on black bars. The 2D → 3D menu shows which engine, preset and grid are active.
+
+**Upgrading a TensorRT installation on the same PC?** Close SyLC. If you
+already have a trusted installation, copy the entire `ort_tensorrt` folder,
+including `trt_cache`, beside the new executable. Open **Depth models…**
+with no video loaded and choose **Verify** or **Re-verify**. Allow several
+minutes per engine that needs rebuilding. Repeat after adding a model pack.
+During playback, check **Depth in use**. The engine can vary by model.
+
+### Fine-tuning stereo
+
+Leave the defaults in place for a first viewing. Try one adjustment at a time.
+
+In **AI → Stereo geometry**, choose **Comfort** or **Cinema** as a starting
+point. Adjusting **Depth strength** or **Convergence** clears the checkmark
+and changes the label to **Custom**. Your depth model stays selected.
+
+In the FramePack window, click **AI** again to close the stereo menu.
+
+| Control | What changes |
+|---|---|
+| **Enhance surface depth** | Adds subtle relief within reliable surfaces. Off by default. |
+| **Floating stereo window** | Masks the outer edges of the stereo pair to reduce conflicts where a foreground object meets the screen border. Off by default. |
+| **Temporal fill (experimental)** | Reuses background details visible in earlier pictures when a moving subject uncovers them. |
+
+Depth is an estimate. An occluded face or a profile can interrupt face tracking.
+A slow GPU may briefly show a flat picture after a cut while the next depth
+map arrives. SyLC keeps the film playing and discards the old shot's geometry.
+
+## Playback and projection
+
+- **3D output.** Keep a 2D preview on the desktop while a detached window
+  drives a projector or TV. SyLC also supports side-by-side, top-bottom,
+  dual-projector and glasses modes.
+- **Automatic frame packing.** When the display advertises 3D support, SyLC
+  can select 1920 × 2205 at 23.976 or 24 Hz and restore the desktop mode
+  afterwards. On supported NVIDIA setups, the first use may pause for a few
+  seconds while the driver creates the mode.
+- **HDR and SDR.** The native Direct3D 11 renderer uses a floating-point scRGB
+  surface. PQ and HLG sources follow the output display. The **HDR brightness**
+  menu offers **As mastered**, **Brighter** and **Like the desktop**.
+  SDR displays use the player's BT.2390 tone mapping.
+- **Anamorphic lenses.** Set the lens ratio for your room and the picture format
+  for each title. Independent horizontal and vertical adjustments apply to
+  all outputs.
+- **Audio and subtitles.** Use PCM or pass AC-3, E-AC-3, DTS, DTS-HD and TrueHD
+  bitstreams to a compatible receiver, including Atmos and DTS:X where present.
+  Unsupported bitstreams fall back to PCM. Blu-ray PGS subtitles appear on
+  the preview and the stereo output. So do subtitle files (SRT, ASS and others):
+  drop one on the window, or use **Open a subtitle file…** in the subtitle menu.
+- **Language.** English or Simplified Chinese, following Windows or chosen under
+  **Language / 语言** in the picture format menu.
+- **Navigation and archiving.** Hold the pointer still on the timeline for
+  100 ms to request a preview, including on mounted ISOs. In FramePack,
+  each eye gets one preview. PQ and HLG previews retain HDR on compatible
+  displays and use the player's tone mapping on SDR displays. The disc
+  archiver can save a Blu-ray to an ISO with optional SHA-256 verification.
+
+## Export a film or a scene
+
+**Export to MV-HEVC (.mov)** creates a two-view file for Apple Vision Pro
+and compatible players. Sources include MVC, packed stereo, MV-HEVC and live
+2D → 3D conversion. Use **Export a range…** to mark the scene you want.
+
+<p align="center"><img src="assets/range_bar.png" alt="Range bar with IN and OUT handles, duration and encoding options" width="900" /></p>
+
+**Direct copy** preserves compatible MV-HEVC streams and snaps the marks to
+available cut points. **Quality** and **Fast** re-encode the selected frames.
+Keeping HDR on re-encode needs an NVIDIA encoder capable of two-view 10-bit
+HEVC. **Convert to SDR** uses the same tone mapping as playback.
+
+<p align="center"><img src="assets/hdr_menus.png" alt="HDR options for playback and MV-HEVC export" width="560" /></p>
+
+For 2D → 3D, export uses the active depth grid and crop. The offline engine
+can wait for each picture. Live human masks stay out of the export, so the
+result can differ slightly from playback, particularly at cuts.
+
+### Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `Space` | Play or pause |
+| `Esc` | Close the range bar or exit fullscreen |
+| `[` / `]` | Trim A/V sync in 50 ms steps |
+| `I` / `O` | Set IN or OUT while the range bar is open |
+| `←` / `→` | Move the last mark one picture, or one cut point in Direct copy mode |
+| `Shift` + `←` / `→` | Move the mark by one second |
+| `Enter` | Export the marked range |
+
+## Under the hood
+
+### From disc to projector
+
+The custom build of [edge264](https://github.com/tvlabs/edge264) reconstructs the base and
+dependent H.264/MVC views. The C++ demuxer pairs the pictures and hands them
+to Direct3D 11. The renderer converts YUV to RGB and packs each eye into its own
+slot. The audio clock comes from libmpv.
+
+```text
+MVC disc or file  →  C++ demuxer  →  edge264  →  left + right views  ┐
+Packed stereo     →  decode       →  split    →  left + right views  ├─→  D3D11  →  display
+2D film           →  decode       →  depth    →  stereo synthesis    ┘
+```
+
+The native decoder selects its worker count from the available CPU budget.
+For tuning on low-power Zen 2 hardware, see the [Ryzen Z2 A measurements](docs/Z2A_VALIDATION.md).
+
+### How a 2D frame becomes a stereo pair
+
+A 24 fps film gives the player about 41.7 ms to show each picture. A single depth
+calculation can take longer. SyLC adjusts its lead between two and five pictures.
+With full-rate HEVC matting it can reserve a fourth picture for depth.
+One renderer feeds a shared depth service.
+The preview and projector use the same map for the same presentation,
+even when they run on different Direct3D devices.
+
+A moving silhouette exposes parts of the background that the camera couldn't
+see in that picture. SyLC separates the subject and the background into layers
+at a depth boundary. Version 5.6.0 refines how the two layers share a soft edge
+and how much of the background can be recovered from previous frames.
+
+<details>
+<summary>See how the two-layer renderer works</summary>
+
+The diagram shows the two-layer method introduced in 5.5.1. Follow the
+horizontal rails as the foreground object shifts to the right.
+
+![A single warp stretches the rails at the edge of the subject. Two layers let the background continue behind it.](assets/synth3d_two_layers.png)
+
+</details>
+
+### The cut that looked like an eye swap
+
+For one picture after a cut, it could feel as if the eyes had traded places.
+The captured views told a different story. Both eyes briefly received the
+same flat picture. When depth arrived, the whole stereo separation came back
+at once.
+
+With two windows open, the player could be measuring the preview's lead
+while the projector was supplying depth. The preview correctly reported zero.
+That left the player asking for depth too late. SyLC now follows the output
+doing the work, gives the new shot priority and eases stereo back in only
+when a flat frame was necessary.
+
+On an RTX 4090 with TensorRT, both outputs opened all **13 tested cuts**
+in full stereo with the correct depth map. We also read back the first three
+stereo pairs of each shot. Across 39 pairs, left matched left and right matched
+right on the two outputs, pixel for pixel in luma.
+
+### Did the mask arrive in time?
+
+A perfect outline of the actor's head is of limited use if he's already
+turned it. So I counted how many pictures had their **own** mask by the time
+they reached the screen.
+
+We replayed the same 430 pictures with two HDR outputs. MatAnyone 2 kept its
+1228 × 512 masks. DA3 Base ran at 756 × 322 on TensorRT. The worker now
+receives the video planes through shared memory and can replay CUDA graphs.
+The HEVC decoder can give it a three-picture head start within a confirmed shot.
+
+| RTX 4090 · 23.976 fps HEVC | New masks/s before | New masks/s after | Own mask in time after |
+|---|---:|---:|---:|
+| Playback | 5.29 | **23.79** | **419/430** |
+| Live diagnostics on | 2.72 | 18.57 | 194/430 |
+| Live diagnostics off again | 5.24 | **23.79** | **419/430** |
+
+The diagnostic view draws a fair amount of its own. Switch it off when
+measuring ordinary playback. Rates exclude startup. The last column includes
+every picture, even the first one after the seek. A mask carried forward
+by motion can still help, but earns no second tick on the counter.
+
+In the AI menu, `matte 23.8/24.0 fps` means about 23.8 new masks per second
+over the last two seconds, with 24 requested. The film has its own clock.
+These offscreen tests cover one GPU and specific scenes. The
+[RTX 4090 report](docs/validation/SyLC_5.6.0_RTX4090.md) gives the conditions,
+the separate DirectML comparison and the extra frame of startup after a seek.
+The [development notes](docs/SYNTH3D_DELIVERY.md) and
+[original cut measurements](docs/validation/Synth3D_cuts_5.6.0.csv) trace the
+earlier experiments. Both reports are in French.
+
+<details>
+<summary>More engineering stories from the decoder, the disc drive and the renderer</summary>
+
+**The film that came out in stripes.** A missing scaling list in a picture
+parameter set made the decoder fall back to a flat quantization matrix.
+The stream needed the H.264 default matrices. Correcting that one choice
+removed horizontal bands of wrong colour across the film.
+
+**The bad read that looked like a decoder error.** One disc produced a
+repeatable staircase of damaged blocks. An ISO made from a good read played
+cleanly. That investigation is why SyLC includes a disc archiver with an
+optional checksum.
+
+**The 4K film that finished before the 1080p one.** A UHD HEVC master
+reached 24 depth maps per second. A 1080p H.264 version reached 19.5, even
+though inference on the smaller source took only 9 ms. The lighter frame
+gave the driver too little work to submit a GPU copy. Explicitly flushing
+the copy reduced stalled handoffs from 436 in 1,991 to one on that test.
+
+**The last picture of a Blu-ray.** A playlist can advertise a duration
+slightly longer than the stream. Setting an OUT mark at the very end used
+to close the film while the export bar waited for a picture. At end of
+stream in pause, the player now holds the last decoded picture.
+
+**The freeze that left audio running.** The HEVC decoder waits for the
+interface to acknowledge its last delivery. In one trace, a single lost
+acknowledgement caused 576 of the next 582 pictures to be discarded.
+The player now reclaims a delivery held longer than a second and records
+the event in the log.
+
+</details>
 
 ## Build from source
 
-Everything needed lives in this repository: the Python application, the **decoder sources** (`edge264/`), the **demuxer sources** (`mvc_realtime_demuxer/`), the binaries, and the build scripts. Full details in **[`BUILD.md`](BUILD.md)**.
+The [build guide](BUILD.md) covers Python 3.14, the Windows SDK, MSVC 2022,
+vcpkg and the MSYS2/MinGW build of edge264. The [project layout](docs/PROJECT_LAYOUT.md)
+maps the application, native sources and runtime files.
 
-The short version (x64):
+For a source checkout, copy `mpv-2.dll`, `avcodec-62.dll` and `avfilter-11.dll`
+from the **same release's** portable `runtime` folder into the checkout's
+`runtime` folder. These large files are excluded from Git.
 
-```bat
-:: edge264 decoder (MSYS2 / MinGW64) — portable runtime-dispatched build
-cd edge264
-build_sylc_edge264.bat
-copy /Y edge264_candidate.dll ..\runtime\edge264.dll
-cd ..
-
-:: standalone no-console build (Nuitka + MSVC 2022)
-scripts\build\build_exe_v530.bat
+```powershell
+uv sync --frozen
+.\.venv\Scripts\python.exe SyLC_3D_Player.py
 ```
 
-`scripts/build/build_exe_v530.bat` is the current release script for **v5.5.2** —
-the `v530` in its name is historical, the script stamps `--file-version=5.5.2`
-and is the only script kept in step with the release. It produces a one-folder
-standalone build that bundles `onnxruntime.dll`,
-`DirectML.dll`, `models/MANIFEST.json` and `models/MATTE_MANIFEST.json` — the
-inference runtime and the two download manifests, but no model weights and no
-human-matte runtime.
+After native changes, rebuild the extension and copy the Release `.pyd`
+to `runtime` before packaging. The standalone build uses
+[`scripts/build/build_exe_v530.bat`](scripts/build/build_exe_v530.bat).
+The filename is historical. It stamps **5.7.0** and produces the portable
+folder with the face models and their notices.
 
-The older `scripts/build/build_exe_onefile.bat` is **not part of the v5.5.2 release**. It is
-still stamped 5.0.0 and bundles none of the three files above, so a binary built
-from it reports `models/MANIFEST.json is missing from this install` and cannot
-do AI conversion at all. That is why the release ships one asset, the portable
-folder, and no single-file `.exe`.
+## Licence and credits
 
-Prerequisites: **Python 3.14**, `pip install -r requirements.txt` + `nuitka` +
-`pybind11`, **MSVC 2022**, and **MSYS2/MinGW64 GCC** for edge264. The checked-in
-response files build baseline/v2/v3 objects explicitly; do not replace them with
-`-march=native` for a redistributable release. `BUILD.md` documents the 2D→3D
-prerequisites (ONNX Runtime + DirectML, the per-preset model files) and the
-optional TensorRT flow.
+SyLC is free and open source. See the [project licence](LICENSE),
+[third-party notices](NOTICE-THIRD-PARTY.md) and [face model credits](models/face/NOTICE.txt).
 
----
-
-## Architecture at a glance
-
-```
-   MKV (MVC)
-      │
-      ▼
- ┌──────────────┐   base + dependent NAL units (zero-copy ring buffer)
- │  C++ demuxer │ ───────────────────────────────────────────────►
- │ libmatroska  │
- └──────────────┘
-      │
-      ▼
- ┌──────────────┐   two interdependent H.264 views, decoded in lockstep
- │   edge264    │   (AVX2 on x64 · NEON on ARM64 · GIL released)
- │  MVC decoder │ ───────────────────────────────────────────────►
- └──────────────┘
-      │ YUV planes
-      ▼
- ┌──────────────┐   YUV→RGB + stereo frame-packing in one GPU pass
- │ Native D3D11 │   RGBA16F (scRGB) HDR swapchain
- │  HDR shader  │ ──────────────►  3D display / projector / HMD
- └──────────────┘
-                    audio ── libmpv ──► clock that video is slaved to
-```
-
-*As of 4.1.0 the **native C++ D3D11** renderer above is the sole render path (the Qt/RHI engine was removed); decoded planes go straight into D3D11 textures with no per-frame Python/Qt copy. Full-SBS eyes are letterboxed into the frame-pack slot, not stretched.*
-
----
-
-## License & credits
-
-**Free & open-source.** The **edge264** decoder is **BSD**-licensed (see `edge264/LICENSE_BSD.txt`). SyLC also stands on the shoulders of great GPL/LGPL projects — please honour their licenses when redistributing.
-
-- **[edge264](https://github.com/tvlabs/edge264)** — the fast H.264/AVC decoder this project extends to MVC
-- **[libmpv / mpv](https://mpv.io/)** — audio engine
-- **[libmatroska / libebml](https://www.matroska.org/)** — Matroska demuxing
-- **[FFmpeg](https://ffmpeg.org/)** — `ffprobe` for stream & subtitle analysis
-- **[Qt / PySide6](https://www.qt.io/)** — UI and Direct3D 11 rendering
-- **[Nuitka](https://nuitka.net/)** — standalone compilation
+Thanks to the people behind [edge264](https://github.com/tvlabs/edge264),
+[FFmpeg](https://ffmpeg.org/), [mpv](https://mpv.io/),
+[libmatroska and libebml](https://www.matroska.org/),
+[Qt for Python](https://www.qt.io/), [Nuitka](https://nuitka.net/),
+Depth Anything V3, MediaPipe and MatAnyone 2.
 
 ---
 
 <div align="center">
 
-**Built over months, for the love of the format — and given freely to everyone who refused to let 3D die.**
-
-*If SyLC brought one of your discs back to life, that's the whole reward. Long live open source. 🥂*
+**If SyLC brings one of your discs back to life, that's the whole reward.**
 
 [![Hits](https://hits.sh/github.com/5ymph0en1x/SyLC.svg?view=today-total&style=plastic&labelColor=007ec6)](https://hits.sh/github.com/5ymph0en1x/SyLC/)
+
 </div>

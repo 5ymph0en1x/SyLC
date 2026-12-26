@@ -235,19 +235,23 @@ def disparity(left_y: np.ndarray, right_y: np.ndarray):
 
 
 def _ranks(values: np.ndarray) -> np.ndarray:
-    order = np.argsort(values, kind="stable")
-    ranks = np.empty(values.size, dtype=np.float64)
-    ranks[order] = np.arange(values.size, dtype=np.float64)
-    return ranks
+    # Average ranks for ties. Raster order has no depth significance.
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    mid = counts.cumsum() - (counts + 1.0) * 0.5
+    return mid[inverse]
+
+
+def _rho(a, b):
+    if a.size < 2 or np.ptp(a) == 0 or np.ptp(b) == 0:
+        return None
+    return round(float(np.corrcoef(_ranks(a), _ranks(b))[0, 1]), 4)
 
 
 def _spearman(a: np.ndarray, b: np.ndarray, mask: np.ndarray):
-    mask = mask & np.isfinite(b)
+    mask = mask & np.isfinite(a) & np.isfinite(b)
     if int(mask.sum()) < 0.05 * mask.size:
         return None
-    return round(float(np.corrcoef(_ranks(a[mask].astype(np.float64)),
-                                   _ranks(b[mask].astype(np.float64)))[0, 1]),
-                 4)
+    return _rho(a[mask], b[mask])
 
 
 def predicted_disparity(nearness, safety, convergence):
@@ -267,16 +271,36 @@ def predicted_disparity(nearness, safety, convergence):
     return np.sign(d) * soft * span * budget
 
 
-def local_valve_disparity(nearness, safety, convergence, sigma_frac=0.025):
-    """Simulation of another safety valve: an unsafe texel takes the depth of
-    its NEIGHBOURHOOD (a Gaussian average of the map, sigma = sigma_frac of
-    the width) instead of 8 % of its own disparity. It is then flattened
-    toward what surrounds it -- no disparity step, hence nothing torn --
-    rather than toward the screen plane."""
+def _low_depth(grid):
+    """Match upload_depth_low: integer 16x16 boxes and a 3x3 binomial.
+
+    The last block in either dimension can be smaller (756, 322, ...).
+    """
+    raw = np.rint(grid.astype(np.float64) * 65535).astype(np.int64)
+    rows, cols = (np.arange(0, n, 16) for n in raw.shape)
+    area = np.outer(np.diff(np.r_[rows, raw.shape[0]]),
+                    np.diff(np.r_[cols, raw.shape[1]]))
+    sums = np.add.reduceat(np.add.reduceat(raw, rows, axis=0), cols, axis=1)
+    small = ((sums + area // 2) // area).astype(np.float32)
+    k = np.array([1., 2., 1.], dtype=np.float32)
+    blurred = cv2.sepFilter2D(small, -1, k, k, borderType=cv2.BORDER_REPLICATE)
+    return np.floor((blurred + 8) / 16) / 65535.
+
+
+def local_valve_disparity(nearness, safety, convergence, low=None):
+    """Approximate the local valve on the matched picture's coordinates.
+
+    Given only a picture, blur its active rows. The live comparison passes
+    the low-resolution field derived on the original depth grid.
+    """
     valid = np.isfinite(nearness)
+    if not valid.any():
+        return np.full_like(nearness, np.nan)
     filled = np.where(valid, nearness, float(np.nanmean(nearness)))
-    sigma = max(1.0, sigma_frac * nearness.shape[1])
-    blurred = cv2.GaussianBlur(filled.astype(np.float32), (0, 0), sigma)
+    blurred = low
+    if blurred is None:
+        blurred = cv2.resize(_low_depth(filled), nearness.shape[::-1],
+                             interpolation=cv2.INTER_LINEAR)
     t = np.clip((safety - 0.22) / (0.88 - 0.22), 0.0, 1.0)
     budget = np.nan_to_num(0.08 + 0.92 * (t * t * (3.0 - 2.0 * t)), nan=1.0)
     effective = blurred + budget * (filled - blurred)
@@ -309,7 +333,7 @@ def _nearness_on_picture(nearness, status, match_shape, source_shape):
 
 def compare(real: np.ndarray, real_ok: np.ndarray,
             synth: np.ndarray, synth_ok: np.ndarray):
-    mask = real_ok & synth_ok
+    mask = real_ok & synth_ok & np.isfinite(real) & np.isfinite(synth)
     count = int(mask.sum())
     if count < 0.05 * mask.size:
         return None
@@ -317,14 +341,14 @@ def compare(real: np.ndarray, real_ok: np.ndarray,
     s = synth[mask].astype(np.float64)
     budget_real = float(np.percentile(r, 98) - np.percentile(r, 2))
     budget_synth = float(np.percentile(s, 98) - np.percentile(s, 2))
-    spearman = float(np.corrcoef(_ranks(r), _ranks(s))[0, 1])
+    spearman = _rho(r, s)
     design = np.stack((s, np.ones_like(s)), axis=1)
     (gain, offset), *_ = np.linalg.lstsq(design, r, rcond=None)
     residual = r - (gain * s + offset)
     total = float(np.var(r))
     return {
         "valid_pct": round(100.0 * count / mask.size, 1),
-        "spearman": round(spearman, 4),
+        "spearman": spearman,
         "fit_gain": round(float(gain), 3),
         "fit_offset_pct": round(float(offset), 3),
         "fit_r2": round(1.0 - float(np.var(residual)) / total, 4)
@@ -378,7 +402,8 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
                 capture_every: int, strength: float, convergence: float,
                 app, window, sheet_dir, model_every=0,
                 use_scout=True, sheet_all=False,
-                trace_frames=False, valve_local=True):  # noqa: C901
+                trace_frames=False, valve_local=True, layers=True,
+                volume=False, window_mask=False):  # noqa: C901
     frames = stereo_frames(source, start_s)
     first_left, first_right = next(frames)
     height, width = first_left[0].shape
@@ -393,11 +418,24 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
         renderer.set_source_aspect(width / float(height))
         if hasattr(renderer, "synth3d_set_safety_valve_local"):
             renderer.synth3d_set_safety_valve_local(valve_local)
+        renderer.synth3d_set_contour_layers(layers)
+        renderer.synth3d_set_relief(volume, window_mask)
         if not renderer.set_synth3d(
                 True, strength, convergence, False, str(model),
                 str(ROOT / "ort_tensorrt"), False, 756, grid_w, grid_h,
                 0.0, 0.0, False, True, True):
             raise RuntimeError(renderer.last_error())
+        # A cold TensorRT build can take several minutes. Use the same
+        # number of real warm-up frames in each comparison.
+        deadline = time.monotonic() + 900
+        while True:
+            status = renderer.synth3d_status()
+            if "state=running" in status:
+                break
+            if "state=error" in status or time.monotonic() > deadline:
+                raise RuntimeError(status)
+            app.processEvents()
+            time.sleep(.05)
         period = 1.0 / DEFAULT_FPS
         warm_frames = int(round(warmup_s / period))
         total = warm_frames + int(round(seconds / period))
@@ -416,6 +454,7 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
         next_due = time.perf_counter()
         index = 0
         status = ""
+        gaps, present_ms = [], []
         while index < total:
             while not exhausted and len(ahead) <= SCOUT_LEAD:
                 try:
@@ -463,8 +502,19 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
             renderer.set_video_time_ms(pts_ms)
             if not renderer.set_yuv_frame(*left):
                 raise RuntimeError(renderer.last_error())
+            if ahead and os.environ.get("SYLC_SYNTH3D_DEPTH_LEAD", "1") != "0":
+                advance = min(3, len(ahead))
+                renderer.synth3d_lead(*ahead[advance - 1][0],
+                                      (index + advance) * period * 1000.0)
+            start_present = time.perf_counter()
             if not renderer.present(0):
                 raise RuntimeError(renderer.last_error())
+            if index >= warm_frames:
+                present_ms.append(1000 * (time.perf_counter() - start_present))
+                import re
+                match = re.search(r"\bpts_gap_ms=([-0-9.]+)", renderer.synth3d_status())
+                if match and float(match.group(1)) >= 0.0:
+                    gaps.append(float(match.group(1)))
             app.processEvents()
             if index >= warm_frames and (index - warm_frames) % capture_every == 0:
                 packed = np.asarray(renderer.synth3d_read_plane(8))
@@ -511,6 +561,7 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
         import re as _re
         for key in ("cuts", "cut_bnd", "cut_src", "cut_depth", "cut_sign",
                     "depthres", "depthbase", "conf", "age_ms", "fps",
+                    "pts_gap_ms", "lead_ms", "depth_pts_ms", "flat_copy", "layers",
                     "alpha", "motion", "flow", "history", "stable"):
             found = _re.search(r"\b%s=([^ ]+)" % key, frame_status or "")
             if found:
@@ -530,12 +581,16 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
             # Instrument check: the matcher's reading of the output pair
             # against what the warp was asked to do with this very map.
             predicted = predicted_disparity(near_full, safe_full, convergence)
-            scores["matcher_check"] = _spearman(synth, predicted, synth_ok)
+            low = _nearness_on_picture(_low_depth(nearness), frame_status,
+                                       real.shape, left_y.shape)
+            local = local_valve_disparity(near_full, safe_full, convergence, low)
+            scores["matcher_check"] = _spearman(
+                synth, local if valve_local else predicted, synth_ok)
             # Same ordering score if nothing were flattened, and the share
             # of the picture the safety valve holds near the screen plane.
             scores["spearman_predicted"] = _spearman(real, predicted, real_ok)
             scores["spearman_local_valve"] = _spearman(
-                real, local_valve_disparity(near_full, safe_full, convergence),
+                real, local,
                 real_ok)
             scores["unsafe_pct"] = round(100.0 * float(np.nanmean(
                 safe_full < 0.55)), 1)
@@ -592,9 +647,13 @@ def run_excerpt(source: StereoSource, start_s: float, seconds: float, warmup_s: 
                 f"{source.label}_{int(start_s):05d}s_f{index:04d}.png")), sheet)
     return {
         "start_s": start_s, "frames_scored": len(rows),
+        "pts_gap_count": len(gaps),
+        "pts_gap_p50_p95_ms": np.percentile(gaps, [50, 95]).tolist() if gaps else None,
+        "present_call_p95_p99_ms": np.percentile(
+            present_ms, [95, 99]).tolist() if present_ms else None,
         "source": [width, height], "active_aspect": round(aspect, 3),
         "model": model.name, "depth_fps": field("fps"),
-        "depth_state": field("state"), "prep": field("prep"),
+        "layers": field("layers"), "depth_state": field("state"), "prep": field("prep"),
         "scout_cuts": cuts_seen, "service_cuts": field("cuts"),
         "trace": trace,
         "rows": rows,
@@ -608,6 +667,10 @@ def _median(rows, key):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--volume", action="store_true", help="Enhance surface depth")
+    ap.add_argument("--window-mask", action="store_true", help="Floating stereo window")
+    ap.add_argument("--single-picture", action="store_true",
+                    help="Use the historical single-layer warp")
     ap.add_argument("media", type=Path)
     ap.add_argument("--starts", default="60",
                     help="comma-separated start times in seconds")
@@ -657,6 +720,7 @@ def main() -> int:
     window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     window.resize(480, 270)
     window.move(20, 20)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     window.show()
     app.processEvents()
 
@@ -681,7 +745,8 @@ def main() -> int:
                 args.capture_every, args.strength, args.convergence,
                 app, window, args.sheet_dir, args.model_every,
                 not args.no_scout, args.sheet_all, args.trace,
-                args.valve == "local")
+                args.valve == "local", not args.single_picture,
+                args.volume, args.window_mask)
         except Exception as exc:  # one bad seek must not lose the others
             print(f"{start:8.1f}s  failed: {exc!r}", flush=True)
             continue
@@ -720,7 +785,10 @@ def main() -> int:
     source.close()
     all_deep = [r for e in excerpts for r in e["rows"]
                 if r["real_budget_pct"] >= args.min_real_budget]
+    valid_rhos = [r["spearman"] for r in all_deep if r["spearman"] is not None]
     report = {
+        "layers_requested": not args.single_picture,
+        "volume": args.volume, "floating_window": args.window_mask,
         "media": str(args.media), "feature": str(source.path),
         "base_is_right": source.base_is_right, "strength": args.strength,
         "valve": args.valve,
@@ -736,7 +804,8 @@ def main() -> int:
             "spearman_local_valve_median": _median(all_deep, "spearman_local_valve"),
             "unsafe_pct_median": _median(all_deep, "unsafe_pct"),
             "spearman_p10": round(float(np.percentile(
-                [r["spearman"] for r in all_deep], 10)), 4) if all_deep else None,
+                valid_rhos, 10)), 4) if valid_rhos else None,
+            "undefined_ranks": len(all_deep) - len(valid_rhos),
             "fit_r2_median": _median(all_deep, "fit_r2"),
             "fit_gain_median": _median(all_deep, "fit_gain"),
             "residual_rms_pct_median": _median(all_deep, "residual_rms_pct"),

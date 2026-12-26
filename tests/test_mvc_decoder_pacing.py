@@ -104,6 +104,27 @@ def test_a_late_backlog_is_dropped_in_one_pass_and_the_cycle_still_emits(thread)
     thread._process_presentation_queue()
     assert thread.emitted == [synced]
     assert len(thread.presentation_queue) == 0
+    assert thread._sync_drops == 3
+
+
+def test_large_clock_discontinuity_identifies_the_jumping_clock(thread, caplog):
+    """Reproduce the empty presentation queue from issue #3."""
+    _steady_playback(thread)
+    thread._feature_segments = [{}, {}]
+    _live_audio(thread, 534.0)
+    thread.presentation_queue.append({'timestamp': 534.0})
+    thread._process_presentation_queue()
+    _due(thread)
+    _live_audio(thread, 830.5)
+    thread.presentation_queue.extend({'timestamp': pts} for pts in (534.04, 534.08, 534.12))
+    thread._process_presentation_queue()
+    assert thread._sync_drops == 3 and not thread.presentation_queue
+    assert thread._last_sync_drop_ts > 0 and len(thread.emitted) == 1
+    assert 'video 534.000 -> 534.040s' in caplog.text
+    assert 'mpv raw 830.500s' in caplog.text
+    assert thread._sync_sample[0] - thread._sync_sample[1] < -296
+    thread.seek(1200)
+    assert thread._sync_sample is None
 
 
 def test_an_early_frame_is_eased_not_frozen_when_liquid_pacing_is_on(thread):

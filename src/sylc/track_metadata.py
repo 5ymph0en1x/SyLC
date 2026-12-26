@@ -5,17 +5,40 @@ import os
 import re
 import struct
 
-_TRACK_LANG_NAMES = {
-    'eng': 'English', 'en': 'English', 'fre': 'French', 'fra': 'French', 'fr': 'French',
-    'spa': 'Spanish', 'es': 'Spanish', 'ger': 'German', 'deu': 'German', 'de': 'German',
-    'ita': 'Italian', 'it': 'Italian', 'jpn': 'Japanese', 'ja': 'Japanese',
-    'chi': 'Chinese', 'zho': 'Chinese', 'zh': 'Chinese', 'rus': 'Russian', 'ru': 'Russian',
-    'por': 'Portuguese', 'pt': 'Portuguese', 'dut': 'Dutch', 'nld': 'Dutch', 'nl': 'Dutch',
-    'kor': 'Korean', 'ko': 'Korean', 'ara': 'Arabic', 'ar': 'Arabic', 'pol': 'Polish', 'pl': 'Polish',
-    'swe': 'Swedish', 'dan': 'Danish', 'nor': 'Norwegian', 'fin': 'Finnish', 'cze': 'Czech', 'ces': 'Czech',
-    'hun': 'Hungarian', 'tur': 'Turkish', 'tha': 'Thai', 'hin': 'Hindi', 'heb': 'Hebrew',
-    'ell': 'Greek', 'gre': 'Greek', 'ukr': 'Ukrainian', 'vie': 'Vietnamese', 'ind': 'Indonesian',
-}
+from sylc.i18n import tr
+
+_TRACK_LANG_NAMES = {code: name for name, codes in {
+    tr('English'): 'eng en',
+    tr('French'): 'fre fra fr',
+    tr('Spanish'): 'spa es',
+    tr('German'): 'ger deu de',
+    tr('Italian'): 'ita it',
+    tr('Japanese'): 'jpn ja',
+    tr('Chinese'): 'chi zho zh',
+    tr('Russian'): 'rus ru',
+    # Subtitle files say which script in their name (film.chs.srt, film.zh-TW.srt)
+    tr('Chinese (Simplified)'): 'chs zh-cn zh-hans zh-sg',
+    tr('Chinese (Traditional)'): 'cht zh-tw zh-hant zh-hk',
+    tr('Portuguese'): 'por pt',
+    tr('Dutch'): 'dut nld nl',
+    tr('Korean'): 'kor ko',
+    tr('Arabic'): 'ara ar',
+    tr('Polish'): 'pol pl',
+    tr('Swedish'): 'swe',
+    tr('Danish'): 'dan',
+    tr('Norwegian'): 'nor',
+    tr('Finnish'): 'fin',
+    tr('Czech'): 'cze ces',
+    tr('Hungarian'): 'hun',
+    tr('Turkish'): 'tur',
+    tr('Thai'): 'tha',
+    tr('Hindi'): 'hin',
+    tr('Hebrew'): 'heb',
+    tr('Greek'): 'ell gre',
+    tr('Ukrainian'): 'ukr',
+    tr('Vietnamese'): 'vie',
+    tr('Indonesian'): 'ind',
+}.items() for code in codes.split()}
 
 
 _TRACK_CODEC_NAMES = {
@@ -31,7 +54,7 @@ _TRACK_CODEC_NAMES = {
 }
 
 
-_TRACK_CHANNELS = {1: 'Mono', 2: 'Stereo', 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}
+_TRACK_CHANNELS = {1: tr('Mono'), 2: tr('Stereo'), 3: '2.1', 6: '5.1', 7: '6.1', 8: '7.1'}
 
 
 def _humanize_lang(code):
@@ -91,11 +114,11 @@ def _friendly_track_label(track, kind='audio', lang_map=None):
     if title and not re.match(r'(?i)^track[\s_]*\d+$', title):
         parts.append(f'“{title}”')
     if not parts:
-        parts.append(f'{"Audio" if kind == "audio" else "Subtitle"} {tid}')
+        parts.append(tr('Audio {i}', i=tid) if kind == 'audio' else tr('Subtitle {i}', i=tid))
     if track.get('forced'):
-        parts.append('(forced)')
+        parts.append(tr('(forced)'))
     elif track.get('default'):
-        parts.append('(default)')
+        parts.append(tr('(default)'))
     return ' · '.join(parts)
 
 

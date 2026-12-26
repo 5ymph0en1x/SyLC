@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from PySide6.QtCore import QPoint, Qt
 
 from sylc import window_presentation_mixin as presentation_module
+from sylc.external_subtitles import ExternalSubtitleMixin
 from sylc.window_presentation_mixin import WindowPresentationMixin
 
 
@@ -37,7 +38,7 @@ class _EventBase:
         return ('base-filter', watched, event)
 
 
-class _Harness(WindowPresentationMixin, _EventBase):
+class _Harness(WindowPresentationMixin, ExternalSubtitleMixin, _EventBase):
     def __init__(self):
         self.controls_overlay = _Overlay()
         self.stereo_hud = None
@@ -51,6 +52,7 @@ class _Harness(WindowPresentationMixin, _EventBase):
         self.play_toggles = 0
         self.fullscreen_toggles = 0
         self.played_paths = []
+        self._media_session_id = 0
 
     def isFullScreen(self):
         return self._qt_fullscreen

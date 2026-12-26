@@ -9,6 +9,7 @@ import traceback
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
+from sylc.i18n import tr
 from sylc.mvhevc_export_dialog import MVHEVCExportDialog
 from sylc.stereo_eye_order import LEFT_FIRST, RIGHT_FIRST, UNKNOWN, normalise_eye_order
 from sylc.time_slider import _decide_thumbs_mode
@@ -21,11 +22,11 @@ class ArchiveExportMixin:
     def open_file_dialog(self):
         # MKV (MVC) + Blu-ray raw streams (3D SSIF / 2D M2TS).
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Open a video or Blu-ray ISO",
+            self, tr("Open a video or Blu-ray ISO"),
             "",
-            "Video / Blu-ray (*.mkv *.mk3d *.ssif *.m2ts *.ts *.mp4 *.avi *.iso);;"
+            tr("Video / Blu-ray (*.mkv *.mk3d *.ssif *.m2ts *.ts *.mp4 *.avi *.iso);;"
             "Blu-ray disc image (*.iso);;"
-            "Blu-ray streams (*.ssif *.m2ts *.ts);;All files (*.*)"
+            "Blu-ray streams (*.ssif *.m2ts *.ts);;All files (*.*)")
         )
         if file_path:
             self.play_file(file_path)
@@ -33,7 +34,7 @@ class ArchiveExportMixin:
     def open_disc_dialog(self):
         """Open a 2D or 3D Blu-ray disc/folder and auto-detect its main feature."""
         folder = QFileDialog.getExistingDirectory(
-            self, "Open a Blu-ray — pick the drive (e.g. J:\\) or the BDMV folder", ""
+            self, tr("Open a Blu-ray — pick the drive (e.g. J:\\) or the BDMV folder"), ""
         )
         if folder:
             self.play_file(folder)
@@ -49,7 +50,7 @@ class ArchiveExportMixin:
             logger.error(f"[ARCHIVE] dialog error: {e}")
             import traceback
             traceback.print_exc()
-            self.show_3d_notification(f"Archive error: {e}", success=False)
+            self.show_3d_notification(tr("Archive error: {e}", e=e), success=False)
 
     def _mounted_iso_letters(self):
         """Drive letters of ISOs WE mounted (excluded from archiving — you already have them)."""
@@ -104,13 +105,24 @@ class ArchiveExportMixin:
         # so the thumbnail un-squeezes its display aspect. HEVC refines this later
         # via set_layout(half=) once the SEI/side-data verdict lands.
         half = (_sm == 'sbs' and 0 < _w < 2560) or (_sm == 'tab' and 0 < _h < 1600)
+        from sylc.export_sdr import source_peak_nits, transfer_sel_for
+        metadata = getattr(self, 'video_3d_info', None) or {}
+        trc = metadata.get('video_transfer') or metadata.get('hevc_transfer')
+        # Even a packed AVC file can carry PQ/HLG. Only the avcodec preview
+        # path preserves its 10-bit codes. Keep optical restrictions intact.
+        if mode == 'edge264' and codec == 'h264' and transfer_sel_for(trc, True):
+            mode = 'avcodec'
         svc.configure(
             file_path, dur, mode, optical=is_optical, layout=layout,
-            half=half, codec_name=codec)
+            half=half, codec_name=codec, color_trc=trc, color_space=metadata.get('video_space'),
+            peak_nits=source_peak_nits(
+                metadata.get('hdr_mastering_nits'), metadata.get('hdr_max_cll'), trc))
         slider = self.controls_overlay.time_slider
         # 'avcodec' now = the in-process ThumbnailService too (HEVC via LavfHevcSource,
         # bundled avcodec-62.dll — NO ffmpeg.exe). Only 'off' leaves the provider unset.
-        slider.set_thumbnail_provider(svc if mode in ('edge264', 'avcodec') else None)
+        slider.set_thumbnail_provider(
+            svc if mode in ('edge264', 'avcodec') else None,
+            video_output=lambda: getattr(self, 'mvc_embedded_widget', None))
         slider.set_thumbnails_allowed(mode != 'off')
         logger.info(f"[THUMB] provider={mode} optical={is_optical} for {file_path}")
 
@@ -195,7 +207,7 @@ class ArchiveExportMixin:
             return vol(bd[0])
         return {"found": False, "ready": False, "kind": "volume", "drive": "", "label": "",
                 "length": 0, "iso_path": "",
-                "error": "ISO saving is only possible from a Blu-ray disc."}
+                "error": tr("ISO saving is only possible from a Blu-ray disc.")}
 
     def _begin_archive_lock(self):
         """Lock playback while imaging: stop the player (releases disc handles) and disable
@@ -315,6 +327,17 @@ class ArchiveExportMixin:
                 model, side = self._synth3d_model_path()
             except Exception:
                 model, side = None, 0
+            geometry = {}
+            override = getattr(self, '_synth3d_aspect_override', None)
+            if override and model:
+                base, size, selected = override
+                if (base == os.path.normcase(os.path.abspath(model)) and size == side
+                        and os.path.isfile(selected.model_path)):
+                    model = selected.model_path
+                    geometry = dict(grid_width=int(selected.grid_width),
+                                    grid_height=int(selected.grid_height),
+                                    crop_top=float(selected.crop_top_norm),
+                                    crop_bottom=float(selected.crop_bottom_norm))
             return self._with_playlist({
                 'path': self.current_file_path,
                 'kind': 'synth3d',
@@ -326,9 +349,12 @@ class ArchiveExportMixin:
                     'convergence': float(getattr(self, '_synth3d_convergence', 0.5)),
                     'auto_convergence': bool(getattr(self, '_synth3d_auto_convergence', False)),
                     'temporal_fill': bool(getattr(self, '_synth3d_temporal_fill', False)),
+                    'volume': bool(getattr(self, '_synth3d_volume', False)),
+                    'window': bool(getattr(self, '_synth3d_window', False)),
                     'model_path': str(model or ''),
                     'ort_dir': str(self._synth3d_ort_dir(model) or '') if model else '',
                     'side': int(side or 0),
+                    **geometry,
                 },
             })
         if not self._content_is_3d():
@@ -423,7 +449,7 @@ class ArchiveExportMixin:
                       and not getattr(self, '_archiving', False))
             ov.iso_action.setEnabled(iso_ok)
             ov.iso_action.setToolTip(
-                "" if iso_ok else "Available only for an inserted Blu-ray disc.")
+                "" if iso_ok else tr("Available only for an inserted Blu-ray disc."))
         except Exception:
             pass
         # --- « Exporter en MV-HEVC » ---
@@ -432,31 +458,31 @@ class ArchiveExportMixin:
             desc = self._current_export_source_desc()
             missing = self._export_tools_missing()
             busy = self._export_job is not None and self._export_job.isRunning()
-            title = "Export to MV-HEVC (.mov)"
+            title = tr("Export to MV-HEVC (.mov)")
             if desc is None:
                 enabled = False
                 if self._is_half_packed_source():
-                    tip = ("Half-resolution formats cannot be exported to MV-HEVC "
-                           "(v1 supports Full-SBS/Full-TAB only).")
+                    tip = (tr("Half-resolution formats cannot be exported to MV-HEVC "
+                           "(v1 supports Full-SBS/Full-TAB only)."))
                 else:
-                    tip = ("No exportable 3D source — load an MVC, MV-HEVC, "
+                    tip = (tr("No exportable 3D source — load an MVC, MV-HEVC, "
                            "Full-SBS or Full-TAB file, or enable 2D→3D AI on "
-                           "a 2D video to export an AI conversion.")
+                           "a 2D video to export an AI conversion."))
             elif missing:
                 enabled = False
-                tip = ("Missing export tool: " + ", ".join(missing)
-                       + " (tools\\x265 + tools\\gpac; ffmpeg/ffprobe on PATH).")
+                tip = tr("Missing export tool: {tools} (tools\\x265 + tools\\gpac; "
+                         "ffmpeg/ffprobe on PATH).", tools=", ".join(missing))
             elif busy:
                 enabled = False
-                tip = "An MV-HEVC export is already running."
+                tip = tr("An MV-HEVC export is already running.")
             else:
                 enabled = True
                 tip = ""
                 if (desc.get('kind') == 'mvhevc'
                         and normalise_eye_order(desc.get('eye_order')) != RIGHT_FIRST):
-                    title = "Export to MV-HEVC (no re-encoding)"
+                    title = tr("Export to MV-HEVC (no re-encoding)")
                 elif desc.get('kind') == 'synth3d':
-                    title = "Export to MV-HEVC (2D→3D AI)"
+                    title = tr("Export to MV-HEVC (2D→3D AI)")
             sub.setTitle(title)
             sub.setEnabled(enabled)
             # HDR export (lots 1-2): Keep HDR / Convert to SDR for an HDR source,
@@ -469,11 +495,11 @@ class ArchiveExportMixin:
                 order = normalise_eye_order(
                     desc.get('eye_order') if desc else UNKNOWN)
                 order_label = {
-                    LEFT_FIRST: "Left first",
-                    RIGHT_FIRST: "Right first",
-                    UNKNOWN: "Ask on export",
+                    LEFT_FIRST: tr("Left first"),
+                    RIGHT_FIRST: tr("Right first"),
+                    UNKNOWN: tr("Ask on export"),
                 }[order]
-                eye_menu.setTitle(f"Source eye order  ·  {order_label}")
+                eye_menu.setTitle(tr("Source eye order  ·  {order_label}", order_label=order_label))
                 eye_menu.setEnabled(desc is not None and not busy)
             ma = sub.menuAction()
             if ma is not None:
@@ -502,8 +528,8 @@ class ArchiveExportMixin:
                     session_3d = native_session and self._effective_3d()
                     if not session_3d or renderer is None:
                         cast_ok = False
-                        ctip = ("Available during 3D playback "
-                                "(MultiView / Framepack mode).")
+                        ctip = (tr("Available during 3D playback "
+                                "(MultiView / Framepack mode)."))
                     else:
                         try:
                             avail = bool(renderer.cast_available())
@@ -511,8 +537,8 @@ class ArchiveExportMixin:
                             avail = False
                         cast_ok = avail
                         ctip = "" if avail else (
-                            "Streaming unavailable — no NVENC encoder "
-                            "(NVIDIA GPU) was found.")
+                            tr("Streaming unavailable — no NVENC encoder "
+                            "(NVIDIA GPU) was found."))
                 cast_sub.setEnabled(cast_ok)
                 cma = cast_sub.menuAction()
                 if cma is not None:
@@ -540,7 +566,7 @@ class ArchiveExportMixin:
         if writable and not on_optical:
             return os.path.join(src_dir, name)
         out_dir = QFileDialog.getExistingDirectory(
-            self, "Export to MV-HEVC — destination folder", os.path.expanduser('~'))
+            self, tr("Export to MV-HEVC — destination folder"), os.path.expanduser('~'))
         if not out_dir:
             return None
         return os.path.join(out_dir, name)
@@ -556,7 +582,7 @@ class ArchiveExportMixin:
 
     def _export_picture_label(self, desc, picture):
         if picture == 'sdr':
-            return 'SDR (converted from HDR)'
+            return tr('SDR (converted from HDR)')
         if picture != 'hdr':
             return None
         info = getattr(self, 'video_3d_info', None) or {}
@@ -646,16 +672,14 @@ class ArchiveExportMixin:
         if normalise_eye_order(desc.get('eye_order')) != UNKNOWN:
             return True
         if desc.get('kind') == 'mvc':
-            subject = "the MVC base view"
+            subject = tr("the MVC base view")
         elif desc.get('packing') == 'tab':
-            subject = "the first (top) packed image"
+            subject = tr("the first (top) packed image")
         else:
-            subject = "the first (left) packed image"
+            subject = tr("the first (left) packed image")
         reply = QMessageBox.question(
-            self, "Source eye order",
-            "This source does not contain trustworthy left/right eye metadata.\n\n"
-            f"Is {subject} the LEFT eye?\n\n"
-            "Yes = left eye first   •   No = right eye first",
+            self, tr("Source eye order"),
+            tr("This source does not contain trustworthy left/right eye metadata.\n\nIs {subject} the LEFT eye?\n\nYes = left eye first   •   No = right eye first", subject=subject),
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No
             | QMessageBox.StandardButton.Cancel,
@@ -684,7 +708,7 @@ class ArchiveExportMixin:
         so playback of the same (or any) file continues undisturbed. One export
         job at a time (a second request is politely refused)."""
         if self._export_job is not None and self._export_job.isRunning():
-            self.show_3d_notification("An MV-HEVC export is already running.", success=False)
+            self.show_3d_notification(tr("An MV-HEVC export is already running."), success=False)
             return
         desc = self._current_export_source_desc()
         if desc is None:
@@ -694,17 +718,17 @@ class ArchiveExportMixin:
             # same specific reason rather than the generic "no source" message.
             if self._is_half_packed_source():
                 self.show_3d_notification(
-                    "Half-resolution formats cannot be exported to MV-HEVC "
-                    "(v1 supports Full-SBS/Full-TAB only).", success=False)
+                    tr("Half-resolution formats cannot be exported to MV-HEVC "
+                    "(v1 supports Full-SBS/Full-TAB only)."), success=False)
             else:
                 self.show_3d_notification(
-                    "No exportable 3D source (MVC / MV-HEVC / Full-SBS / Full-TAB).",
+                    tr("No exportable 3D source (MVC / MV-HEVC / Full-SBS / Full-TAB)."),
                     success=False)
             return
         missing = self._export_tools_missing()
         if missing:
             self.show_3d_notification(
-                "Cannot export — missing tool: " + ", ".join(missing), success=False)
+                tr("Cannot export — missing tool: ") + ", ".join(missing), success=False)
             return
         if not self._resolve_unknown_export_eye_order(desc):
             return
@@ -723,8 +747,8 @@ class ArchiveExportMixin:
         if os.path.exists(out_path):
             # Fix #3: the export silently overwrote an existing out_path — confirm first.
             reply = QMessageBox.question(
-                self, "Export to MV-HEVC",
-                f"Overwrite {os.path.basename(out_path)}?",
+                self, tr("Export to MV-HEVC"),
+                tr("Overwrite {out_path}?", out_path=os.path.basename(out_path)),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if reply != QMessageBox.StandardButton.Yes:
@@ -732,7 +756,7 @@ class ArchiveExportMixin:
         try:
             from sylc import mvhevc_exporter as me
         except Exception as e:
-            self.show_3d_notification(f"Export unavailable: {e}", success=False)
+            self.show_3d_notification(tr("Export unavailable: {e}", e=e), success=False)
             return
         opts = {'quality': 'fast' if quality == 'fast' else 'quality'}
         if range_spec:
@@ -774,10 +798,9 @@ class ArchiveExportMixin:
             # but it must never be silent, or the user discovers a mute movie
             # after an hour-long encode they were told had succeeded.
             self.show_3d_notification(
-                f"MV-HEVC export complete, but WITHOUT audio (the source track "
-                f"could not be converted): {out_path}", success=False)
+                tr("MV-HEVC export complete, but WITHOUT audio (the source track could not be converted): {out_path}", out_path=out_path), success=False)
         else:
-            self.show_3d_notification(f"MV-HEVC export complete: {out_path}", success=True)
+            self.show_3d_notification(tr("MV-HEVC export complete: {out_path}", out_path=out_path), success=True)
         logger.info(f"[EXPORT] finished -> {out_path}")
 
     def _on_export_failed(self, reason):
@@ -787,9 +810,9 @@ class ArchiveExportMixin:
             except Exception:
                 pass
         if reason == 'annule':
-            self.show_3d_notification("MV-HEVC export cancelled.", success=False)
+            self.show_3d_notification(tr("MV-HEVC export cancelled."), success=False)
         else:
-            self.show_3d_notification(f"MV-HEVC export failed: {reason}", success=False)
+            self.show_3d_notification(tr("MV-HEVC export failed: {reason}", reason=reason), success=False)
         logger.info(f"[EXPORT] failed: {reason}")
 
     def _export_cleanup(self, job):

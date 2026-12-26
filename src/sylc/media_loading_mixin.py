@@ -8,6 +8,7 @@ import traceback
 from PySide6.QtCore import QEventLoop, QTimer, Slot
 from PySide6.QtWidgets import QApplication
 
+from sylc.i18n import tr
 from sylc.stereo_eye_order import UNKNOWN, normalise_eye_order
 from sylc.video_3d_analyzer import Video3DAnalyzer
 
@@ -56,7 +57,7 @@ class MediaLoadingMixin:
             leaf = os.path.basename(os.path.dirname(normalized))
         if not leaf:
             drive = os.path.splitdrive(normalized)[0]
-            leaf = f"Blu-ray Disc ({drive})" if drive else normalized
+            leaf = tr("Blu-ray Disc ({drive})", drive=drive) if drive else normalized
         stem, extension = os.path.splitext(leaf)
         return stem if extension and stem else leaf
 
@@ -65,7 +66,7 @@ class MediaLoadingMixin:
                  self._media_display_name(resolved_path))
         from sylc.version import APP_TITLE
         self.setWindowTitle(
-            f"{title} — SyLC 3D Player" if title else APP_TITLE)
+            tr("{title} — SyLC 3D Player", title=title) if title else APP_TITLE)
 
     def _dismount_pending_iso(self):
         """Dismount an ISO we just mounted but couldn't use (best-effort)."""
@@ -134,7 +135,7 @@ class MediaLoadingMixin:
             logger.exception("[LOAD] Unhandled load failure for %s", file_path)
             if session_id is not None:
                 self._abort_media_load(
-                    session_id, f"Could not load this source: {exc}")
+                    session_id, tr("Could not load this source: {exc}", exc=exc))
             try:
                 self._dismount_pending_iso()
             except Exception:
@@ -156,7 +157,7 @@ class MediaLoadingMixin:
         if attempt >= 100:  # 10 seconds: mpv initialization should take ~100 ms.
             logger.error("[LOAD] mpv was not ready after 10 seconds")
             self.show_3d_notification(
-                "The playback engine did not initialize.", success=False)
+                tr("The playback engine did not initialize."), success=False)
             return
         QTimer.singleShot(
             100,
@@ -172,7 +173,7 @@ class MediaLoadingMixin:
         """
         original_request = file_path
         if getattr(self, '_archiving', False):
-            self.show_3d_notification("ISO copy in progress — playback unavailable", success=False)
+            self.show_3d_notification(tr("ISO copy in progress — playback unavailable"), success=False)
             return
         # The gate is deliberately BEFORE every reset, mount and processEvents()
         # call.  A rejected re-entrant request must be a true no-op.
@@ -191,6 +192,7 @@ class MediaLoadingMixin:
             return
         self._is_loading_file = True
         session_id = self._begin_media_session(original_request)
+        self._media_request_path = original_request     # where its subtitles are likely to be
         self._pending_media_display_title = self._media_display_name(
             original_request)
         # Reset multi-segment (seamless-branching) feature state for every load; set below
@@ -223,7 +225,7 @@ class MediaLoadingMixin:
             if bluray_disc.is_iso(file_path):
                 already_mounted = bluray_disc.get_iso_mount_drive(file_path)
                 try:
-                    self.show_3d_notification("Mounting Blu-ray ISO…", success=True)
+                    self.show_3d_notification(tr("Mounting Blu-ray ISO…"), success=True)
                     QApplication.processEvents()
                 except Exception:
                     pass
@@ -268,16 +270,16 @@ class MediaLoadingMixin:
                             f"{stable_error}")
                 elif drive:
                     bluray_disc.dismount_iso(file_path)
-                    self.show_3d_notification("ISO has no Blu-ray (BDMV) structure", success=False)
+                    self.show_3d_notification(tr("ISO has no Blu-ray (BDMV) structure"), success=False)
                     self._abort_media_load(session_id)
                     return
                 else:
-                    self.show_3d_notification("Could not mount the ISO", success=False)
+                    self.show_3d_notification(tr("Could not mount the ISO"), success=False)
                     self._abort_media_load(session_id)
                     return
             if os.path.isdir(file_path) or bluray_disc.is_bluray_path(file_path):
                 try:
-                    self.show_3d_notification("Detecting the feature on disc…", success=True)
+                    self.show_3d_notification(tr("Detecting the feature on disc…"), success=True)
                     QApplication.processEvents()
                 except Exception:
                     pass
@@ -316,12 +318,12 @@ class MediaLoadingMixin:
                     # the base view in 2D and this toast would have over-promised.
                     if (self._bd_ssif_interleave_missing and self._bd_dual_file_pair
                             and MVC_SUPPORT_AVAILABLE and NATIVE_RENDER_AVAILABLE):
-                        label = "3D backup (dual-file MVC)"
+                        label = tr("3D backup (dual-file MVC)")
                     elif self._bd_ssif_interleave_missing:
-                        label = "3D disc without SSIF interleave — base view in 2D"
+                        label = tr("3D disc without SSIF interleave — base view in 2D")
                     else:
-                        label = "3D feature" if kind == 'ssif' else "2D feature"
-                    self.show_3d_notification(f"{label}: {os.path.basename(feat)} ({mins:.0f} min)", success=True)
+                        label = tr("3D feature") if kind == 'ssif' else tr("2D feature")
+                    self.show_3d_notification(tr("{label}: {feat} ({mins:.0f} min)", label=label, feat=os.path.basename(feat), mins=mins), success=True)
                     file_path = feat
                     # BD3D authored subtitle depth: PG PID -> offset_sequence_id
                     # from the playlist's STN_table_SS (drives the OFMD depth).
@@ -370,7 +372,7 @@ class MediaLoadingMixin:
                             self._feature_edl_uri = None
                 else:
                     logger.info(f"[DISC] No feature found under: {file_path}")
-                    self.show_3d_notification("No playable feature found on this disc/folder", success=False)
+                    self.show_3d_notification(tr("No playable feature found on this disc/folder"), success=False)
                     self._dismount_pending_iso()
                     self._abort_media_load(session_id)
                     return
@@ -382,7 +384,7 @@ class MediaLoadingMixin:
         if os.path.isdir(file_path):
             logger.warning(f"[DISC] No playable feature resolved from: {file_path}")
             self._dismount_pending_iso()
-            self.show_3d_notification("No playable feature found on this disc/folder", success=False)
+            self.show_3d_notification(tr("No playable feature found on this disc/folder"), success=False)
             self._abort_media_load(session_id)
             return
 
@@ -390,7 +392,7 @@ class MediaLoadingMixin:
             logger.error(f"[LOAD] Resolved feature disappeared or is not ready: {file_path}")
             self._dismount_pending_iso()
             self.show_3d_notification(
-                "The Blu-ray feature is not readable after mounting the ISO.",
+                tr("The Blu-ray feature is not readable after mounting the ISO."),
                 success=False,
             )
             self._abort_media_load(session_id)
@@ -417,7 +419,7 @@ class MediaLoadingMixin:
         # Show loading overlay with animation (hide welcome screen to avoid text overlap)
         self.info_overlay.hide()
         self._update_overlays_geometry()
-        self.loading_overlay.show_loading("Initializing playback...")
+        self.loading_overlay.show_loading(tr("Initializing playback..."))
 
         # CRITICAL: Reset subtitles from previous file to prevent carryover
         if self._subtitle_manager:
@@ -465,7 +467,7 @@ class MediaLoadingMixin:
         except Exception as exc:
             logger.exception("[LOAD] Deferred load failed for %s", file_path)
             self._abort_media_load(
-                session_id, f"Could not initialize this source: {exc}")
+                session_id, tr("Could not initialize this source: {exc}", exc=exc))
             try:
                 self.loading_overlay.hide_loading()
             except Exception:
@@ -506,6 +508,9 @@ class MediaLoadingMixin:
         # SBS/TAB but the old projector windows keep receiving whatever the decoder
         # emits next.
         self._set_dual_projector_enabled(False)
+        close_shutter = getattr(self, '_shutter_film_over', None)
+        if close_shutter is not None:
+            close_shutter()
         # Eye-order overrides are per source.  A right-first choice for one MVC
         # must never silently carry into the next movie — unless it was made
         # for THIS movie: the per-file memory restores it.
@@ -548,7 +553,7 @@ class MediaLoadingMixin:
         self._prime_mpv_time_pos(None)
 
         # STEP 1: Quick analysis to detect if MVC (DON'T start decoder yet!)
-        self.loading_overlay.set_status("Analyzing 3D structure...")
+        self.loading_overlay.set_status(tr("Analyzing 3D structure..."))
         self.video_3d_info = Video3DAnalyzer.analyze_file(file_path)
         is_mvc = self.video_3d_info.get('stereo_mode') == 'mvc'
         self._mvc_file_detected = is_mvc
@@ -582,7 +587,7 @@ class MediaLoadingMixin:
         if not self._session_is_current(session_id):
             return
         logger.info("[PGS] Starting pre-extraction of PGS subtitles...")
-        self.loading_overlay.show_loading("Extracting subtitles...", progress_mode=True)
+        self.loading_overlay.show_loading(tr("Extracting subtitles..."), progress_mode=True)
         self._pgs_startup_pending_session = session_id
 
         # Clear any previously cached extraction
@@ -725,7 +730,7 @@ class MediaLoadingMixin:
         self._media_cancel_event.set()
         self._abort_media_load(
             session_id,
-            "Subtitle extraction timed out; playback was not started.")
+            tr("Subtitle extraction timed out; playback was not started."))
         self.loading_overlay.hide_loading()
 
     def _mpv_source_for(self, file_path):
@@ -741,7 +746,7 @@ class MediaLoadingMixin:
         if not self._session_is_current(owner):
             return
         logger.info(f"[LOAD] _configure_and_start_playback called for {file_path}")
-        self.loading_overlay.set_status("Starting playback...")
+        self.loading_overlay.set_status(tr("Starting playback..."))
         try:
             # Configure 3D mode (this starts MVC decoder if needed)
             # video_3d_info was already set in _continue_play_file
@@ -901,6 +906,9 @@ class MediaLoadingMixin:
                 200, _update_timeline_and_start_playback, owner)
 
             if self.is_3d_enabled:
+                recall_shutter = getattr(self, '_shutter_recall', None)
+                if recall_shutter is not None:
+                    recall_shutter()
                 self.configure_3d_output(True, self.current_stereo_mode)
 
             logger.info("[LOAD] File loaded successfully")
@@ -909,7 +917,7 @@ class MediaLoadingMixin:
         except Exception as exc:
             logger.exception("[LOAD] Playback configuration failed for %s", file_path)
             self.has_media = False
-            self._abort_media_load(owner, f"Playback initialization failed: {exc}")
+            self._abort_media_load(owner, tr("Playback initialization failed: {exc}", exc=exc))
             try:
                 self.loading_overlay.hide_loading()
             except Exception:
@@ -979,7 +987,7 @@ class MediaLoadingMixin:
         # NOTE: The duration will be updated by _update_timeline_and_start_playback after MPV loads
 
         if self.video_3d_info.get('analysis_error'):
-            self.show_3d_notification("3D analysis via ffprobe failed.", success=False)
+            self.show_3d_notification(tr("3D analysis via ffprobe failed."), success=False)
 
         # D1: 3D controls (button + dropdown) are gated by _update_3d_button_state — enabled
         # only for genuine 3D content, greyed for 2D. (Previously force-enabled here to allow a
@@ -989,14 +997,15 @@ class MediaLoadingMixin:
 
         if self.video_3d_info['is_3d'] and self.video_3d_info['stereo_mode'] != 'none':
             stereo_mode = self.video_3d_info['stereo_mode']
-            # Index mapping: 0=MVC, 1=Side-by-Side, 2=Top-Bottom, 3=Dual Projector, 4=Glasses
+            # Index mapping: 0=MVC, 1=Side-by-Side, 2=Top-Bottom, 3=Dual Projector, 4=Glasses,
+            # 5=Shutter glasses (last: the entry is only there with a fast screen)
             # The COMBO starts on the viewer's remembered presentation for this
             # file when one exists (per-file memory); the decoder configuration
             # below keeps following the detected CONTENT mode regardless.
             _choose = getattr(self, '_choose_initial_stereo_mode', None)
             ui_mode = _choose(stereo_mode) if _choose else stereo_mode
             mode_index = {'mvc': 0, 'sbs': 1, 'tab': 2, 'dual': 3,
-                          'glasses': 4}.get(ui_mode, 0)
+                          'glasses': 4, 'shutter': 5}.get(ui_mode, 0)
             self.controls_overlay.stereo_mode_combo.setCurrentIndex(mode_index)
             # A REMEMBERED pick must be latched even when the combo was already
             # showing it (setCurrentIndex emits nothing then — measured: the
@@ -1005,8 +1014,8 @@ class MediaLoadingMixin:
             if ((getattr(self, '_file_memory', None) or {}).get('stereo_mode') == ui_mode
                     and self.current_stereo_mode != ui_mode):
                 self.change_stereo_mode(ui_mode)
-            mode_names = {'mvc': 'MultiView', 'sbs': 'Side-by-Side', 'tab': 'Top-Bottom'}
-            self.show_3d_notification(f"3D File: {mode_names.get(stereo_mode, stereo_mode.upper())}", success=True,
+            mode_names = {'mvc': tr('MultiView'), 'sbs': tr('Side-by-Side'), 'tab': tr('Top-Bottom')}
+            self.show_3d_notification(tr("3D File: {stereo_mode}", stereo_mode=mode_names.get(stereo_mode, stereo_mode.upper())), success=True,
                                       permanent=True)
 
             # Always start MVC decoder for MVC content (required for SSIF 2D playback)
@@ -1070,7 +1079,7 @@ class MediaLoadingMixin:
         else:
             # 2D content detected
             self.controls_overlay.clear_format_badge()  # no 3D badge for 2D content
-            self.show_3d_notification("2D content detected", success=True, permanent=True)
+            self.show_3d_notification(tr("2D content detected"), success=True, permanent=True)
 
             # === Native 2D path ===
             # Interlaced flat Blu-ray H.264 transport streams use generic avcodec:
@@ -1112,7 +1121,7 @@ class MediaLoadingMixin:
                         self.mvc_embedded_widget.set_stereo_mode('2d')
                     if self.framepacking_window:
                         self.framepacking_window.display_widget.set_stereo_mode('2d')
-                    self.show_3d_notification("2D edge264 decoder active", success=True, permanent=True)
+                    self.show_3d_notification(tr("2D edge264 decoder active"), success=True, permanent=True)
                 except Exception as e:
                     # edge264 first, mpv only on failure (unified fallback path).
                     self._fallback_from_edge264(reason=f"2D edge264 init failed: {e}")

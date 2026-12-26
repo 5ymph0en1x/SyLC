@@ -36,11 +36,47 @@ const char* of_status_name(NV_OF_STATUS status) {
     }
 }
 
-std::string cuda_error(CUresult result, const char* operation) {
+// Resolve the exact versioned entry points selected by cuda.h. Keep the
+// driver optional, including on hosts with no NVIDIA display driver.
+struct Driver {
+    decltype(&::cuGetErrorName) cuGetErrorName = nullptr;
+    decltype(&::cuGetErrorString) cuGetErrorString = nullptr;
+    decltype(&::cuInit) cuInit = nullptr;
+    decltype(&::cuDeviceGet) cuDeviceGet = nullptr;
+    decltype(&::cuCtxCreate) cuCtxCreate = nullptr;
+    decltype(&::cuCtxSetCurrent) cuCtxSetCurrent = nullptr;
+    decltype(&::cuMemcpy2D) cuMemcpy2D = nullptr;
+    decltype(&::cuCtxSynchronize) cuCtxSynchronize = nullptr;
+    decltype(&::cuCtxDestroy) cuCtxDestroy = nullptr;
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    bool load() {
+        module = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return false;
+#define SYLC_DRIVER_SYMBOL(fn) fn = reinterpret_cast<decltype(fn)>(GetProcAddress(module, #fn)); if (!fn) return false
+#define SYLC_DRIVER_LOAD(fn) SYLC_DRIVER_SYMBOL(fn)
+        SYLC_DRIVER_LOAD(cuGetErrorName);
+        SYLC_DRIVER_LOAD(cuGetErrorString);
+        SYLC_DRIVER_LOAD(cuInit);
+        SYLC_DRIVER_LOAD(cuDeviceGet);
+        SYLC_DRIVER_LOAD(cuCtxCreate);
+        SYLC_DRIVER_LOAD(cuCtxSetCurrent);
+        SYLC_DRIVER_LOAD(cuMemcpy2D);
+        SYLC_DRIVER_LOAD(cuCtxSynchronize);
+        SYLC_DRIVER_LOAD(cuCtxDestroy);
+#undef SYLC_DRIVER_LOAD
+#undef SYLC_DRIVER_SYMBOL
+        return true;
+    }
+    ~Driver() { if (module) FreeLibrary(module); }
+#endif
+};
+
+std::string cuda_error(const Driver& driver, CUresult result, const char* operation) {
     const char* name = nullptr;
     const char* text = nullptr;
-    cuGetErrorName(result, &name);
-    cuGetErrorString(result, &text);
+    driver.cuGetErrorName(result, &name);
+    driver.cuGetErrorString(result, &text);
     std::ostringstream out;
     out << operation << ": " << (name ? name : "CUDA error");
     if (text) out << " (" << text << ")";
@@ -50,6 +86,7 @@ std::string cuda_error(CUresult result, const char* operation) {
 }  // namespace
 
 struct NvofFlow::Impl {
+    Driver driver;
 #ifdef _WIN32
     HMODULE module = nullptr;
 #endif
@@ -144,7 +181,11 @@ bool NvofFlow::initialize(int width, int height, const std::string& perf,
     return false;
 #else
     Impl& state = *impl_;
-    state.module = LoadLibraryW(L"nvofapi64.dll");
+    if (!state.driver.load()) {
+        error = "CUDA driver unavailable or incompatible";
+        return false;
+    }
+    state.module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!state.module) {
         error = "nvofapi64.dll is not installed";
         return false;
@@ -155,24 +196,24 @@ bool NvofFlow::initialize(int width, int height, const std::string& perf,
         error = "NvOFAPICreateInstanceCuda is missing from nvofapi64.dll";
         return false;
     }
-    CUresult cu = cuInit(0);
+    CUresult cu = state.driver.cuInit(0);
     if (cu != CUDA_SUCCESS) {
-        error = cuda_error(cu, "cuInit");
+        error = cuda_error(state.driver, cu, "cuInit");
         return false;
     }
     CUdevice device = 0;
-    cu = cuDeviceGet(&device, 0);
+    cu = state.driver.cuDeviceGet(&device, 0);
     if (cu != CUDA_SUCCESS) {
-        error = cuda_error(cu, "cuDeviceGet");
+        error = cuda_error(state.driver, cu, "cuDeviceGet");
         return false;
     }
 #if CUDA_VERSION >= 13000
-    cu = cuCtxCreate(&state.context, nullptr, 0, device);
+    cu = state.driver.cuCtxCreate(&state.context, nullptr, 0, device);
 #else
-    cu = cuCtxCreate(&state.context, 0, device);
+    cu = state.driver.cuCtxCreate(&state.context, 0, device);
 #endif
     if (cu != CUDA_SUCCESS) {
-        error = cuda_error(cu, "cuCtxCreate");
+        error = cuda_error(state.driver, cu, "cuCtxCreate");
         return false;
     }
     NV_OF_STATUS status = create_api(NV_OF_API_VERSION, &state.api);
@@ -252,9 +293,9 @@ bool NvofFlow::estimate(const uint8_t* input, int input_stride,
         error = "NVOFA estimate called with an invalid session/frame";
         return false;
     }
-    CUresult cu = cuCtxSetCurrent(state.context);
+    CUresult cu = state.driver.cuCtxSetCurrent(state.context);
     if (cu != CUDA_SUCCESS) {
-        error = cuda_error(cu, "cuCtxSetCurrent");
+        error = cuda_error(state.driver, cu, "cuCtxSetCurrent");
         return false;
     }
     auto upload = [&](CUdeviceptr destination, uint32_t pitch,
@@ -269,8 +310,8 @@ bool NvofFlow::estimate(const uint8_t* input, int input_stride,
         copy.dstPitch = pitch;
         copy.WidthInBytes = static_cast<size_t>(state.width);
         copy.Height = static_cast<size_t>(state.height);
-        const CUresult result = cuMemcpy2D(&copy);
-        if (result != CUDA_SUCCESS) error = cuda_error(result, name);
+        const CUresult result = state.driver.cuMemcpy2D(&copy);
+        if (result != CUDA_SUCCESS) error = cuda_error(state.driver, result, name);
         return result == CUDA_SUCCESS;
     };
     if (!upload(state.input_ptr,
@@ -293,9 +334,9 @@ bool NvofFlow::estimate(const uint8_t* input, int input_stride,
             "nvOFExecute", error)) {
         return false;
     }
-    cu = cuCtxSynchronize();
+    cu = state.driver.cuCtxSynchronize();
     if (cu != CUDA_SUCCESS) {
-        error = cuda_error(cu, "cuCtxSynchronize");
+        error = cuda_error(state.driver, cu, "cuCtxSynchronize");
         return false;
     }
     const size_t count = static_cast<size_t>(state.output_width) *
@@ -314,8 +355,8 @@ bool NvofFlow::estimate(const uint8_t* input, int input_stride,
         copy.dstPitch = destination_pitch;
         copy.WidthInBytes = row_bytes;
         copy.Height = rows;
-        const CUresult result = cuMemcpy2D(&copy);
-        if (result != CUDA_SUCCESS) error = cuda_error(result, name);
+        const CUresult result = state.driver.cuMemcpy2D(&copy);
+        if (result != CUDA_SUCCESS) error = cuda_error(state.driver, result, name);
         return result == CUDA_SUCCESS;
     };
     if (!download(packed.data(),
@@ -353,7 +394,7 @@ bool NvofFlow::estimate(const uint8_t* input, int input_stride,
 void NvofFlow::shutdown() {
     if (!impl_) return;
     Impl& state = *impl_;
-    if (state.context) cuCtxSetCurrent(state.context);
+    if (state.context) state.driver.cuCtxSetCurrent(state.context);
     auto destroy_buffer = [&](NvOFGPUBufferHandle& buffer) {
         if (buffer && state.api.nvOFDestroyGPUBufferCuda)
             state.api.nvOFDestroyGPUBufferCuda(buffer);
@@ -366,7 +407,7 @@ void NvofFlow::shutdown() {
     if (state.handle && state.api.nvOFDestroy)
         state.api.nvOFDestroy(state.handle);
     state.handle = nullptr;
-    if (state.context) cuCtxDestroy(state.context);
+    if (state.context) state.driver.cuCtxDestroy(state.context);
     state.context = nullptr;
 #ifdef _WIN32
     if (state.module) FreeLibrary(state.module);

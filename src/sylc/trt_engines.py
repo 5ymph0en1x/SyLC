@@ -84,6 +84,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from sylc import trt_fetcher
+from sylc.i18n import tr
 
 # The hidden argv token the frozen player answers by running `probe_main`.
 # SyLC_3D_Player.py's `__main__` block matches this literal before it does
@@ -448,8 +449,7 @@ def fetch_engines(dest_dir, entries, *, progress=None, cancel=None, opener=None)
                     handle.write(block)
                     done += len(block)
                     if progress is not None:
-                        progress(f"Downloading prebuilt engines — "
-                                 f"{entry.name}", min(done, needed), needed)
+                        progress(tr("Downloading prebuilt engines — {entry}", entry=entry.name), min(done, needed), needed)
             actual = os.path.getsize(part)
             if entry.size and actual != entry.size:
                 raise TrtEngineError(
@@ -653,18 +653,25 @@ def probe_graph(graph, ort_dir, *, timeout_s=PROBE_TIMEOUT_S, runner=None,
         verdict = str(payload.get("result") or "")
         detail = str(payload.get("detail") or verdict)
         if returncode == 0 and verdict == "OK":
+            # A standalone diagnostic can intentionally target DirectML.
+            # Only a TensorRT session can qualify a graph for its cache.
+            if payload.get("provider") != "TensorRT":
+                actual = payload.get("provider") or "unknown"
+                return result(False, f"Expected TensorRT, got {actual}. {detail}")
             return result(True, detail)
         return result(False, f"{detail} (returncode={returncode})")
     if any(f"RESULT={name}" in output
            for name in ("OK", "EXCEPTION", "VALUE_GATE_FAILED", "TIMEOUT")):
         # The child stayed alive long enough to diagnose itself but could not
-        # write its result file. Its own words are still the answer: reaching a
-        # RESULT= line at all means the build and the value gate both ran to a
-        # verdict. The file is a robustness channel for a GUI-subsystem binary,
-        # not a second gate -- treating a printed RESULT=OK as a failure would
-        # deny TensorRT to a machine whose temp directory merely misbehaved.
-        return result(returncode == 0 and "RESULT=OK" in output,
-                      _probe_verdict(output))
+        # write its result file. Require the same provider on the successful
+        # verdict itself, never a mention in an unrelated ORT warning.
+        verified = any(
+            part.strip().split()[:2] == ["RESULT=OK", "provider=TensorRT"]
+            for line in output.splitlines() for part in line.split("|"))
+        detail = _probe_verdict(output)
+        if returncode == 0 and not verified:
+            detail = f"TensorRT provider not confirmed. {detail}"
+        return result(returncode == 0 and verified, detail)
     return result(False,
                   f"the engine probe process exited ABNORMALLY "
                   f"(returncode={returncode}, no result file and no graceful "
@@ -771,10 +778,11 @@ def verify_runtime(ort_dir, graphs, *, timeout_s=PROBE_TIMEOUT_S, progress=None,
         def report(elapsed_in_graph, _index=index, _graph=graph):
             if progress is not None:
                 progress(
-                    f"Building {_graph.name} at {_graph.width}x{_graph.height} "
-                    f"— graph {_index} of {total}, "
-                    f"{_duration(elapsed_in_graph)} on this one, "
-                    f"{_duration(time.monotonic() - started)} in total",
+                    tr("Building {graph} at {size} — graph {index} of {total}, "
+                       "{spent} on this one, {spent_total} in total",
+                       graph=_graph.name, size=f"{_graph.width}x{_graph.height}",
+                       index=_index, total=total, spent=_duration(elapsed_in_graph),
+                       spent_total=_duration(time.monotonic() - started)),
                     _index - 1, total)
 
         report(0.0)
@@ -782,9 +790,10 @@ def verify_runtime(ort_dir, graphs, *, timeout_s=PROBE_TIMEOUT_S, progress=None,
                              tick=report)
         results.append(result)
         if progress is not None:
-            progress(f"{'Built' if result.ok else 'FAILED'} {graph.name} "
-                     f"({index} of {total}) in {_duration(result.elapsed)}",
-                     index, total)
+            line = (tr("Built {graph} ({index} of {total}) in {spent}") if result.ok else
+                    tr("FAILED {graph} ({index} of {total}) in {spent}"))
+            progress(line.format(graph=graph.name, index=index, total=total,
+                                 spent=_duration(result.elapsed)), index, total)
     ok = all(r.ok for r in results)
     if ok:
         marker_path = write_verified_marker(ort_dir, results)
@@ -867,8 +876,8 @@ def _probe_engine(model, ort_dir, width, height):
         kwargs = {"side": width}
         if height != width:
             kwargs.update(grid_width=width, grid_height=height)
-        depth = mvc_demuxer_cpp.depth_infer_test(
-            model, ort_dir, _rgb_scene(), **kwargs)
+        depth, provider = mvc_demuxer_cpp.depth_infer_test(
+            model, ort_dir, _rgb_scene(), return_provider=True, **kwargs)
     except Exception as exc:
         return {"result": "EXCEPTION",
                 "elapsed": time.monotonic() - started,
@@ -891,16 +900,16 @@ def _probe_engine(model, ort_dir, width, height):
                       int(130 * sx):int(625 * sx)].mean())
     gate = f"VALUE_GATE sq={square:.4f} sky={sky:.4f}"
     if not (square > sky):
-        return {"result": "VALUE_GATE_FAILED", "elapsed": elapsed,
+        return {"result": "VALUE_GATE_FAILED", "provider": provider, "elapsed": elapsed,
                 "sq": square, "sky": sky,
-                "detail": f"{gate} | RESULT=VALUE_GATE_FAILED "
+                "detail": f"{gate} | RESULT=VALUE_GATE_FAILED provider={provider} "
                           f"elapsed={elapsed:.3f} sq={square:.4f} "
                           f"sky={sky:.4f} (polarity inverted/degenerate -- the "
                           f"engine built cleanly but produced numerically wrong "
                           f"output)"}
-    return {"result": "OK", "elapsed": elapsed, "sq": square, "sky": sky,
+    return {"result": "OK", "provider": provider, "elapsed": elapsed, "sq": square, "sky": sky,
             "shape": list(depth.shape),
-            "detail": f"{gate} | RESULT=OK elapsed={elapsed:.3f} "
+            "detail": f"{gate} | RESULT=OK provider={provider} elapsed={elapsed:.3f} "
                       f"shape={tuple(depth.shape)} sq={square:.4f} "
                       f"sky={sky:.4f}"}
 

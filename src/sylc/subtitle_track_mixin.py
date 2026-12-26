@@ -7,6 +7,7 @@ import traceback
 
 from PySide6.QtCore import Slot
 
+from sylc.i18n import tr
 from sylc.track_metadata import (
     _find_clpi_for_media, _friendly_track_label, _humanize_lang,
     _parse_clpi_languages,
@@ -135,6 +136,8 @@ class SubtitleTrackMixin:
                 logger.exception("[SUBTITLE] Could not disable PGS overlay")
         self._active_pgs_track_index = None
         self._disable_text_subtitles()
+        self._active_external_sub = None        # see external_subtitles
+        self._external_depth_is_own = False
 
         player = getattr(self, 'player', None)
         if player is not None:
@@ -148,6 +151,16 @@ class SubtitleTrackMixin:
 
     def change_subtitle_track(self, track_id):
         logger.info(f"[SUBTITLE] change_subtitle_track called with track_id={track_id}")
+        # A subtitle file of its own (see external_subtitles): the negative of
+        # its mpv track number.
+        if self.has_media and self.player and int(track_id or 0) < 0:
+            try:
+                self._select_external_subtitle(-int(track_id))
+            except Exception:
+                logger.exception("[EXT-SUBS] could not switch to the file")
+            return
+        self._active_external_sub = None
+        self._external_depth_is_own = False
         # Per-file memory: the pick is stable per title (same enumeration on
         # every load of the same media). 0 = subtitles off, also remembered.
         # The id space differs between the streaming combo (1-based index) and
@@ -251,7 +264,7 @@ class SubtitleTrackMixin:
                         # Disable MPV subtitles + any text overlay
                         self._disable_text_subtitles()
                         self.player.sid = 'no'
-                        self.show_3d_notification(f"Streaming: {streaming_track.get('name')}", success=True)
+                        self.show_3d_notification(tr("Streaming: {name}", name=streaming_track.get('name')), success=True)
                         return
 
                     elif streaming_track and self._text_subtitle_renderer is not None \
@@ -327,7 +340,7 @@ class SubtitleTrackMixin:
                                     display_widget = self.mvc_embedded_widget
                             logger.debug(f"[PGS] Using display widget: {display_widget.__class__.__name__ if display_widget else 'None'}")
                             self._connect_subtitle_to_widget(display_widget)
-                            self.show_3d_notification(f"Subtitles: {self._subtitle_manager.subtitle_count} cues", success=True)
+                            self.show_3d_notification(tr("Subtitles: {count} cues", count=self._subtitle_manager.subtitle_count), success=True)
                         else:
                             # Need to extract this track (not pre-extracted)
                             logger.info(f"[PGS] Track {pgs_track.index} not pre-extracted, extracting now...")
@@ -373,7 +386,7 @@ class SubtitleTrackMixin:
             return
 
         # Show notification that extraction is starting (can take 1-2 minutes)
-        self.show_3d_notification("Extracting subtitles (1-2 min)...", success=True)
+        self.show_3d_notification(tr("Extracting subtitles (1-2 min)..."), success=True)
         logger.info(f"[PGS] Starting extraction for track {pgs_track.index}")
 
         # Capture every input now.  A worker must never consult mutable
@@ -409,7 +422,7 @@ class SubtitleTrackMixin:
                     logger.error("[PGS] Extraction returned None")
                     self.pgs_notification.emit({
                         'session': session_id,
-                        'message': "Subtitle extraction failed",
+                        'message': tr("Subtitle extraction failed"),
                         'success': False,
                     })
             except Exception as e:
@@ -419,7 +432,7 @@ class SubtitleTrackMixin:
                 if not cancel_event.is_set():
                     self.pgs_notification.emit({
                         'session': session_id,
-                        'message': "Subtitle error",
+                        'message': tr("Subtitle error"),
                         'success': False,
                     })
 
@@ -436,7 +449,7 @@ class SubtitleTrackMixin:
         track_index = payload.get('track_index')
         file_path = payload.get('file_path')
         logger.info(f"[PGS] _finish_pgs_load called with {sup_path}")
-        self.show_3d_notification("Parsing subtitles...", success=True)
+        self.show_3d_notification(tr("Parsing subtitles..."), success=True)
 
         def parse_pgs(cancel_event):
             try:
@@ -452,6 +465,7 @@ class SubtitleTrackMixin:
                     'file_path': file_path,
                     'sup_path': sup_path,
                     'track_index': track_index,
+                    'external': payload.get('external'),
                     'parser': parser if success else None,
                 })
             except Exception as e:
@@ -461,7 +475,7 @@ class SubtitleTrackMixin:
                 if not cancel_event.is_set():
                     self.pgs_notification.emit({
                         'session': session_id,
-                        'message': "Parse error",
+                        'message': tr("Parse error"),
                         'success': False,
                     })
 
@@ -476,6 +490,14 @@ class SubtitleTrackMixin:
             return
         parser = payload.get('parser')
         track_index = payload.get('track_index')
+        # Reading takes a while, during which the viewer may have moved between
+        # a subtitle file and the film's own tracks: the current choice wins.
+        chosen, session = None, None
+        if getattr(self, '_active_external_sub', None):
+            session, chosen = self._active_external_sub
+        if payload.get('external') != (chosen if session == session_id else None):
+            logger.info("[PGS] parsed subtitles no longer wanted")
+            return
         success = parser is not None
         logger.info(f"[PGS] _on_pgs_parsed called: success={success}, track_index={track_index}")
         try:
@@ -503,10 +525,10 @@ class SubtitleTrackMixin:
                 self._connect_subtitle_to_widget(display_widget)
 
                 logger.info(f"[PGS] Loaded {count} subtitle cues")
-                self.show_3d_notification(f"Subtitles: {count} cues", success=True)
+                self.show_3d_notification(tr("Subtitles: {count} cues", count=count), success=True)
             else:
                 logger.error(f"[PGS] Failed to load subtitle track {track_index}")
-                self.show_3d_notification("Failed to parse subtitles", success=False)
+                self.show_3d_notification(tr("Failed to parse subtitles"), success=False)
         except Exception as e:
             logger.error(f"[PGS] Error finishing subtitle load: {e}")
             import traceback
@@ -519,7 +541,7 @@ class SubtitleTrackMixin:
         if not self._session_is_current(payload.get('session')):
             return
         self.show_3d_notification(
-            payload.get('message') or 'Subtitle error',
+            payload.get('message') or tr('Subtitle error'),
             success=bool(payload.get('success')))
 
     def _connect_subtitle_to_widget(self, widget=None):
@@ -603,7 +625,8 @@ class SubtitleTrackMixin:
         # resolved through track-list rather than assumed, when possible.
         sid = ui_index
         try:
-            subs = [t for t in (self.player.track_list or []) if t.get('type') == 'sub']
+            subs = [t for t in (self.player.track_list or [])
+                    if t.get('type') == 'sub' and not t.get('external')]
             if 0 < ui_index <= len(subs):
                 sid = subs[ui_index - 1].get('id', ui_index)
         except Exception as e:
@@ -611,19 +634,21 @@ class SubtitleTrackMixin:
 
         self._activate_text_overlay(sid, streaming_track.get('name'))
 
-        # Recover the authored 3D depth of this track (per-eye duplicated cues
-        # encode a parallax). Cached per (file, track); analysis is a bounded
-        # ffprobe sampling pass, run off the GUI thread.
-        sub_index = ui_index - 1   # ffprobe s:N == Nth subtitle track in file order
-        cache_key = (self.current_file_path, sub_index)
+        # ffprobe s:N == Nth subtitle track in file order
+        self._measure_text_depth(self.current_file_path, ui_index - 1)
+
+    def _measure_text_depth(self, filepath, sub_index):
+        """Recover the authored 3D depth of a text track (per-eye duplicated cues
+        encode a parallax). Cached per (file, track); analysis is a bounded
+        ffprobe sampling pass, run off the GUI thread."""
+        cache_key = (filepath, sub_index)
         self._active_text_sub_depth_key = cache_key
         if cache_key in self._sub_depth_cache:
             self._text_subtitle_renderer.set_disparity(self._sub_depth_cache[cache_key])
+            self._note_external_depth(self._sub_depth_cache[cache_key])
         else:
             self._text_subtitle_renderer.set_disparity(0.0)   # flat until measured
             layout = 'tab' if (self.video_3d_info or {}).get('stereo_mode') == 'tab' else 'sbs'
-            filepath = self.current_file_path
-
             session_id = self._media_session_id
 
             def analyze_depth(cancel_event):
@@ -647,36 +672,39 @@ class SubtitleTrackMixin:
 
     def _activate_text_overlay(self, sid, name=''):
         """Select mpv sid and mirror its 'sub-text' onto the native overlay."""
-        # Register the sub-text observer once (fires on mpv's event thread; the
-        # Qt signal marshals onto the main thread where QPainter is legal).
-        if not self._mpv_subtext_observer_registered:
-            session_id = self._media_session_id
-            core = self.player
-
-            def _on_subtext(_name, value, owner=session_id, source=core):
-                try:
-                    self.mpv_sub_text_changed.emit((owner, source, value or ''))
-                except Exception:
-                    pass
-            try:
-                core.observe_property('sub-text', _on_subtext)
-                self._mpv_subtext_observer_registered = True
-                self._mpv_subtext_observer = (core, _on_subtext)
-                logger.info("[TEXT-SUBS] sub-text observer registered")
-            except Exception as e:
-                logger.error(f"[TEXT-SUBS] Could not observe sub-text: {e}")
-                return
-
         try:
             self.player['sub-visibility'] = True
         except Exception:
             pass
         self.player['sid'] = sid
+        # A new sub-text observer at each choice, after it: mpv tells a new
+        # observer the current text, but tells an old one a CHANGE only -- when
+        # both tracks said the same thing at that moment, nothing came to replace
+        # the line that had just been cleared. (Fires on mpv's event thread; the
+        # Qt signal marshals onto the main thread where QPainter is legal.)
+        self._remove_mpv_subtext_observer()
+        session_id = self._media_session_id
+        core = self.player
+
+        def _on_subtext(_name, value, owner=session_id, source=core):
+            try:
+                self.mpv_sub_text_changed.emit((owner, source, value or ''))
+            except Exception:
+                pass
+        try:
+            core.observe_property('sub-text', _on_subtext)
+            self._mpv_subtext_observer_registered = True
+            self._mpv_subtext_observer = (core, _on_subtext)
+            logger.info("[TEXT-SUBS] sub-text observer registered")
+        except Exception as e:
+            logger.error(f"[TEXT-SUBS] Could not observe sub-text: {e}")
+            return
+
         self._text_sub_active = True
         self._connect_text_subtitle_to_widget()
         logger.info(f"[TEXT-SUBS] Active: mpv sid={sid}")
         if name:
-            self.show_3d_notification(f"Subtitles: {name}", success=True)
+            self.show_3d_notification(tr("Subtitles: {name}", name=name), success=True)
 
     def _disable_text_subtitles(self):
         """Stop feeding the text overlay and clear any cue still on screen."""
@@ -696,9 +724,16 @@ class SubtitleTrackMixin:
         if self._text_sub_active and self._text_subtitle_renderer:
             self._text_subtitle_renderer.set_text(text)
 
+    def _note_external_depth(self, disparity):
+        noted = getattr(self, '_external_depth_measured', None)
+        if noted is not None:
+            noted(disparity)
+
     @Slot(float)
     def _on_pg_depth_changed(self, disparity):
         """Apply the BD3D per-GOP authored PG depth to every display widget."""
+        if getattr(self, '_external_depth_is_own', False):
+            return      # the subtitle file on screen carries its own depth
         # Latched so an eye window opened LATER (Dual Projector is picked mid-film)
         # starts at the depth currently in force instead of waiting for the next GOP.
         self._pg_depth_last = disparity
@@ -724,11 +759,12 @@ class SubtitleTrackMixin:
         if not self._text_sub_active or not self._text_subtitle_renderer:
             return
         self._text_subtitle_renderer.set_disparity(disparity)
+        self._note_external_depth(disparity)
         if disparity:
             logger.info(f"[SUB-DEPTH] Applying authored depth: {disparity:+.4f} "
                         f"eye-width ({pairs} pairs)")
             self.show_3d_notification(
-                f"3D subtitle depth: {disparity * 100:+.1f}% (authored)", success=True)
+                tr("3D subtitle depth: {disparity:+.1f}% (authored)", disparity=disparity * 100), success=True)
 
     def _connect_text_subtitle_to_widget(self):
         """Wire the text renderer to every active MVC display widget (same set as PGS)."""
@@ -788,6 +824,8 @@ class SubtitleTrackMixin:
         # PGS stream the viewer has just selected. Before native enumeration,
         # mpv still supplies the fallback menu for sources without tracks.
         if self.mvc_mode_active and self.mvc_decoder_thread and self._streaming_subtitle_tracks:
+            if not self._external_subtitles_are_current():
+                self._bring_back_external()
             return
         try:
             if not self.player:
@@ -799,7 +837,7 @@ class SubtitleTrackMixin:
             subtitle_tracks = []
             for track in track_list:
                 logger.debug(f"[SUBTITLE] track type={track.get('type')}")
-                if track.get('type') == 'sub':
+                if track.get('type') == 'sub' and not track.get('external'):
                     track_id = track.get('id')
                     label = _friendly_track_label(track, 'sub', lang_map)
                     subtitle_tracks.append((track_id, label, ''))  # label is already complete
@@ -809,8 +847,9 @@ class SubtitleTrackMixin:
             # Per-file memory: mpv-sid picks are restored here; streaming picks
             # belong to the streaming population site (different id space).
             _art = getattr(self, '_apply_remembered_track', None)
-            sid = None
-            if _art and (getattr(self, '_file_memory', None) or {}).get(
+            # A subtitle file being watched stays on whatever fills the menu.
+            sid = self._external_subtitles_are_current()
+            if not sid and _art and (getattr(self, '_file_memory', None) or {}).get(
                     'subtitle_track_kind') == 'mpv':
                 sid = _art(self.controls_overlay.subtitle_track_combo,
                            'subtitle_track')
@@ -820,6 +859,7 @@ class SubtitleTrackMixin:
                 # update_subtitle_tracks() blocks combo signals, so index 0
                 # cannot disable mpv by itself. Keep backend and UI aligned.
                 self._disable_all_subtitle_outputs()
+                self._bring_back_external()
 
             # Also detect PGS tracks for the native MVC/HEVC overlay
             # (async to avoid blocking the UI).
@@ -843,6 +883,16 @@ class SubtitleTrackMixin:
                     detect_pgs, session_id=owner, name='pgs-track-detector')
         except Exception as e:
             logger.error(f"Error fetching subtitle tracks: {e}")
+
+    def _external_subtitles_are_current(self):
+        """Relist the subtitle files; True when one of them is being watched."""
+        sync = getattr(self, '_sync_external_subtitles', None)
+        return bool(sync is not None and sync())
+
+    def _bring_back_external(self):
+        bring_back = getattr(self, '_bring_back_external_subtitles', None)
+        if bring_back is not None:
+            bring_back()
 
     @Slot(object)
     def _on_pgs_tracks_detected(self, payload):
@@ -893,7 +943,7 @@ class SubtitleTrackMixin:
                         t['language'] = lang
                         base = _humanize_lang(lang) or lang.upper()
                     else:
-                        base = f"Subtitle {i + 1}"
+                        base = tr("Subtitle {i}", i=i + 1)
                     # label by language only — no PID; a counter disambiguates same-language dupes
                     seen[base] = seen.get(base, 0) + 1
                     t['name'] = base if seen[base] == 1 else f"{base} {seen[base]}"
@@ -914,7 +964,9 @@ class SubtitleTrackMixin:
             _art = getattr(self, '_apply_remembered_track', None)
             sid = next((i for i, t in enumerate(tracks, 1)
                         if selected_number is not None and t.get('trackNumber') == selected_number), None)
-            if sid is not None:
+            if self._external_subtitles_are_current():
+                sid = True      # a subtitle file is being watched: it stays on
+            elif sid is not None:
                 combo = self.controls_overlay.subtitle_track_combo
                 blocked = combo.blockSignals(True)
                 try:
@@ -935,7 +987,7 @@ class SubtitleTrackMixin:
 
         # Show notification
         if pgs_tracks:
-            self.show_3d_notification(f"Streaming: {len(pgs_tracks)} PGS tracks", success=True)
+            self.show_3d_notification(tr("Streaming: {count} PGS tracks", count=len(pgs_tracks)), success=True)
 
 
 

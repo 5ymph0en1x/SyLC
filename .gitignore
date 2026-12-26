@@ -10,6 +10,11 @@ build_nuitka/
 build_onefile/
 build_release_v530/
 _build_release_v530/
+/build_release_v560*/
+/.diagnostics/
+/.audit_backup_*/
+/release_v560*/
+/SyLC_5.6.0_RTX4090/
 dist/
 *.manifest
 *.log
@@ -19,6 +24,11 @@ dist/
 runtime/mpv-2.dll
 runtime/avcodec-62.dll
 runtime/avfilter-11.dll
+
+# Locally installed depth packs and optional NVIDIA runtime.
+# Keep the two portable face graphs and their notices in version control.
+/models/da3*.onnx
+/ort_tensorrt/
 
 # Runtime / sensitive / transient
 sylc_license.json

@@ -8,6 +8,8 @@ volume's reads). The player arms it only in steady playback and disarms it
 around loads and seeks.
 """
 import ctypes
+from dataclasses import dataclass
+from types import SimpleNamespace
 import logging
 import os
 import threading
@@ -17,6 +19,7 @@ import numpy as np
 import cv2
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
+from sylc import export_sdr
 
 from sylc.mvc_decoder import (edge264, Edge264Frame, find_nal_units, create_demuxer,
                          convert_avcc_to_annexb, _apply_bd_seek_tables,
@@ -55,7 +58,43 @@ def _normalized_avcodec_pts_ms(pts_ms, timeline_origin_ms=0.0):
     return max(0.0, float(pts_ms) - max(0.0, float(timeline_origin_ms or 0.0)))
 
 
-def planes_to_qimage_320(y, u, v, layout=None, half=False):
+@dataclass(frozen=True, eq=False)
+class HdrPreview:
+    """Small owned 10-bit 4:2:0 raster, independent of the full decoder frame."""
+    planes: tuple
+    matrix: int
+    transfer: int
+    peak: float
+
+
+def _hdr_preview(small, matrix, transfer, peak):
+    """Keep video codes for D3D and provide an SDR image for Qt/older renderers."""
+    h, w = small[0].shape
+    ox, oy = ((THUMB_W - w) // 2) & ~1, (THUMB_H - h) // 2
+    planes = []
+    for i, src in enumerate(small):
+        step = 1 if i == 0 else 2
+        dst = np.full((THUMB_H // step, THUMB_W // step), 64 if i == 0 else 512,
+                      dtype=np.uint16)
+        view = dst[oy // step:(oy + h) // step, ox // step:(ox + w) // step]
+        if src.dtype == np.uint8:
+            np.multiply(src, 4, out=view, dtype=np.uint16)
+        else:
+            view[:] = src
+        dst.flags.writeable = False
+        planes.append(dst)
+    rgb = export_sdr.reference_rgb8(
+        *planes, matrix_sel=matrix, transfer='hlg' if transfer == 3 else 'pq',
+        peak_nits=0.0 if os.environ.get(export_sdr.CURVE_ENV) == '0' else peak,
+        linear_chroma=True)
+    canvas = np.ascontiguousarray(rgb)
+    image = QImage(canvas.data, THUMB_W, THUMB_H, THUMB_W * 3,
+                   QImage.Format.Format_RGB888).copy()
+    image.hdr_preview = HdrPreview(tuple(planes), matrix, transfer, peak)
+    return image
+
+
+def planes_to_qimage_320(y, u, v, layout=None, half=False, *, info=None, peak_nits=None):
     """Downscale numpy Y/U/V planes (I420 layout) to a 320x180 RGB QImage,
     PRESERVING the display aspect ratio (letterboxed with black bars inside the
     fixed box). Resize planes first (cheap), then one small I420->RGB conversion.
@@ -73,6 +112,11 @@ def planes_to_qimage_320(y, u, v, layout=None, half=False):
             (×2 wide for sbs, ×2 tall for tab) — an HSBS eye 960x1080 shows 16:9.
     A thumbnail is a single eye — never the packed pair."""
     try:
+        trc = getattr(info, 'color_trc', None)
+        transfer = export_sdr.transfer_sel_for(trc, True)
+        if transfer == 0 and y.dtype != np.uint8:
+            # Preserve the existing SDR conversion, including 10-bit SDR.
+            y, u, v = ((p >> 2).astype(np.uint8) for p in (y, u, v))
         if layout == 'sbs':
             y = y[:, :y.shape[1] // 2]
             u = u[:, :u.shape[1] // 2]
@@ -100,6 +144,12 @@ def planes_to_qimage_320(y, u, v, layout=None, half=False):
         y_s = cv2.resize(y, (fw, fh), interpolation=cv2.INTER_AREA)
         u_s = cv2.resize(u, (fw // 2, fh // 2), interpolation=cv2.INTER_AREA)
         v_s = cv2.resize(v, (fw // 2, fh // 2), interpolation=cv2.INTER_AREA)
+        if transfer in (1, 3):
+            from sylc.lavf_hevc_source import resolve_color_names
+            space, _ = resolve_color_names(getattr(info, 'color_space', None), trc, src_w)
+            peak = export_sdr.source_peak_nits(peak_nits, None, trc)
+            return _hdr_preview((y_s, u_s, v_s), export_sdr.matrix_sel_for(space),
+                                transfer, peak)
         i420 = np.empty((fh * 3 // 2, fw), np.uint8)
         i420[:fh] = y_s
         i420[fh:fh + fh // 4] = u_s.reshape(fh // 4, fw)
@@ -114,6 +164,7 @@ def planes_to_qimage_320(y, u, v, layout=None, half=False):
         img = QImage(canvas.data, THUMB_W, THUMB_H, THUMB_W * 3, QImage.Format.Format_RGB888)
         return img.copy()   # detach from the numpy buffer (mandatory)
     except Exception:
+        logger.debug("[THUMB] image conversion failed", exc_info=True)
         return None
 
 
@@ -140,7 +191,9 @@ class ThumbnailService(QThread):
     # thumbnail was decoded from — i.e. the frame a seek to t_requested lands
     # on. The slider stores it so a click can SNAP to it (perfect preview/seek
     # sync: landing frame == tooltip image, by construction).
-    thumbnailReady = Signal(float, float, QImage)
+    # Python object delivery preserves the optional HDR planes on the QImage.
+    # A typed Qt QImage signal would copy just its SDR pixels across threads.
+    thumbnailReady = Signal(float, float, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -159,6 +212,9 @@ class ThumbnailService(QThread):
         self._demuxer = None
         self._decoder = None            # ctypes.c_void_p edge264 session
         self._hevc_source = None        # LavfHevcSource (mode 'avcodec', HEVC) — worker-owned
+        self._peak_nits = None
+        self._analysis = None
+        self.generation = 0
         self._headers_fed = False
         self._blacklist = {}            # round(t) -> time.monotonic() deadline
         self._last_extract = 0.0
@@ -167,13 +223,23 @@ class ThumbnailService(QThread):
 
     # ---- GUI-thread API -----------------------------------------------
     def configure(self, filepath, duration_s, mode, optical=False, layout=None,
-                  half=False, codec_name=None):
+                  half=False, codec_name=None, peak_nits=None,
+                  color_trc=None, color_space=None):
         with self._lock:
             normalized_codec = str(codec_name or '').strip().lower() or None
             if (filepath != self._filepath or mode != self._mode
                     or normalized_codec != self._codec_name):
-                self._close_pipeline_locked()
+                self.generation += 1
+                if self.isRunning():
+                    # A previous film's decoder may still be inside read_frame.
+                    # Only its worker may close it, before the next extraction.
+                    self._release = True
+                    self._wake.set()
+                else:
+                    self._close_pipeline_locked()
                 self._blacklist.clear()
+                self._peak_nits = peak_nits
+            self._analysis = SimpleNamespace(color_trc=color_trc, color_space=color_space)
             self._filepath = filepath
             self._duration_s = float(duration_s or 0.0)
             self._mode = mode
@@ -184,6 +250,11 @@ class ThumbnailService(QThread):
             self._armed = False          # every (re)configure starts disarmed
             self._arm_logged = False
             self._pending_t = None
+
+    def set_hdr_peak(self, peak):
+        """Use the same late mastering/MaxCLL refinement as the video renderer."""
+        with self._lock:
+            self._peak_nits = peak
 
     def set_duration(self, duration_s):
         """Late duration push (mpv reports it asynchronously). Propagated to the
@@ -267,13 +338,13 @@ class ThumbnailService(QThread):
             self._wake.clear()
             if self._stopping:
                 return
-            with self._lock:
-                if self._release:
-                    self._close_pipeline_locked()
-                    self._release = False
             while True:
                 with self._lock:
+                    if self._release:
+                        self._close_pipeline_locked()
+                        self._release = False
                     t = self._pending_t
+                    generation = self.generation
                     self._pending_t = None
                     armed = self._armed and self._mode in ('edge264', 'avcodec')
                     optical = self._optical
@@ -285,6 +356,9 @@ class ThumbnailService(QThread):
                     wait_s = OPTICAL_MIN_INTERVAL_S - (time.monotonic() - self._last_extract)
                     if wait_s > 0:
                         time.sleep(wait_s)
+                    with self._lock:
+                        if not self._armed or generation != self.generation:
+                            continue
                 res = None
                 try:
                     res = self._extract(t)
@@ -293,18 +367,20 @@ class ThumbnailService(QThread):
                     with self._lock:
                         self._close_pipeline_locked()   # self-heal for next request
                 self._last_extract = time.monotonic()
+                with self._lock:
+                    if generation != self.generation or not self._armed:
+                        continue
+                    if res is None:
+                        self._blacklist[round(t)] = time.monotonic() + BLACKLIST_S
+                        continue
                 if res is not None:
                     img, idr_s = res
+                    img.thumb_generation = generation
                     if os.environ.get("SYLC_THUMB_DIAG") == "1":
                         import sys as _sys
                         _sys.stderr.write(f"[THUMB-DIAG] extract t={t:.3f}s snap={idr_s if idr_s is None else round(idr_s, 3)}\n")
                     self.thumbnailReady.emit(
                         float(t), float(idr_s) if idr_s is not None else float(t), img)
-                else:
-                    with self._lock:
-                        still_armed = self._armed
-                    if still_armed:     # disarm-abort is not a failure: no blacklist
-                        self._blacklist[round(t)] = time.monotonic() + BLACKLIST_S
 
     def _open_pipeline(self):
         if self._demuxer is not None and self._decoder is not None:
@@ -413,8 +489,8 @@ class ThumbnailService(QThread):
 
     def _extract_avcodec(self, t_seconds):
         """HEVC hover extraction via avcodec (SW): seek -> one read_frame ->
-        (Y,U,V) numpy -> 320x180 RGB QImage. 10-bit planes are LSB-aligned
-        (yuv420p10le, allow_hw=False) so a >>2 downshift yields 8-bit. Bounded
+        (Y,U,V) numpy -> 320x180 preview. Keep software-decoded yuv420p10le
+        in its original low 10 bits through the resize and HDR transfer. Bounded
         (single seek + single decoded frame, <100ms @ 4K10 SW): its boundedness
         stands in for the abort hook LavfHevcSource lacks."""
         if not self._open_hevc():
@@ -429,13 +505,14 @@ class ThumbnailService(QThread):
         if res is None:
             return None
         (y, u, v), pts_ms = res
-        if y.dtype != np.uint8:         # 10-bit yuv420p10le (LSB-aligned 0..1023)
-            y = (y >> 2).astype(np.uint8)
-            u = (u >> 2).astype(np.uint8)
-            v = (v >> 2).astype(np.uint8)
         with self._lock:
-            layout, half = self._layout, self._half
-        img = planes_to_qimage_320(y, u, v, layout, half)   # same crop + I420->RGB as edge264
+            layout, half, peak = self._layout, self._half, self._peak_nits
+            analysis = self._analysis
+        info = getattr(src, 'info', None)
+        if (export_sdr.untagged(getattr(info, 'color_trc', None)) and analysis
+                and export_sdr.transfer_sel_for(analysis.color_trc, True)):
+            info = analysis
+        img = planes_to_qimage_320(y, u, v, layout, half, info=info, peak_nits=peak)
         if img is None:
             return None
         # Snap target in the PLAYER'S zero-based domain. Raw M2TS can begin at

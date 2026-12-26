@@ -544,3 +544,143 @@ def test_player_wires_the_setting_and_the_content_rate():
     player._app_settings = {'auto_frame_packing': False}
     NativeDecoderMixin._configure_framepack_display_mode(player, window)
     assert window.auto_display_mode is False
+
+
+@pytest.fixture
+def trial_window(qt_app, win32):
+    from PySide6.QtWidgets import QWidget
+    from sylc.display_signal import Signal
+    from sylc.framepacking_window_d3d11 import Framepacking3DWindow
+    w = Framepacking3DWindow(display_widget=QWidget())
+    d = FakeDisplay()
+    d.signal = Signal(7, 5, (1920, 2205), (1920, 2205), (2750, 2250),
+                      148350000, 23.976, 1, 23.976, 1)
+    d.active_signals = lambda device: [d.signal]
+    d.monitor_edid = lambda device: b'projector'
+    w._display_switch._backend = d
+    w._display_switch._own_creator = False
+    w.show()
+    yield w, d, w._display_switch.trial
+    w.close()
+
+
+def _show_trial(w, trial, display):
+    w.enter_fake_fullscreen()
+    token = trial.token
+    assert token is not None
+    trial._probe(token, (display, DEVICE, 23976, 23), retry=False)
+    return token
+
+
+def test_confirmation_is_remembered_only_for_the_same_signal(trial_window):
+    from PySide6.QtWidgets import QPushButton
+    from types import SimpleNamespace
+    from sylc.native_decoder_mixin import NativeDecoderMixin
+    w, d, trial = trial_window
+    saves = []
+    player = SimpleNamespace(_app_settings={}, _save_app_settings=lambda: saves.append(1))
+    NativeDecoderMixin._configure_framepack_display_mode(player, w)
+    old = _show_trial(w, trial, d)
+    assert [centre for centre, _, _ in trial.panels] == [540, 1665]
+    assert all(p.isVisible() for _, p, _ in trial.panels)
+    trial.panels[0][1].findChild(QPushButton, 'keep').click()
+    assert not trial.panels and trial.token is None and saves == [1]
+    assert player._app_settings['frame_packing_confirmed']
+    trial.switch._expire(old)
+    assert d.current.height == 2205
+    w.exit_fake_fullscreen()
+    _show_trial(w, trial, d)
+    assert not trial.panels and trial.token is None and trial.switch.engaged
+    w.exit_fake_fullscreen()
+    d.monitor_edid = lambda device: b'another projector'
+    new = _show_trial(w, trial, d)
+    trial._timeout(old)
+    trial.switch._expire(old)
+    assert trial.token is new and trial.panels
+    trial._reject(new)
+    assert not trial.panels and d.current == DESKTOP and not w.is_fullscreen
+    assert saves == [1]
+
+
+@pytest.mark.parametrize('active', [(3840, 2160), (0, 0)])
+def test_unverified_signal_can_be_kept_only_for_this_run(trial_window, active):
+    w, d, trial = trial_window
+    d.signal = d.signal._replace(active=active)
+    token = _show_trial(w, trial, d)
+    trial._keep(token)
+    assert trial.switch.engaged and not trial.settings
+    w.exit_fake_fullscreen()
+    _show_trial(w, trial, d)
+    assert trial.panels
+
+
+def test_black_screen_restores_while_qt_is_not_pumping(trial_window, qt_app):
+    w, d, trial = trial_window
+    trial.seconds = 0.1
+    w.enter_fake_fullscreen()
+    worker = trial.switch._timer
+    token = trial.token
+    worker.join(2)
+    assert not worker.is_alive() and d.current == DESKTOP
+    assert not trial.switch.confirm(token)
+    w._sync_display_mode()
+    qt_app.processEvents()
+    assert not w.is_fullscreen and not trial.switch.engaged and trial.token is None
+    assert d.names().count('restore') == d.names().count('apply') == 1
+
+
+def test_hidden_and_manual_outputs_never_have_a_live_trial(trial_window, qt_app):
+    w, d, trial = trial_window
+    token = _show_trial(w, trial, d)
+    w.hide()
+    qt_app.processEvents()
+    assert trial.token is None and not trial.panels and d.current == DESKTOP
+    trial.switch._expire(token)
+    assert d.names().count('restore') == 1
+    d.current = FP23
+    w.show()
+    qt_app.processEvents()
+    assert trial.token is None and not trial.switch.engaged
+    w.close()
+    assert d.current == FP23
+
+
+def test_driver_exception_after_mode_change_rolls_back():
+    class Broken(FakeDisplay):
+        def apply_temporary(self, device, mode):
+            super().apply_temporary(device, mode)
+            raise RuntimeError("driver unavailable")
+    d = Broken()
+    assert not FramePackDisplaySwitch(backend=d).engage(1)
+    assert d.current == DESKTOP and not dm._borrowed
+
+
+@pytest.mark.parametrize('keep', [True, False])
+def test_projector_keyboard_confirmation(trial_window, qt_app, keep):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    w, d, trial = trial_window
+    _show_trial(w, trial, d)
+    w.activateWindow()
+    qt_app.processEvents()
+    QTest.keyClick(w, Qt.Key_Return if keep else Qt.Key_Escape)
+    assert trial.token is None and not trial.panels
+    assert trial.switch.engaged == w.is_fullscreen == keep
+    assert bool(trial.settings) == keep
+
+
+def test_gui_retries_a_failed_timeout_restore_once(trial_window, qt_app):
+    w, d, trial = trial_window
+    first = d.restore
+    def fail_once(device):
+        d.restore = first
+        d.calls.append(('failed', device))
+        return -1
+    d.restore = fail_once
+    token = _show_trial(w, trial, d)
+    trial.switch._timer.cancel()
+    trial.switch._expire(token)
+    assert DEVICE in dm._borrowed and d.current.height == 2205
+    qt_app.processEvents()
+    assert d.names()[-2:] == ['failed', 'restore']
+    assert not dm._borrowed and d.current == DESKTOP and not w.is_fullscreen

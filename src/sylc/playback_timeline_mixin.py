@@ -5,6 +5,7 @@ import time
 
 from PySide6.QtCore import QTimer, Slot
 
+from sylc.i18n import tr
 from sylc.robust_seek_queue import should_resume_after_sync
 
 logger = logging.getLogger(__name__)
@@ -120,7 +121,7 @@ class PlaybackTimelineMixin:
         if self._text_sub_active and self._text_subtitle_renderer:
             self._text_subtitle_renderer.clear()
 
-        self.show_3d_notification(f"Seeking to {time_pos:.1f}s...", success=True)
+        self.show_3d_notification(tr("Seeking to {time_pos:.1f}s...", time_pos=time_pos), success=True)
 
         # 1. MVC Mode Seek
         if self.mvc_mode_active:
@@ -309,6 +310,9 @@ class PlaybackTimelineMixin:
             except Exception:
                 logger.exception("[SEEK] subtitle on_seek failed")
         self._synth3d_notify_seek_widgets()
+        notify_shutter = getattr(self, '_shutter_notify_seek', None)
+        if notify_shutter is not None:
+            notify_shutter()
         if self._text_sub_active and self._text_subtitle_renderer:
             try:
                 self._text_subtitle_renderer.clear()
@@ -484,7 +488,8 @@ class PlaybackTimelineMixin:
         python-mpv callbacks can be delayed while the GUI owns the GIL.  Treating
         every late callback as a fresh wall-clock anchor made the apparent audio
         clock run at ~0.4x on 4K TrueHD.  Between explicit seeks the real audio
-        device and media timeline are 1x, so never pull an established estimate
+        device and media timeline go at the pace asked of them (1x, or the
+        screen's: sound_pace), so never pull an established estimate
         backwards; a newer sample may still advance it immediately.
         """
         if value is None:
@@ -496,7 +501,8 @@ class PlaybackTimelineMixin:
         if (previous is not None and previous_mono is not None
                 and not getattr(self, '_mpv_pause_cache', True)
                 and not getattr(self, '_is_seeking', False)):
-            predicted = float(previous) + max(0.0, now - float(previous_mono))
+            predicted = (float(previous) + max(0.0, now - float(previous_mono))
+                         * getattr(self, '_sound_pace_now', 1.0))
             sample = max(sample, predicted)
         self._mpv_time_pos_cache = sample
         self._mpv_time_pos_cache_mono = now
@@ -1110,6 +1116,9 @@ class PlaybackTimelineMixin:
         # VISUAL FIX: Hide windows IMMEDIATELY to prevent strobe of old frame
         if hasattr(self, 'framepacking_window') and self.framepacking_window:
             self.framepacking_window.hide()
+        close_shutter = getattr(self, '_shutter_film_over', None)
+        if close_shutter is not None:
+            close_shutter()
 
         # Clear EVERY display widget, not just the framepack/preview pair: Dual
         # Projector's eye windows are not hidden by Stop (they stay open until

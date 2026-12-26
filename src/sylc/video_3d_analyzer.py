@@ -10,6 +10,7 @@ import subprocess
 import sys
 from functools import lru_cache
 
+from sylc.hevc_stereo_detect import packing_from_name
 from sylc.stereo_eye_order import (
     UNKNOWN, classify_stereo_value, eye_order_from_stereo_value,
     normalise_eye_order,
@@ -555,6 +556,16 @@ class Video3DAnalyzer:
                     result['is_3d'] = True
                     result['stereo_mode'] = 'mvc'
                     result['has_mvc_track'] = True
+
+            # An H.264 film with both eyes in one picture is rarely tagged: its
+            # layout is in its name. (HEVC is told apart by _try_start_hevc.)
+            if not result['is_3d'] and (result.get('codec_name') or '') == 'h264':
+                packing = packing_from_name(file_path, result['width'], result['height'])
+                if packing:
+                    logger.info("[ANALYZE] no 3D tag; the name says %s: %s",
+                                packing, os.path.basename(str(file_path)))
+                    result['is_3d'] = True
+                    result['stereo_mode'] = packing
 
             if not result['duration']:
                 for stream in data.get('streams', []):

@@ -141,6 +141,7 @@ class LavfH264Demuxer:
         self._vidx = -1
         self._avcc = b''
         self._nls = 4
+        self._annexb = False        # packets already carry start codes (AVI, raw, TS)
         self._tb_num, self._tb_den = 1, 1000
         self._opened = False
 
@@ -184,13 +185,10 @@ class LavfH264Demuxer:
             return False
         esz = cp.extradata_size
         if 0 < esz < 1_000_000 and cp.extradata:
-            self._avcc = bytes((ctypes.c_uint8 * esz).from_address(
-                ctypes.cast(cp.extradata, ctypes.c_void_p).value))
+            self._note_extradata(bytes((ctypes.c_uint8 * esz).from_address(
+                ctypes.cast(cp.extradata, ctypes.c_void_p).value)))
         else:
-            self._avcc = b''
-        # NAL length size from the avcC (byte 4, low 2 bits) + 1; default 4.
-        if len(self._avcc) > 4 and self._avcc[0] == 1:
-            self._nls = (self._avcc[4] & 0x03) + 1
+            self._note_extradata(b'')
         # Stream time_base @32 — validate; fall back to {1,1000} (treat pts as ms).
         tb = AVRational.from_address(sptr + _OFF_TIME_BASE)
         if 0 < tb.den <= 1_000_000_000 and 0 < tb.num <= 1_000_000_000:
@@ -207,6 +205,20 @@ class LavfH264Demuxer:
 
     def get_codec_private(self):
         return self._avcc
+
+    def _note_extradata(self, extradata):
+        """Only an avcC announces length-prefixed packets (MP4, MOV, FLV). Its
+        absence, or parameter sets behind start codes, announces the opposite."""
+        self._avcc = extradata
+        avcc = len(extradata) > 4 and extradata[0] == 1
+        # NAL length size from the avcC (byte 4, low 2 bits) + 1; default 4.
+        self._nls = (extradata[4] & 0x03) + 1 if avcc else 4
+        self._annexb = not avcc
+
+    def _to_annexb(self, data):
+        if self._annexb and data[:3] in (b'\x00\x00\x01', b'\x00\x00\x00'):
+            return bytes(data)
+        return self._avcc_to_annexb(data)
 
     def _avcc_to_annexb(self, data):
         """Replace each NAL's length prefix with a 4-byte Annex-B start code."""
@@ -239,7 +251,7 @@ class LavfH264Demuxer:
             ts_ms = int(pts * 1000 * self._tb_num / self._tb_den) if pts != _AV_NOPTS else 0
             key = bool(pk.flags & _AV_PKT_FLAG_KEY)
             _AVCODEC.av_packet_unref(self._pkt)
-            annexb = self._avcc_to_annexb(raw)
+            annexb = self._to_annexb(raw)
             base = {'data': np.frombuffer(annexb, dtype=np.uint8),
                     'timestamp': ts_ms, 'isKeyframe': key}
             return (True, base, None)

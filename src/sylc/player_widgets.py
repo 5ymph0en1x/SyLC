@@ -6,6 +6,7 @@ from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import QLabel, QPushButton, QWidget
+from sylc.i18n import tr
 
 class PreviewTooltip(QLabel):
     """Widget to display the frame preview."""
@@ -325,7 +326,7 @@ class LoadingOverlay(QWidget):
         painter.drawText(int(center_x - text_width / 2), int(text_y), self._status_text)
 
         # Draw subtle hint text
-        hint_text = "Please wait..."
+        hint_text = tr("Please wait...")
         hint_alpha = int(140 * self._fade_opacity)
         hint_color = QColor(160, 160, 160, hint_alpha)
         hint_font = QFont('Segoe UI', 9, QFont.Weight.Normal)
@@ -426,7 +427,7 @@ class InfoOverlay(QWidget):
         painter.setPen(QColor(224, 224, 224))
         painter.drawText(int(center_x - text_width / 2), int(text_y), self.text)
 
-        subtitle = "MP4, MKV, AVI (3D & HDR)"
+        subtitle = tr("MP4, MKV, AVI (3D & HDR)")
         subtitle_font = QFont('Segoe UI', 10, QFont.Weight.Normal)
         painter.setFont(subtitle_font)
         fm2 = QFontMetrics(subtitle_font)
@@ -442,7 +443,7 @@ class InfoOverlay(QWidget):
         painter.setPen(QColor(224, 224, 224))
         painter.drawText(int(center_x - title_width / 2), 60, app_title)
 
-        edition = "3D Edition"
+        edition = tr("3D Edition")
         edition_font = QFont('Segoe UI', 9, QFont.Weight.Normal)
         painter.setFont(edition_font)
         fm4 = QFontMetrics(edition_font)
@@ -466,14 +467,11 @@ class InfoOverlay(QWidget):
 
     def dropEvent(self, event):
         try:
-            urls = event.mimeData().urls()
-            if urls:
-                path = urls[0].toLocalFile()
-                if path:
-                    event.acceptProposedAction()
-                    parent = self.parent()
-                    if parent is not None and hasattr(parent, 'play_file'):
-                        parent.play_file(path)
+            paths = [p for p in (url.toLocalFile() for url in event.mimeData().urls()) if p]
+            parent = self.parent()
+            if paths and parent is not None and hasattr(parent, 'open_dropped'):
+                event.acceptProposedAction()
+                parent.open_dropped(paths)
         except Exception:
             pass
 

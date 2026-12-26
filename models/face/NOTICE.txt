@@ -1,0 +1,16 @@
+MediaPipe Face Mesh and short-range face detection
+Copyright Google LLC. Apache License 2.0, reproduced in LICENSE.txt.
+ONNX conversions by Yakhyokhuja Valikhujaev, copyright 2026.
+https://github.com/yakhyo/mediapipe-face-mesh-onnx
+https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/tag/weights
+
+Unmodified ONNX files, SHA-256
+2f2689b040becf555706d2cb978d2f0e3296ea82413734fba9a856c66c5f2b17  face_detection_short_range.onnx
+3ca77cf59c18e4da0eccb46695bf604683fa564253e3385892981a5c274fb10f  face_mesh_Nx3x192x192.onnx
+
+MediaPipe canonical face topology, Google LLC, Apache License 2.0
+https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/modules/face_geometry/data/canonical_face_model.obj
+Original SHA-256 8bac80443397e113f41a8b565ea72c59390bc031d9defab289dba7bc0c54e618
+SyLC converted the triangle indices to zero-based vertex numbers and
+computed per-vertex feather weights from the canonical face oval.
+These derived data are compiled from src/face_topology.inc.

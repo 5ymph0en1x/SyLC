@@ -26,6 +26,7 @@ eyes therefore always show the same part of the picture.
 """
 
 import math
+from sylc.i18n import tr
 
 NEUTRAL = (1.0, 1.0)
 MIN_SCALE = 0.50
@@ -47,7 +48,7 @@ FORMATS = (
 # (label, horizontal expansion of the lens). A "1.33x" lens is 4/3: it turns
 # a 16:9 panel into 2.37:1.
 LENSES = (
-    ("None", 1.0),
+    (tr("None"), 1.0),
     ("1.25x", 1.25),
     ("1.33x", 4.0 / 3.0),
     ("1.50x", 1.5),
@@ -55,6 +56,8 @@ LENSES = (
 
 # Stereo layouts, as the renderer numbers them.
 MODE_2D, MODE_FRAMEPACK, MODE_SBS, MODE_TAB = 0, 1, 2, 3
+# Shutter glasses: one eye over the whole surface, at a time. Laid out like 2D.
+MODE_SHUTTER = 4
 
 _FP_SLOT_ASPECT = 1920.0 / 1080.0
 _FP_CANVAS_ASPECT = 1920.0 / 2205.0
@@ -255,7 +258,7 @@ def map_rect_into(rect, window):
 
 __all__ = [
     'CONTAINER_ASPECT', 'FORMATS', 'LENSES', 'MAX_SCALE', 'MIN_SCALE',
-    'MODE_2D', 'MODE_FRAMEPACK', 'MODE_SBS', 'MODE_TAB', 'NEUTRAL',
+    'MODE_2D', 'MODE_FRAMEPACK', 'MODE_SBS', 'MODE_SHUTTER', 'MODE_TAB', 'NEUTRAL',
     'clean_lens', 'clean_scale', 'describe', 'eye_uv_at', 'is_neutral',
     'keep_rect_visible', 'map_rect_into', 'normalize', 'scale_for',
     'slot_fills', 'slot_to_eye', 'vertical_for_format', 'visible_window',

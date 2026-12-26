@@ -22,7 +22,8 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 import time
 
-from sylc import picture_format
+from sylc import picture_format, shutter_policy
+from sylc.i18n import LANGUAGES, tr, tr_later
 from sylc.range_bar import IN_COLOR, OUT_COLOR
 from sylc.runtime_paths import RUNTIME_DIR
 
@@ -30,9 +31,9 @@ logger = logging.getLogger(__name__)
 from PySide6.QtWidgets import (
     QWidget, QSlider, QPushButton, QHBoxLayout, QVBoxLayout, QLabel,
     QComboBox, QSizePolicy, QGraphicsDropShadowEffect, QFrame, QLayout, QMenu,
-    QWidgetAction
+    QWidgetAction, QApplication
 )
-from PySide6.QtCore import Qt, Signal, QTimer, QRectF, QPointF, QPoint, QSize, QPropertyAnimation, QEasingCurve, Property, Slot
+from PySide6.QtCore import Qt, Signal, QTimer, QEvent, QRectF, QPointF, QPoint, QSize, QPropertyAnimation, QEasingCurve, Property, Slot
 from PySide6.QtGui import (
     QPainter, QColor, QFont, QFontMetrics, QPen, QBrush,
     QPainterPath, QLinearGradient, QRadialGradient, QConicalGradient, QPixmap,
@@ -46,7 +47,8 @@ from PySide6.QtGui import (
 # persisted by the host, which owns the real table (model candidates + inference
 # grid per preset) and pins these names equal to it. Spelled out here because
 # this overlay must not import the player -- the player imports IT.
-SYNTH3D_DEPTH_PRESET_LABELS = ("Quality", "Balanced", "Performance")
+SYNTH3D_DEPTH_PRESET_LABELS = (tr_later("Quality"), tr_later("Balanced"),
+                               tr_later("Performance"))
 
 
 # =============================================================================
@@ -119,8 +121,7 @@ def _extract_thumbnail_ffmpeg(video_file, time_pos):
 class PreviewTooltip(QWidget):
     """XL hover preview: 320x180 thumbnail + hh:mm:ss pill, screen-clamped.
 
-    The tooltip follows the mouse on EVERY move (position + time pill update
-    immediately); only the image swaps asynchronously as thumbnails arrive."""
+    The timeline opens this window only for a settled native hover."""
     THUMB_W, THUMB_H, PILL_H, GAP, PAD = 320, 180, 26, 6, 2
 
     def __init__(self, parent=None):
@@ -130,12 +131,43 @@ class PreviewTooltip(QWidget):
         self.setFixedSize(self.THUMB_W + 2 * self.PAD,
                           self.THUMB_H + self.GAP + self.PILL_H + 2 * self.PAD)
         self._pixmap = None
+        self._hdr_window = None
+        self._preview_screen = None
+        self.video_output = None
         self._time_text = "00:00:00"
         self.hide()
 
     def set_thumbnail(self, pixmap):
+        if self._pixmap is pixmap:
+            return
         self._pixmap = pixmap
+        if self.isVisible():
+            self._sync_hdr()
         self.update()
+
+    def _sync_hdr(self):
+        frame = getattr(self._pixmap, 'hdr_preview', None)
+        if frame is not None:
+            try:
+                from sylc.thumbnail_preview import HdrThumbnailWindow, preview_profile
+                output = self.video_output() if self.video_output else None
+                profile = preview_profile(self, output, frame)
+                if profile is not None:
+                    if self._hdr_window is None:
+                        self._hdr_window = HdrThumbnailWindow(self)
+                    pos = self.mapToGlobal(QPoint(self.PAD + 1, self.PAD + 1))
+                    self._hdr_window.display(pos, frame, profile)
+                    return
+            except Exception:
+                logger.debug('[THUMB] using the SDR preview', exc_info=True)
+        if self._hdr_window is not None:
+            self._hdr_window.hide()
+
+    def hideEvent(self, event):
+        self._preview_screen = None
+        if self._hdr_window is not None:
+            self._hdr_window.hide()
+        super().hideEvent(event)
 
     def set_time_text(self, text):
         if text != self._time_text:
@@ -143,8 +175,7 @@ class PreviewTooltip(QWidget):
             self.update()
 
     def clear(self):
-        self._pixmap = None
-        self.update()
+        self.set_thumbnail(None)
 
     # Back-compat shim: legacy ffmpeg path called setPixmap() on the QLabel version
     def setPixmap(self, pixmap):
@@ -190,6 +221,7 @@ class PreviewTooltip(QWidget):
         if not self.isVisible():
             self.show()
         self.raise_()
+        self._sync_hdr()
 
 
 # =============================================================================
@@ -802,7 +834,9 @@ class PremiumTimelineSlider(QSlider):
     Corrected version for consistent movement.
     """
 
+    PREVIEW_DELAY_MS = 100
     preview_requested = Signal(float)
+    hud_thumbnail_changed = Signal()
     # Range bar (export-range lot 6): a handle dragged ('in' | 'out', seconds)
     range_handle_moved = Signal(str, float)
     range_handle_released = Signal(str, float)
@@ -810,7 +844,7 @@ class PremiumTimelineSlider(QSlider):
     _range_drag = None              # 'in' | 'out' while a handle is dragged
     _range_hover = None
     _range_cap_width = 12           # fits in the 16 px gutter at either end
-    extraction_done = Signal(float, str)
+    extraction_done = Signal(str, float, str)
     scrub_finished = Signal(float)
 
     def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
@@ -830,14 +864,16 @@ class PremiumTimelineSlider(QSlider):
         self._thumbs_allowed = True
         self._thumb_service = None      # edge264 ThumbnailService (None = ffmpeg legacy)
         self._preview_widget = PreviewTooltip(self)
-        self._last_preview_time = -99
+        self._preview_target = None     # native tooltip or stereo HUD, never both
+        self._preview_point = None
+        self.hud_thumbnail = None
         self._preview_cache = {}
         self._displayed_exact = None    # (t_s, idr_s) of the exact vignette on screen
-        self._extraction_timer = QTimer(self)
-        self._extraction_timer.setSingleShot(True)
-        self._extraction_timer.timeout.connect(self._do_extraction)
-        self._pending_time = 0
-        self._pending_mouse_x = 0
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(self.PREVIEW_DELAY_MS)
+        self._preview_timer.timeout.connect(self._preview_after_dwell)
 
         self.extraction_done.connect(self._on_extraction_done)
 
@@ -862,15 +898,18 @@ class PremiumTimelineSlider(QSlider):
         """Block or unblock user interaction."""
         self._is_busy = busy
         if busy:
+            self.cancel_preview()
             self._hover_range_handle(None)
         self.update()
 
     def set_player(self, player):
         self._player = player
 
-    def set_thumbnail_provider(self, service):
+    def set_thumbnail_provider(self, service, video_output=None):
         """edge264 ThumbnailService, or None to use the legacy ffmpeg path."""
+        self.cancel_preview()
         self._thumb_service = service
+        self._preview_widget.video_output = video_output
 
     @staticmethod
     def _fmt_time(seconds):
@@ -909,9 +948,12 @@ class PremiumTimelineSlider(QSlider):
                 best, best_d = pm, d
         return best if best_d <= radius else None
 
-    @Slot(float, float, QImage)
+    @Slot(float, float, object)
     def _on_service_thumbnail(self, t, idr_s, image):
         """Exact (seek-aligned) thumbnails from the ThumbnailService."""
+        generation = getattr(image, 'thumb_generation', None)
+        if generation is not None and generation != getattr(self._thumb_service, 'generation', None):
+            return  # Delivered by the event queue after a change of film.
         self._store_thumbnail(t, image, exact=True, idr_s=idr_s)
 
     @Slot(float, QImage)
@@ -923,16 +965,91 @@ class PremiumTimelineSlider(QSlider):
         pm = QPixmap.fromImage(image)
         if pm.isNull():
             return
+        # Keep a single set of small video planes for the native tooltip and
+        # any simultaneous stereo HUD. LRU eviction releases both together.
+        pm.hdr_preview = getattr(image, 'hdr_preview', None)
         self._insert_cache(round(t), pm, exact=exact, idr_s=idr_s)
-        # Swap the visible tooltip image if still relevant — but an approx frame
-        # never replaces an already-displayed exact one for the same key.
-        if self._hover_pos >= 0 and abs(t - self._hover_time) <= 2.0:
-            if exact:
-                self._preview_widget.set_thumbnail(pm)
-                self._displayed_exact = (float(t), idr_s)   # WYSIWYG identity
-            elif not self._has_exact(round(self._hover_time)):
-                self._preview_widget.set_thumbnail(pm)
-                self._displayed_exact = None
+        self._refresh_preview()
+
+    def cancel_preview(self, target=None):
+        """Cancel pending work and dismiss a settled hover on its own surface."""
+        if target is not None and self._preview_target != target:
+            return
+        self._preview_timer.stop()
+        self._preview_target = self._preview_point = None
+        self._displayed_exact = None
+        self._preview_widget.hide()
+        self._preview_widget.clear()
+        if self.hud_thumbnail is not None:
+            self.hud_thumbnail = None
+            self.hud_thumbnail_changed.emit()
+
+    def _preview_allowed(self, target):
+        if (not self._thumbs_allowed or not self._video_file or self.maximum() <= 0
+                or not self.isEnabled() or self._is_busy or self._is_scrubbing
+                or self._range_drag is not None):
+            return False
+        if target == 'hud':
+            # An external output can remain interactive with its owner minimized.
+            return True
+        overlay = self.window()
+        owner = overlay.parentWidget()
+        return (self.isVisible() and not overlay.isMinimized()
+                and (owner is None or (owner.isVisible() and not owner.window().isMinimized())))
+
+    def _schedule_preview(self, target, point):
+        if not self._preview_allowed(target):
+            self.cancel_preview()
+            return
+        if target == self._preview_target and point == self._preview_point:
+            return  # Qt can deliver duplicate moves while refreshing the bar.
+        self.cancel_preview()
+        self._preview_target = target
+        self._preview_point = QPointF(point)
+        self._preview_timer.start()
+
+    def _preview_after_dwell(self):
+        target = self._preview_target
+        if target is None or not self._preview_allowed(target):
+            self.cancel_preview()
+            return
+        self._refresh_preview()
+        if not self._is_mvc_active:
+            self.preview_requested.emit(self._hover_time)
+        # An approximate harvest may be displayed while the seek-aligned
+        # thumbnail decodes. Only an exact hit suppresses the request.
+        if self._preview_target is None or self._has_exact(round(self._hover_time)):
+            return
+        if self._thumb_service is not None:
+            self._thumb_service.request(self._hover_time)
+        else:
+            self._do_extraction()
+
+    def _refresh_preview(self):
+        # Late worker results may fill the cache, but cannot bypass the dwell
+        # or reopen a tooltip after a leave, minimize or output change.
+        target = self._preview_target
+        if target is None or self._preview_timer.isActive():
+            return
+        if not self._preview_allowed(target):
+            self.cancel_preview()
+            return
+        key = round(self._hover_time)
+        pm = self._nearest_cached(key)
+        if pm is None:
+            return
+        entry = self._preview_cache.get(key)
+        self._displayed_exact = (float(key), entry[2]) if entry and entry[1] else None
+        if target == 'hud':
+            if self.hud_thumbnail is not pm:
+                self.hud_thumbnail = pm
+                self.hud_thumbnail_changed.emit()
+            return
+        self._preview_widget.set_time_text(self._fmt_time(self._hover_time))
+        self._preview_widget.set_thumbnail(pm)
+        if not self._preview_widget.isVisible():
+            gp = self.mapToGlobal(QPointF(self._hover_pos, 0).toPoint())
+            self._preview_widget.show_at(gp.x(), gp.y())
 
     def set_thumbnails_allowed(self, allowed):
         """Enable/disable hover thumbnails for the current source.
@@ -947,15 +1064,16 @@ class PremiumTimelineSlider(QSlider):
         """
         self._thumbs_allowed = bool(allowed)
         if not allowed:
-            self._extraction_timer.stop()
-            self._preview_widget.hide()
+            self.cancel_preview()
 
     def set_video_file(self, video_path, duration):
         """Configures the video file and duration for the slider."""
         import os
         import logging
         
-        if not video_path: return
+        if not video_path:
+            self.cancel_preview()
+            return
         
         norm_path = os.path.normpath(video_path)
         
@@ -963,7 +1081,7 @@ class PremiumTimelineSlider(QSlider):
         if self._video_file != norm_path:
             self._video_file = norm_path
             self._preview_cache.clear()
-            self._displayed_exact = None
+            self.cancel_preview()
             # NO t=0 pre-warm extraction here: it raced the demuxer's open/probe
             # window (measured 2026-07-14, Avatar BD3D ISO: the concurrent ffmpeg
             # probe made the mounted UDF volume's reads return nothing → MVC init
@@ -997,19 +1115,27 @@ class PremiumTimelineSlider(QSlider):
     def enterEvent(self, event):
         super().enterEvent(event)
 
+    def hideEvent(self, event):
+        self.cancel_preview('native')
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self.cancel_preview()
+        super().changeEvent(event)
+
     def leaveEvent(self, event):
         self._hover_range_handle(None)
         self._hover_pos = -1
-        self._preview_widget.hide()
-        self._preview_widget.clear()
-        self._displayed_exact = None
-        # Reset so re-entering at the same spot re-shows the tooltip instantly
-        # (otherwise the 0.5s hover-delta gate swallows the first request)
-        self._last_preview_time = -99
+        self.cancel_preview()
         self.update()
         super().leaveEvent(event)
 
     def mouseMoveEvent(self, event):
+        self.move_on_timeline(event)
+
+    def move_on_timeline(self, event, hud_position=None):
+        """Use the mapped x for seeking and the original pointer for dwell."""
         if self._range_drag is not None:
             pos = event.position().x() if hasattr(event, 'position') else event.pos().x()
             self.range_handle_moved.emit(self._range_drag, self._x_to_s(pos - self._range_grab_offset))
@@ -1041,48 +1167,10 @@ class PremiumTimelineSlider(QSlider):
                 # Immediate emission during drag
                 self.sliderMoved.emit(self.value())
 
-            if not self._is_mvc_active:
-                self.preview_requested.emit(self._hover_time)
-
-            # Tooltip follows the mouse IMMEDIATELY (position + time pill);
-            # only the image updates asynchronously. GATED on _thumbs_allowed:
-            # on optical-class sources (physical disc / mounted ISO) thumbnails
-            # can never be extracted, so the tooltip would be a permanently
-            # empty black frame following the cursor -- show nothing instead.
-            if self._video_file and self._thumbs_allowed:
-                gp = self.mapToGlobal(QPointF(pos, 0).toPoint())
-                self._preview_widget.set_time_text(self._fmt_time(self._hover_time))
-                key = round(self._hover_time)
-                ent = self._preview_cache.get(key)
-                if ent is not None:
-                    self._preview_widget.set_thumbnail(ent[0])
-                    # WYSIWYG identity: remember which exact vignette is on screen
-                    self._displayed_exact = (float(key), ent[2]) if ent[1] else None
-                else:
-                    pm = self._nearest_cached(key)
-                    if pm is not None:
-                        self._preview_widget.set_thumbnail(pm)
-                        self._displayed_exact = None
-                
-                # Only show the native Qt tooltip widget if we are not rendering it via the 3D HUD
-                if not self.property('hud_mode'):
-                    self._preview_widget.show_at(gp.x(), gp.y())
-                else:
-                    self._preview_widget.hide()
-
-            # Thumbnail request (0.3s hover-delta gate) — also active during MVC
-            # playback; optical sources are governed by set_thumbnails_allowed
-            if (self._thumbs_allowed and self._video_file
-                    and abs(self._hover_time - self._last_preview_time) > 0.3):
-                self._last_preview_time = self._hover_time
-                if self._thumb_service is not None:
-                    # Request unless an EXACT (seek-aligned) thumb exists for
-                    # this key — approx harvest frames don't match the click
-                    # landing frame, so they must not suppress the request.
-                    if not self._has_exact(round(self._hover_time)):
-                        self._thumb_service.request(self._hover_time)
-                else:
-                    self._request_on_demand_preview(self._hover_time, pos)
+            if hud_position is not None:
+                self._schedule_preview('hud', hud_position)
+            else:
+                self._schedule_preview('hud' if self.property('hud_mode') else 'native', point)
 
         self.update()
         if self._is_scrubbing:
@@ -1149,6 +1237,7 @@ class PremiumTimelineSlider(QSlider):
         return None
 
     def mousePressEvent(self, event):
+        self.cancel_preview()
         if self._is_busy: return  # Block interaction if busy
 
         if event.button() == Qt.MouseButton.LeftButton and self.maximum() > 0:
@@ -1251,49 +1340,33 @@ class PremiumTimelineSlider(QSlider):
             self._pending_scrub_value = None
 
     # --- Legacy ffmpeg preview path (non-H.264 sources only) ---
-    def _request_on_demand_preview(self, time_pos, mouse_x):
-        if round(time_pos) in self._preview_cache:
-            return   # already displayed by the hover handler
-        self._pending_time = time_pos
-        self._pending_mouse_x = mouse_x
-        self._extraction_timer.start(150)
-
     def _do_extraction(self):
-        # Extraction runs during MVC playback too: the old V13 blanket ban
-        # (0xe24c4a02) predates the targeted ctypes/mpv guards, and this path
-        # only spawns ffmpeg out-of-process — it touches no decoder/mpv state.
-        # Physical optical sources stay excluded via set_thumbnails_allowed
-        # (third reader on the single optical head = measured 45-120s thrash).
-        if not self._thumbs_allowed or not self._video_file:
-            return
+        # Both decoders share the timeline's dwell timer. No extra ffmpeg timer.
+        video, time_pos = self._video_file, self._hover_time
+        future = _thumbnail_executor.submit(_extract_thumbnail_ffmpeg, video, time_pos)
+        future.add_done_callback(lambda f: self._handle_extraction_result(f, video, time_pos))
 
-        time_pos = self._pending_time
-        mouse_x = self._pending_mouse_x
-        future = _thumbnail_executor.submit(_extract_thumbnail_ffmpeg, self._video_file, time_pos)
-        future.add_done_callback(lambda f: self._handle_extraction_result(f, time_pos))
-
-    def _handle_extraction_result(self, future, time_pos):
+    def _handle_extraction_result(self, future, video, time_pos):
         try:
             temp_file = future.result()
             if temp_file:
-                self.extraction_done.emit(time_pos, temp_file)
+                self.extraction_done.emit(video, time_pos, temp_file)
         except Exception:
             pass
 
-    @Slot(float, str)
-    def _on_extraction_done(self, time_pos, temp_file):
+    @Slot(str, float, str)
+    def _on_extraction_done(self, video, time_pos, temp_file):
         try:
-            pixmap = QPixmap(temp_file)
-            if not pixmap.isNull():
-                self._insert_cache(round(time_pos), pixmap)
-                if self._hover_pos >= 0 and abs(time_pos - self._hover_time) <= 2.0:
-                    self._preview_widget.set_thumbnail(pixmap)
+            if video == self._video_file:
+                pixmap = QPixmap(temp_file)
+                if not pixmap.isNull():
+                    self._insert_cache(round(time_pos), pixmap)
+                    self._refresh_preview()
+        finally:
             try:
                 os.remove(temp_file)
-            except Exception:
+            except OSError:
                 pass
-        except Exception:
-            pass
 
     def paintEvent(self, event):
         try:
@@ -1434,8 +1507,8 @@ class PremiumVolumeSlider(QWidget):
         self._dragging = False
         self.setCursor(Qt.CursorShape.ArrowCursor if active
                        else Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Bitstream passthrough: the volume is set on your "
-                        "AV receiver" if active else "")
+        self.setToolTip(tr("Bitstream passthrough: the volume is set on your "
+                        "AV receiver") if active else "")
         self.update()
 
     def set_volume(self, value):
@@ -1597,7 +1670,7 @@ class PremiumSpectrumMeter(QWidget):
         self.setMaximumWidth(self.PREF_W)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setToolTip("Live audio level")
+        self.setToolTip(tr("Live audio level"))
         n = self.BANDS
         self._h = [0.0] * n          # smoothed bar heights 0..1
         self._level = 0.0            # latest overall level 0..1
@@ -1693,6 +1766,38 @@ class PremiumSpectrumMeter(QWidget):
             x += bar_w + gap
 
 
+class OutputCombo(QComboBox):
+    """The list of 3D outputs. One of them needs a home-made device: its row shows only when
+    the list is opened with Ctrl held, or while it is the output in use. Its place in the
+    list never changes, so a film that remembers it still finds it."""
+
+    _aside = -1
+
+    def keep_aside(self, row):
+        self._aside = row
+        self.reveal(False)
+
+    def reveal(self, ctrl):
+        if self._aside < 0:
+            return
+        shown = bool(ctrl) or self.currentIndex() == self._aside
+        self.view().setRowHidden(self._aside, not shown)
+        # Disabled too: the wheel and the arrows of the closed list jump over it.
+        self.model().item(self._aside).setEnabled(shown)
+
+    def is_offered(self, row):
+        return row != self._aside or not self.view().isRowHidden(row)
+
+    def showPopup(self):
+        self.reveal(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
+        super().showPopup()
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.Wheel, QEvent.Type.KeyPress):
+            self.reveal(False)
+        return super().event(event)
+
+
 class PremiumControlsOverlay(QWidget):
     """
     Ultra-modern premium controls bar for SyLC 3D player.
@@ -1742,29 +1847,40 @@ class PremiumControlsOverlay(QWidget):
     # Round 5a: disocclusion holes prefer flow-transported, previously seen
     # background over the stretch fallback (experimental, author gate).
     synth3d_temporal_fill_toggled = Signal(bool)
+    synth3d_relief_changed = Signal(str, bool)
     stereo_mode_changed = Signal(str)
     mode_3d_toggled = Signal(bool)
     audio_track_changed = Signal(int)
-    subtitle_track_changed = Signal(int)
+    subtitle_track_changed = Signal(int)       # < 0: a subtitle file (external_subtitles)
+    external_subtitle_requested = Signal()
     # The last row of the audio-track list is an action, not a track: it asks
     # the host to switch bitstream passthrough to the given state.
     audio_passthrough_toggled = Signal(bool)
     AUDIO_PASSTHROUGH_ITEM = '__passthrough__'
+    # The last row of the subtitle list, an action too.
+    SUBTITLE_OPEN_ITEM = '__open_subtitle__'
     # Picture format (anamorphic lens). Formats and lenses are sent as the
     # number they stand for; the scales as (horizontal, vertical) factors.
     picture_format_selected = Signal(float)
     picture_lens_selected = Signal(float)
     hdr_brightness_selected = Signal(str)      # 'mastered' | 'brighter' | 'desktop'
+    language_selected = Signal(str)            # 'auto' | one of i18n.LANGUAGES
     picture_scale_preview = Signal(float, float)
     picture_scale_changed = Signal(float, float)
+    glasses_calibration_requested = Signal()
+    glasses_bright_requested = Signal(bool)
+    glasses_calm_requested = Signal(bool)
 
     # Items offered by the stereo-mode combo (display labels only — the
     # internal mode keys are unaffected, see stereo_mode_combo below).
     # "Glasses (F-SBS)" is an OUTPUT layout like MultiView and Dual Projector,
     # not a source format: it emits Full Side-by-Side 3840x1080 whatever the
     # input was. Named for what the user plugs in, not for the pixel layout.
-    STEREO_COMBO_ITEMS = ("MultiView", "Side-by-Side", "Top-Bottom",
-                          "Dual Projector", "Glasses (F-SBS)")
+    STEREO_COMBO_ITEMS = (tr("MultiView"), tr("Side-by-Side"), tr("Top-Bottom"),
+                          tr("Dual Projector"), tr("Glasses (F-SBS)"))
+    # Relief on an ordinary, very fast screen. Last, and only with such a screen: the
+    # places of the others never change. Shown when the list is opened with Ctrl held.
+    SHUTTER_COMBO_ITEM = tr("Shutter glasses")
     METER_STANDARD_LAYOUT_WIDTH = 1180
     # The bar is full at its historical layout width (1288 px). The picture-
     # format button and its spacing need 48 more: it is laid out only on a bar
@@ -1842,11 +1958,11 @@ class PremiumControlsOverlay(QWidget):
         left_group.setSpacing(10)
 
         self.open_file_button = PremiumIconButton('folder', 'medium')
-        self.open_file_button.setToolTip("Open file")
+        self.open_file_button.setToolTip(tr("Open file"))
         self.open_disc_button = PremiumIconButton('disc', 'medium')
-        self.open_disc_button.setToolTip("Open Blu-ray (2D or 3D, drive or BDMV folder)")
+        self.open_disc_button.setToolTip(tr("Open Blu-ray (2D or 3D, drive or BDMV folder)"))
         self.archive_button = PremiumIconButton('archive', 'medium')
-        self.archive_button.setToolTip("Backup / Export")
+        self.archive_button.setToolTip(tr("Backup / Export"))
         # EX-4: the former ISO button now opens a unified « Sauvegarde / Export »
         # QMenu (ISO of the disc + MV-HEVC .mov export). The button itself is
         # never disabled anymore (the individual menu entries carry their own
@@ -1856,7 +1972,7 @@ class PremiumControlsOverlay(QWidget):
 
         # Audio track
         self.audio_track_combo = QComboBox()
-        self.audio_track_combo.addItem("Audio")
+        self.audio_track_combo.addItem(tr("Audio"))
         self._audio_passthrough_on = False
         self._audio_passthrough_armed_at = 0.0
         self._audio_index_before_action = 0
@@ -1867,7 +1983,9 @@ class PremiumControlsOverlay(QWidget):
 
         # Subtitle track
         self.subtitle_track_combo = QComboBox()
-        self.subtitle_track_combo.addItem("Subtitles")
+        self.subtitle_track_combo.addItem(tr("Subtitles"))
+        self._subtitle_open_armed_at = 0.0
+        self._subtitle_index_before_action = 0
         self.subtitle_track_combo.setMinimumWidth(160)
         self.subtitle_track_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._style_combo(self.subtitle_track_combo)
@@ -1884,16 +2002,16 @@ class PremiumControlsOverlay(QWidget):
         center_group.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.skip_back_button = PremiumIconButton('skip_back', 'small')
-        self.skip_back_button.setToolTip("Skip back 10s")
+        self.skip_back_button.setToolTip(tr("Skip back 10s"))
 
         self.stop_button = PremiumIconButton('stop', 'medium')
-        self.stop_button.setToolTip("Stop")
+        self.stop_button.setToolTip(tr("Stop"))
 
         self.play_pause_button = PremiumIconButton('play', 'primary')
-        self.play_pause_button.setToolTip("Play / Pause")
+        self.play_pause_button.setToolTip(tr("Play / Pause"))
 
         self.skip_forward_button = PremiumIconButton('skip_forward', 'small')
-        self.skip_forward_button.setToolTip("Skip forward 10s")
+        self.skip_forward_button.setToolTip(tr("Skip forward 10s"))
 
         center_group.addWidget(self.skip_back_button)
         center_group.addWidget(self.stop_button)
@@ -1918,24 +2036,27 @@ class PremiumControlsOverlay(QWidget):
         # with a stereo-parallax ghost -- the button itself carries no state,
         # only its menu's checkable actions do).
         self.synth3d_button = PremiumIconButton('ai3d', 'medium')
-        self.synth3d_button.setToolTip("2D->3D AI conversion")
+        self.synth3d_button.setToolTip(tr("2D->3D AI conversion"))
         self._build_synth3d_menu()
 
         # 3D Mode button
         self.mode_3d_button = PremiumIconButton('3d', 'medium')
         self.mode_3d_button.setCheckable(True)
-        self.mode_3d_button.setToolTip("Toggle 3D mode")
+        self.mode_3d_button.setToolTip(tr("Toggle 3D mode"))
 
         # Compatibility attribute for older host code. The visual format badge
         # has deliberately been removed; the full slot belongs to the VU meter.
         self.format_badge = None
 
         # Stereo mode combo
-        self.stereo_mode_combo = QComboBox()
+        self.stereo_mode_combo = OutputCombo()
         self.stereo_mode_combo.setObjectName("stereoModeCombo")
         # Display label "MultiView"; the internal key stays 'mvc' (mode_map below) — dozens
         # of consumers depend on the 'mvc' string, only the user-visible text changes.
         self.stereo_mode_combo.addItems(list(self.STEREO_COMBO_ITEMS))
+        if shutter_policy.available():
+            self.stereo_mode_combo.addItem(self.SHUTTER_COMBO_ITEM)
+            self.stereo_mode_combo.keep_aside(len(self.STEREO_COMBO_ITEMS))
         # Widened from a hardcoded 140 (which truncated "MultiView" to "MultiVi") to a
         # font-metrics-derived floor covering the longest item, so no item is ever clipped.
         combo_min_width = max(140, self._compute_stereo_combo_width())
@@ -1959,7 +2080,7 @@ class PremiumControlsOverlay(QWidget):
         # Picture format (anamorphic lens): a menu button like 2D->3D. It lights
         # up only while the picture is being reshaped.
         self.picture_format_button = PremiumIconButton('aspect', 'medium')
-        self.picture_format_button.setToolTip("Picture format (anamorphic lens)")
+        self.picture_format_button.setToolTip(tr("Picture format (anamorphic lens)"))
         self.picture_format_button.hide()      # until the bar has room for it
         self._picture_format_active = False
         self._build_picture_format_menu()
@@ -1972,7 +2093,7 @@ class PremiumControlsOverlay(QWidget):
 
         # Fullscreen
         self.fullscreen_button = PremiumIconButton('fullscreen', 'medium')
-        self.fullscreen_button.setToolTip("Fullscreen (F)")
+        self.fullscreen_button.setToolTip(tr("Fullscreen (F)"))
 
         # Layout
         right_group.addStretch()
@@ -2033,7 +2154,10 @@ class PremiumControlsOverlay(QWidget):
         font = QFont('Segoe UI')
         font.setPixelSize(11)
         fm = QFontMetrics(font)
-        widest = max(self.STEREO_COMBO_ITEMS, key=lambda s: fm.horizontalAdvance(s))
+        items = list(self.STEREO_COMBO_ITEMS)
+        if shutter_policy.available():
+            items.append(self.SHUTTER_COMBO_ITEM)
+        widest = max(items, key=lambda s: fm.horizontalAdvance(s))
         text_width = fm.horizontalAdvance(widest)
         left_padding = 10
         right_padding = 25  # reserved for the drop-down arrow
@@ -2206,6 +2330,10 @@ class PremiumControlsOverlay(QWidget):
             painter.drawEllipse(QRectF(2.5, 2.5, 15.0, 15.0))
             painter.drawEllipse(QRectF(7.7, 7.7, 4.6, 4.6))
             painter.drawArc(QRectF(5.0, 5.0, 10.0, 10.0), 35 * 16, 85 * 16)
+        elif kind == 'globe':
+            painter.drawEllipse(QRectF(2.5, 2.5, 15.0, 15.0))
+            painter.drawEllipse(QRectF(6.6, 2.5, 6.8, 15.0))
+            painter.drawLine(QPointF(2.8, 10.0), QPointF(17.2, 10.0))
         elif kind == 'spatial':
             painter.drawRoundedRect(QRectF(2.0, 4.5, 10.5, 11.0), 2.5, 2.5)
             painter.drawRoundedRect(QRectF(7.5, 4.5, 10.5, 11.0), 2.5, 2.5)
@@ -2254,7 +2382,7 @@ class PremiumControlsOverlay(QWidget):
             painter.setFont(font)
             painter.drawText(QRectF(2.5, 2.2, 15.0, 15.0),
                              Qt.AlignmentFlag.AlignCenter,
-                             'L' if kind == 'left' else 'R')
+                             tr('L') if kind == 'left' else tr('R'))
         elif kind == 'quest':
             path = QPainterPath()
             path.moveTo(2.0, 11.7)
@@ -2442,8 +2570,8 @@ class PremiumControlsOverlay(QWidget):
         return section_action
 
     _export_hdr_greyed = False      # Convert to SDR was checked because Keep HDR greyed
-    _EXPORT_HDR_TIP = ("Keep the HDR picture, in 10 bits (re-encoding in HDR needs an "
-                       "NVIDIA GPU that encodes two-view HEVC in 10 bits)")
+    _EXPORT_HDR_TIP = (tr("Keep the HDR picture, in 10 bits (re-encoding in HDR needs an "
+                       "NVIDIA GPU that encodes two-view HEVC in 10 bits)"))
 
     _export_hdr_wait = None         # why Quality / Fast wait while Keep HDR is chosen
 
@@ -2506,30 +2634,30 @@ class PremiumControlsOverlay(QWidget):
         menu = QMenu(self.archive_button)
         self._prepare_export_menu(menu, 340)
         self.export_menu_header = self._add_export_menu_header(
-            menu, "BACKUP & EXPORT", "Disc image  ·  Apple Spatial  ·  Quest", 340)
+            menu, tr("BACKUP & EXPORT"), tr("Disc image  ·  Apple Spatial  ·  Quest"), 340)
 
-        self.iso_action = QAction("Create a disc ISO image", menu)
+        self.iso_action = QAction(tr("Create a disc ISO image"), menu)
         self.iso_action.setIcon(self._export_menu_icon('disc'))
         self.iso_action.triggered.connect(lambda: self.archive_requested.emit())
-        self.iso_action.setStatusTip("Create a lossless ISO backup of the inserted disc.")
+        self.iso_action.setStatusTip(tr("Create a lossless ISO backup of the inserted disc."))
         menu.addAction(self.iso_action)
 
         menu.addSeparator()
 
-        sub = QMenu("Export to MV-HEVC (.mov)", menu)
+        sub = QMenu(tr("Export to MV-HEVC (.mov)"), menu)
         self._prepare_export_menu(sub, 370)
         sub.setIcon(self._export_menu_icon('spatial'))
         self.export_mvhevc_header = self._add_export_menu_header(
-            sub, "APPLE SPATIAL VIDEO",
-            "Two-view MV-HEVC  ·  Vision Pro ready", 370)
+            sub, tr("APPLE SPATIAL VIDEO"),
+            tr("Two-view MV-HEVC  ·  Vision Pro ready"), 370)
         # HDR export (lot 1): an HDR source is exported in HDR or in SDR. The
         # host shows this pair for an HDR source only (set_export_pictures).
         self.export_picture_group = QActionGroup(sub)
         self.export_picture_group.setExclusive(True)
-        self.export_hdr_action = QAction("Keep HDR", sub)
+        self.export_hdr_action = QAction(tr("Keep HDR"), sub)
         self.export_hdr_action.setToolTip(self._EXPORT_HDR_TIP)
-        self.export_sdr_action = QAction("Convert to SDR", sub)
-        self.export_sdr_action.setToolTip("Convert to SDR, as an SDR screen shows it")
+        self.export_sdr_action = QAction(tr("Convert to SDR"), sub)
+        self.export_sdr_action.setToolTip(tr("Convert to SDR, as an SDR screen shows it"))
         for action in (self.export_hdr_action, self.export_sdr_action):
             action.setCheckable(True)
             self.export_picture_group.addAction(action)
@@ -2538,27 +2666,27 @@ class PremiumControlsOverlay(QWidget):
         self.export_hdr_action.setChecked(True)
         self.export_picture_separator = sub.addSeparator()
         self.export_picture_separator.setVisible(False)
-        self.export_quality_action = QAction("Quality (slow, CRF 20)", sub)
+        self.export_quality_action = QAction(tr("Quality (slow, CRF 20)"), sub)
         self.export_quality_action.setIcon(self._export_menu_icon('quality'))
         self.export_quality_action.triggered.connect(
             lambda: self.export_mvhevc_requested.emit('quality'))
-        self.export_fast_action = QAction("Fast (medium, CRF 23)", sub)
+        self.export_fast_action = QAction(tr("Fast (medium, CRF 23)"), sub)
         self.export_fast_action.setIcon(
             self._export_menu_icon('fast', PremiumColors.WARNING))
         self.export_fast_action.triggered.connect(
             lambda: self.export_mvhevc_requested.emit('fast'))
         self.export_quality_action.setToolTip(
-            "Best visual quality. Uses the slow x265 preset at CRF 20.")
+            tr("Best visual quality. Uses the slow x265 preset at CRF 20."))
         self.export_fast_action.setToolTip(
-            "Faster export. Uses the medium x265 preset at CRF 23.")
+            tr("Faster export. Uses the medium x265 preset at CRF 23."))
         self._export_mode_tips = {a: a.toolTip() for a in (self.export_quality_action,
                                                            self.export_fast_action)}
         self.export_picture_group.triggered.connect(lambda _a: self._sync_export_modes())
         sub.addAction(self.export_quality_action)
         sub.addAction(self.export_fast_action)
-        self.export_range_action = QAction("Export a range…", sub)
+        self.export_range_action = QAction(tr("Export a range…"), sub)
         self.export_range_action.setToolTip(
-            "Choose an IN and an OUT on the timeline, then export only that part")
+            tr("Choose an IN and an OUT on the timeline, then export only that part"))
         self.export_range_action.triggered.connect(self.export_range_requested)
         sub.addAction(self.export_range_action)
         sub.setDefaultAction(self.export_quality_action)
@@ -2566,18 +2694,18 @@ class PremiumControlsOverlay(QWidget):
 
         # Absolute source order is less error-prone than a sticky "swap" toggle:
         # it states what the first packed plane / MVC base view actually is.
-        self.export_eye_order_menu = QMenu("Source eye order", sub)
+        self.export_eye_order_menu = QMenu(tr("Source eye order"), sub)
         self._prepare_export_menu(self.export_eye_order_menu, 390)
         self.export_eye_order_menu.setIcon(self._export_menu_icon('eye'))
         self.export_eye_order_header = self._add_export_menu_header(
-            self.export_eye_order_menu, "SOURCE LAYOUT",
-            "Define which decoded view belongs to the left eye", 390)
+            self.export_eye_order_menu, tr("SOURCE LAYOUT"),
+            tr("Define which decoded view belongs to the left eye"), 390)
         self.export_eye_order_group = QActionGroup(self.export_eye_order_menu)
         self.export_eye_order_group.setExclusive(True)
-        self.export_eye_auto_action = QAction("Automatic (metadata)", self.export_eye_order_menu)
-        self.export_eye_left_action = QAction("Left eye first / MVC base is left",
+        self.export_eye_auto_action = QAction(tr("Automatic (metadata)"), self.export_eye_order_menu)
+        self.export_eye_left_action = QAction(tr("Left eye first / MVC base is left"),
                                               self.export_eye_order_menu)
-        self.export_eye_right_action = QAction("Right eye first / MVC base is right",
+        self.export_eye_right_action = QAction(tr("Right eye first / MVC base is right"),
                                                self.export_eye_order_menu)
         self.export_eye_auto_action.setIcon(self._export_menu_icon('auto'))
         self.export_eye_left_action.setIcon(self._export_menu_icon('left'))
@@ -2590,11 +2718,11 @@ class PremiumControlsOverlay(QWidget):
             self.export_eye_order_menu.addAction(action)
         self.export_eye_auto_action.setChecked(True)
         self.export_eye_auto_action.setToolTip(
-            "Use Stereo3D/Matroska/Blu-ray metadata; SyLC asks if metadata is absent.")
+            tr("Use Stereo3D/Matroska/Blu-ray metadata; SyLC asks if metadata is absent."))
         self.export_eye_left_action.setToolTip(
-            "Treat the left/top packed plane or MVC base view as the left eye.")
+            tr("Treat the left/top packed plane or MVC base view as the left eye."))
         self.export_eye_right_action.setToolTip(
-            "Treat the first left/top packed plane or MVC base view as the right eye.")
+            tr("Treat the first left/top packed plane or MVC base view as the right eye."))
         sub.addMenu(self.export_eye_order_menu)
         menu.addMenu(sub)
 
@@ -2606,12 +2734,12 @@ class PremiumControlsOverlay(QWidget):
         # (active 3D session + renderer.cast_available()) and toggles start/stop via
         # the _on_cast_requested handler wired to cast_requested.
         menu.addSeparator()
-        cast_sub = QMenu("Stream to Quest", menu)
+        cast_sub = QMenu(tr("Stream to Quest"), menu)
         self._prepare_export_menu(cast_sub, 320)
         cast_sub.setIcon(
             self._export_menu_icon('quest', PremiumColors.SUCCESS))
         self.cast_menu_header = self._add_export_menu_header(
-            cast_sub, "SYLC CAST", "Live stereoscopic playback  ·  Quest", 320)
+            cast_sub, tr("SYLC CAST"), tr("Live stereoscopic playback  ·  Quest"), 320)
         self.cast_wifi_action = QAction("Wi-Fi", cast_sub)
         self.cast_wifi_action.setIcon(self._export_menu_icon('wifi'))
         self.cast_wifi_action.triggered.connect(
@@ -2635,8 +2763,8 @@ class PremiumControlsOverlay(QWidget):
     # Base titles of the two preset submenus. The row itself reports the
     # current choice ("Depth preset — Balanced"), so these are the stem the
     # selection is appended to rather than the final text.
-    _SYNTH3D_DEPTH_PRESET_TITLE = "Depth preset"
-    _SYNTH3D_GEOMETRY_TITLE = "Stereo geometry"
+    _SYNTH3D_DEPTH_PRESET_TITLE = tr("Depth preset")
+    _SYNTH3D_GEOMETRY_TITLE = tr("Stereo geometry")
     # A live status line can contain a dozen renderer measurements.  A plain
     # QAction uses that text in QMenu.sizeHint(), which used to stretch this
     # panel across almost the whole display.  Keep the control surface at a
@@ -2703,15 +2831,15 @@ class PremiumControlsOverlay(QWidget):
         menu.setStyleSheet(self._EXPORT_MENU_STYLE + self._SYNTH3D_MENU_STYLE)
         menu.setFixedWidth(menu_width)
         header = self._add_export_menu_header(
-            menu, "2D->3D (AI)",
-            "Depth Anything V3 - real-time synthesis", menu_width)
+            menu, tr("2D->3D (AI)"),
+            tr("Depth Anything V3 - real-time synthesis"), menu_width)
 
         # --- provision -------------------------------------------------------
         # Always present, always enabled: this is how a user inspects what is
         # installed and re-fetches a corrupted file, not only how they escape an
         # empty models/ directory. The overlay stays player-blind -- it emits,
         # the host opens the dialog and feeds the row's summary back.
-        download_models_action = QAction("Depth models…", menu)
+        download_models_action = QAction(tr("Depth models…"), menu)
         download_models_action.setIcon(
             self._export_menu_icon('models', PremiumColors.SUCCESS))
         download_models_action.triggered.connect(
@@ -2722,7 +2850,7 @@ class PremiumControlsOverlay(QWidget):
         # fetched when asked for -- so it is asked for in the same place. One
         # click: the host installs it when it is missing and shows its state
         # when it is not.
-        human_matte_action = QAction("Human matte…", menu)
+        human_matte_action = QAction(tr("Human matte…"), menu)
         human_matte_action.setIcon(
             self._export_menu_icon('matte', PremiumColors.WARNING))
         human_matte_action.triggered.connect(
@@ -2731,11 +2859,11 @@ class PremiumControlsOverlay(QWidget):
 
         # --- synthesis -------------------------------------------------------
         menu.addSeparator()
-        self._add_export_menu_section(menu, "SYNTHESIS", menu_width)
+        self._add_export_menu_section(menu, tr("SYNTHESIS"), menu_width)
 
         # The header already says AI; saying it again here would be the only
         # word in the panel that carries no information.
-        enable_action = QAction("Enable 2D->3D", menu)
+        enable_action = QAction(tr("Enable 2D->3D"), menu)
         enable_action.setCheckable(True)
         enable_action.setIcon(self._export_menu_icon('depth'))
         menu.addAction(enable_action)
@@ -2750,13 +2878,13 @@ class PremiumControlsOverlay(QWidget):
         self._prepare_export_menu(depth_preset_menu, 300)
         depth_preset_menu.setIcon(self._export_menu_icon('grid'))
         depth_preset_header = self._add_export_menu_header(
-            depth_preset_menu, "DEPTH PRESET",
-            "Which model runs, and on which grid", 300)
+            depth_preset_menu, tr("DEPTH PRESET"),
+            tr("Which model runs, and on which grid"), 300)
         depth_preset_group = QActionGroup(depth_preset_menu)
         depth_preset_group.setExclusive(True)
         depth_preset_actions = {}
         for key in SYNTH3D_DEPTH_PRESET_LABELS:
-            action = QAction(key, depth_preset_menu)
+            action = QAction(tr(key), depth_preset_menu)
             action.setCheckable(True)
             action.setData(key)
             depth_preset_group.addAction(action)
@@ -2776,8 +2904,8 @@ class PremiumControlsOverlay(QWidget):
         self._prepare_export_menu(preset_menu, 300)
         preset_menu.setIcon(self._export_menu_icon('parallax'))
         preset_header = self._add_export_menu_header(
-            preset_menu, "STEREO GEOMETRY",
-            "How pronounced the effect is", 300)
+            preset_menu, tr("STEREO GEOMETRY"),
+            tr("How pronounced the effect is"), 300)
         preset_group = QActionGroup(preset_menu)
         preset_group.setExclusive(True)
         preset_actions = {}
@@ -2785,8 +2913,8 @@ class PremiumControlsOverlay(QWidget):
         # slider still creates an internal Custom state, reflected in the row
         # title, but it is not presented as a third preset.
         for key, label in (
-                ("comfort", "Comfort"),
-                ("cinema", "Cinema")):
+                ("comfort", tr("Comfort")),
+                ("cinema", tr("Cinema"))):
             action = QAction(label, preset_menu)
             action.setCheckable(True)
             action.setData(key)
@@ -2802,44 +2930,57 @@ class PremiumControlsOverlay(QWidget):
         # above them, so no rule divides them: the section label already
         # carries that structure.
         strength_slider = self._add_menu_slider(
-            menu, "Depth strength", 5, 30, 15,
+            menu, tr("Depth strength"), 5, 30, 15,
             self.synth3d_strength_preview, self.synth3d_strength_changed)
         convergence_slider = self._add_menu_slider(
-            menu, "Convergence", 0, 100, 50,
+            menu, tr("Convergence"), 0, 100, 50,
             self.synth3d_convergence_preview, self.synth3d_convergence_changed)
 
-        auto_convergence_action = QAction("Auto convergence", menu)
+        auto_convergence_action = QAction(tr("Auto convergence"), menu)
         auto_convergence_action.setCheckable(True)
         auto_convergence_action.setToolTip(
-            "Place the zero-parallax plane per shot from the scene's own "
-            "depth statistics (the Convergence slider is the manual fallback)")
+            tr("Place the zero-parallax plane per shot from the scene's own "
+            "depth statistics (the Convergence slider is the manual fallback)"))
         menu.addAction(auto_convergence_action)
 
-        temporal_fill_action = QAction("Temporal fill (experimental)", menu)
+        temporal_fill_action = QAction(tr("Temporal fill (experimental)"), menu)
         temporal_fill_action.setCheckable(True)
         temporal_fill_action.setToolTip(
-            "Fill disocclusions with background remembered from earlier "
-            "frames instead of stretching the edge")
+            tr("Fill disocclusions with background remembered from earlier "
+            "frames instead of stretching the edge"))
         menu.addAction(temporal_fill_action)
+        self.synth3d_relief_actions = {}
+        for option, label, tip in (
+                ('volume', tr('Enhance surface depth'),
+                 tr('Bring out gentle curvature on reliable surfaces. Requires local safety.')),
+                ('window', tr('Floating stereo window'),
+                 tr('Mask opposite outer edges to keep foreground subjects inside the 3D window.'))):
+            action = QAction(label, menu)
+            action.setCheckable(True)
+            action.setToolTip(tip)
+            action.toggled.connect(
+                lambda checked, key=option: self.synth3d_relief_changed.emit(key, checked))
+            self.synth3d_relief_actions[option] = action
+            menu.addAction(action)
 
         # --- inspect ---------------------------------------------------------
         menu.addSeparator()
-        self._add_export_menu_section(menu, "INSPECT", menu_width)
+        self._add_export_menu_section(menu, tr("INSPECT"), menu_width)
 
-        depth_view_action = QAction("Depth view", menu)
+        depth_view_action = QAction(tr("Depth view"), menu)
         depth_view_action.setCheckable(True)
         depth_view_action.setIcon(
             self._export_menu_icon('eye', PremiumColors.WARNING))
-        diagnostics_action = QAction("Live diagnostics", menu)
+        diagnostics_action = QAction(tr("Live diagnostics"), menu)
         diagnostics_action.setCheckable(True)
         diagnostics_action.setIcon(
             self._export_menu_icon('pulse', PremiumColors.WARNING))
-        calibration_action = QAction("Projection room calibration…", menu)
+        calibration_action = QAction(tr("Projection room calibration…"), menu)
         calibration_action.setIcon(
             self._export_menu_icon('parallax', PremiumColors.WARNING))
         calibration_action.setToolTip(
-            "Measure the screen and viewing position used by Stereo Lab's "
-            "physical comfort envelope")
+            tr("Measure the screen and viewing position used by Stereo Lab's "
+            "physical comfort envelope"))
         menu.addAction(depth_view_action)
         menu.addAction(diagnostics_action)
         menu.addAction(calibration_action)
@@ -2857,7 +2998,7 @@ class PremiumControlsOverlay(QWidget):
         status_layout = QVBoxLayout(status_holder)
         status_layout.setContentsMargins(12, 7, 12, 7)
         status_layout.setSpacing(0)
-        status_label = QLabel("Engine: off", status_holder)
+        status_label = QLabel(tr("Engine: off"), status_holder)
         status_label.setObjectName("sylcMenuStatusText")
         status_label.setTextFormat(Qt.TextFormat.PlainText)
         status_label.setWordWrap(True)
@@ -2934,8 +3075,8 @@ class PremiumControlsOverlay(QWidget):
         if action is None:
             return
         summary = str(text).strip()
-        action.setText("Depth models — %s" % summary if summary
-                       else "Depth models…")
+        action.setText(tr("Depth models — %s") % summary if summary
+                       else tr("Depth models…"))
         action.setIcon(self._export_menu_icon(
             'models',
             PremiumColors.SUCCESS if ready else PremiumColors.WARNING))
@@ -2954,8 +3095,8 @@ class PremiumControlsOverlay(QWidget):
         if action is None:
             return
         summary = str(text).strip()
-        action.setText("Human matte — %s" % summary if summary
-                       else "Human matte…")
+        action.setText(tr("Human matte — %s") % summary if summary
+                       else tr("Human matte…"))
         action.setIcon(self._export_menu_icon('matte', {
             'ready': PremiumColors.SUCCESS,
             'unavailable': PremiumColors.TEXT_MUTED,
@@ -2970,6 +3111,11 @@ class PremiumControlsOverlay(QWidget):
         against the actions it built itself and never has to know what a preset
         means. Either argument may be None to leave that row alone.
         """
+        if geometry_preset is not None:
+            # Selection is wired to triggered. Leave changed unblocked so
+            # QActionGroup also clears its checkedAction on a manual edit.
+            for name, preset in self.synth3d_preset_actions.items():
+                preset.setChecked(name == geometry_preset)
         for menu, stem, actions, key in (
                 (getattr(self, 'synth3d_depth_preset_menu', None),
                  self._SYNTH3D_DEPTH_PRESET_TITLE,
@@ -2982,8 +3128,8 @@ class PremiumControlsOverlay(QWidget):
             if menu is None or key is None:
                 continue
             action = (actions or {}).get(str(key))
-            label = action.text() if action is not None else str(key).title()
-            menu.setTitle("%s — %s" % (stem, label) if label else stem)
+            label = action.text() if action is not None else tr(str(key).title())
+            menu.setTitle(tr("%s — %s") % (stem, label) if label else stem)
 
     def _add_menu_slider(self, menu, label, lo, hi, val, preview_signal, changed_signal):
         """A labeled QSlider hosted in the menu via QWidgetAction. `preview_signal`
@@ -3012,8 +3158,8 @@ class PremiumControlsOverlay(QWidget):
     # Picture format (anamorphic lens)
     # ---------------------------------------------------------------------
     _PICTURE_MENU_WIDTH = 320
-    _PICTURE_FORMAT_TITLE = "Film format"
-    _PICTURE_LENS_TITLE = "Lens"
+    _PICTURE_FORMAT_TITLE = tr("Film format")
+    _PICTURE_LENS_TITLE = tr("Lens")
     # Sliders count tenths of a percent: 1000 = 100.0 % = untouched.
     _PICTURE_SLIDER_UNIT = 1000.0
 
@@ -3032,7 +3178,7 @@ class PremiumControlsOverlay(QWidget):
         self._prepare_export_menu(menu, width)
         menu.setFixedWidth(width)
         self._add_export_menu_header(
-            menu, "PICTURE FORMAT", "Anamorphic lens and scope screens", width)
+            menu, tr("PICTURE FORMAT"), tr("Anamorphic lens and scope screens"), width)
 
         def radio_menu(title, icon, eyebrow, subtitle, entries, signal):
             sub = QMenu(title, menu)
@@ -3056,29 +3202,29 @@ class PremiumControlsOverlay(QWidget):
             return sub, group, actions
 
         format_menu, format_group, format_actions = radio_menu(
-            self._PICTURE_FORMAT_TITLE, 'frame', "FILM FORMAT",
-            "Stretch the picture until its black bars are gone",
+            self._PICTURE_FORMAT_TITLE, 'frame', tr("FILM FORMAT"),
+            tr("Stretch the picture until its black bars are gone"),
             picture_format.FORMATS, self.picture_format_selected)
         lens_menu, lens_group, lens_actions = radio_menu(
-            self._PICTURE_LENS_TITLE, 'lens', "LENS",
-            "The anamorphic lens in front of the projector",
+            self._PICTURE_LENS_TITLE, 'lens', tr("LENS"),
+            tr("The anamorphic lens in front of the projector"),
             picture_format.LENSES, self.picture_lens_selected)
 
         # HDR brightness (2026-12-09): how bright an HDR film is shown on an HDR
         # display -- as mastered, or its reference white brought up to the desktop's.
-        hdr_menu = QMenu("HDR brightness", menu)
+        hdr_menu = QMenu(tr("HDR brightness"), menu)
         self._prepare_export_menu(hdr_menu, 260)
         hdr_menu.setIcon(self._export_menu_icon('frame'))
-        self._add_export_menu_header(hdr_menu, "HDR BRIGHTNESS",
-                                     "An HDR film on an HDR display", 260)
+        self._add_export_menu_header(hdr_menu, tr("HDR BRIGHTNESS"),
+                                     tr("An HDR film on an HDR display"), 260)
         hdr_group = QActionGroup(hdr_menu)
         hdr_group.setExclusive(True)
         hdr_actions = []
         for label, level, tip in (
-                ("As mastered", 'mastered', "The film's own light, for a dark room"),
-                ("Brighter", 'brighter', "Halfway to the desktop's brightness"),
-                ("Like the desktop", 'desktop',
-                 "The film as bright as the desktop; highlights fitted to the display")):
+                (tr("As mastered"), 'mastered', tr("The film's own light, for a dark room")),
+                (tr("Brighter"), 'brighter', tr("Halfway to the desktop's brightness")),
+                (tr("Like the desktop"), 'desktop',
+                 tr("The film as bright as the desktop; highlights fitted to the display"))):
             action = QAction(label, hdr_menu)
             action.setCheckable(True)
             action.setData(level)
@@ -3094,10 +3240,39 @@ class PremiumControlsOverlay(QWidget):
         self.hdr_brightness_group = hdr_group
         self.hdr_brightness_actions = hdr_actions
 
+        # Shutter glasses: only while that output is in use (set_shutter_active).
+        calibration = QAction(tr("Glasses calibration"), menu)
+        calibration.setIcon(self._export_menu_icon('lens'))
+        calibration.setToolTip(tr("White for the left eye, black for the right: set when the lenses open"))
+        calibration.setVisible(False)
+        calibration.triggered.connect(lambda checked=False: self.glasses_calibration_requested.emit())
+        menu.addAction(calibration)
+        self.glasses_calibration_action = calibration
+        bright = QAction(tr("Brighter through the glasses"), menu)
+        bright.setCheckable(True)
+        bright.setChecked(True)
+        bright.setToolTip(tr("Gives an SDR film back the light the lenses take. Needs Windows HDR"))
+        bright.setVisible(False)
+        bright.triggered.connect(          # by the viewer only, never by setChecked
+            lambda checked=False: self.glasses_bright_requested.emit(bool(checked)))
+        menu.addAction(bright)
+        self.glasses_bright_action = bright
+        calm = QAction(tr("Less flicker in the glasses"), menu)
+        calm.setCheckable(True)
+        calm.setChecked(True)
+        calm.setToolTip(tr("The glasses beat 60 times a second for films, instead of 48"))
+        calm.setVisible(False)
+        calm.triggered.connect(lambda checked=False: self.glasses_calm_requested.emit(bool(checked)))
+        menu.addAction(calm)
+        self.glasses_calm_action = calm
+
         menu.addSeparator()
-        self._add_export_menu_section(menu, "FINE TUNING", width)
-        vertical_slider, vertical_value = self._add_picture_slider(menu, "Vertical")
-        horizontal_slider, horizontal_value = self._add_picture_slider(menu, "Horizontal")
+        self._add_export_menu_section(menu, tr("FINE TUNING"), width)
+        vertical_slider, vertical_value = self._add_picture_slider(menu, tr("Vertical"))
+        horizontal_slider, horizontal_value = self._add_picture_slider(menu, tr("Horizontal"))
+
+        menu.addSeparator()
+        self._add_language_menu(menu)
 
         self.picture_format_menu = menu
         self.picture_format_submenu = format_menu
@@ -3116,6 +3291,46 @@ class PremiumControlsOverlay(QWidget):
             slider.sliderReleased.connect(self._emit_picture_scale_changed)
         self.picture_format_button.setMenu(menu)
         self.set_picture_format_state((1.0, 1.0), 1.0, 0)
+
+    # In both languages, whichever is shown: this row is how one gets out of the other.
+    _LANGUAGE_TITLE = "Language / 语言"
+
+    def _add_language_menu(self, menu):
+        sub = QMenu(self._LANGUAGE_TITLE, menu)
+        self._prepare_export_menu(sub, 260)
+        sub.setIcon(self._export_menu_icon('globe'))
+        self._add_export_menu_header(sub, tr("INTERFACE LANGUAGE"),
+                                     tr("Applies at the next start"), 260)
+        group = QActionGroup(sub)
+        group.setExclusive(True)
+        self.language_actions = []
+        for value, name in (('auto', tr("Automatic (Windows)")), *LANGUAGES):
+            action = QAction(name, sub)
+            action.setCheckable(True)
+            action.setData(value)
+            group.addAction(action)
+            sub.addAction(action)
+            action.triggered.connect(
+                lambda checked=False, chosen=value: self.language_selected.emit(chosen))
+            self.language_actions.append(action)
+        menu.addMenu(sub)
+        self.language_menu = sub
+
+    def set_language_state(self, value):
+        """Show the host's choice: 'auto' or a language."""
+        for action in self.language_actions:
+            action.setChecked(action.data() == value)
+
+    def set_shutter_active(self, active, bright=None, calm=None):
+        """The "Shutter glasses" output is in use, or no longer. `bright`, `calm`: the viewer's
+        choices, as they are kept."""
+        self.glasses_calibration_action.setVisible(bool(active))
+        self.glasses_bright_action.setVisible(bool(active))
+        self.glasses_calm_action.setVisible(bool(active))
+        if bright is not None:
+            self.glasses_bright_action.setChecked(bool(bright))
+        if calm is not None:
+            self.glasses_calm_action.setChecked(bool(calm))
 
     def _add_picture_slider(self, menu, label):
         """A slider row whose title carries its live value ("Vertical  135.0 %")."""
@@ -3157,7 +3372,7 @@ class PremiumControlsOverlay(QWidget):
         for slider, label in (
                 (self.picture_vertical_slider, self.picture_vertical_value),
                 (self.picture_horizontal_slider, self.picture_horizontal_value)):
-            label.setText("%.1f %%" % (slider.value() * 100.0 / unit))
+            label.setText(tr("%.1f %%") % (slider.value() * 100.0 / unit))
 
     def _on_picture_slider_moved(self, _value):
         self._refresh_picture_slider_labels()
@@ -3191,7 +3406,7 @@ class PremiumControlsOverlay(QWidget):
         if actions is None:
             return
         horizontal, vertical = scale
-        format_label = "Custom"
+        format_label = tr("Custom")
         for index, action in enumerate(actions):
             chosen = (format_index == index)
             if action.isChecked() != chosen:
@@ -3203,7 +3418,7 @@ class PremiumControlsOverlay(QWidget):
             if chosen:
                 format_label = action.text()
         self.picture_format_submenu.setTitle(
-            "%s — %s" % (self._PICTURE_FORMAT_TITLE, format_label))
+            tr("%s — %s") % (self._PICTURE_FORMAT_TITLE, format_label))
 
         lens_label = "%.2fx" % float(lens)
         nearest = min(self.picture_lens_actions,
@@ -3218,7 +3433,7 @@ class PremiumControlsOverlay(QWidget):
             if chosen:
                 lens_label = action.text()
         self.picture_lens_submenu.setTitle(
-            "%s — %s" % (self._PICTURE_LENS_TITLE, lens_label))
+            tr("%s — %s") % (self._PICTURE_LENS_TITLE, lens_label))
 
         if sliders:
             unit = self._PICTURE_SLIDER_UNIT
@@ -3303,6 +3518,7 @@ class PremiumControlsOverlay(QWidget):
         self.audio_track_combo.currentIndexChanged.connect(self._on_audio_track_changed)
         self.audio_track_combo.view().pressed.connect(self._on_audio_view_pressed)
         self.subtitle_track_combo.currentIndexChanged.connect(self._on_subtitle_track_changed)
+        self.subtitle_track_combo.view().pressed.connect(self._on_subtitle_view_pressed)
 
     def stop_all_animations(self):
         """Stop all button animations - call before destruction or MVC mode."""
@@ -3371,13 +3587,13 @@ class PremiumControlsOverlay(QWidget):
     def set_paused(self, is_paused):
         """Changes play/pause icon."""
         self.play_pause_button.icon_type = 'play' if is_paused else 'pause'
-        self.play_pause_button.setToolTip("Play" if is_paused else "Pause")
+        self.play_pause_button.setToolTip(tr("Play") if is_paused else tr("Pause"))
         self.play_pause_button.update()
 
     def set_playback_stopped(self):
         """Force the transport to its canonical stopped appearance."""
         self.play_pause_button.icon_type = 'play'
-        self.play_pause_button.setToolTip("Play")
+        self.play_pause_button.setToolTip(tr("Play"))
         self.play_pause_button.update()
 
     def set_fullscreen_icon(self, is_fullscreen):
@@ -3410,10 +3626,10 @@ class PremiumControlsOverlay(QWidget):
         self.audio_track_combo.blockSignals(True)
         self.audio_track_combo.clear()
         if not tracks:
-            self.audio_track_combo.addItem("No tracks")
+            self.audio_track_combo.addItem(tr("No tracks"))
             self.audio_track_combo.setEnabled(False)
         else:
-            self.audio_track_combo.addItem("Select...")
+            self.audio_track_combo.addItem(tr("Select..."))
             for track_id, title, lang in tracks:
                 # Compact but readable format
                 if lang:
@@ -3429,7 +3645,7 @@ class PremiumControlsOverlay(QWidget):
     # --- Audio passthrough: one action row at the end of the audio list ---
 
     def _audio_passthrough_label(self):
-        return "Passthrough: On" if self._audio_passthrough_on else "Passthrough: Off"
+        return tr("Passthrough: On") if self._audio_passthrough_on else tr("Passthrough: Off")
 
     def _append_audio_passthrough_item(self):
         combo = self.audio_track_combo
@@ -3437,8 +3653,8 @@ class PremiumControlsOverlay(QWidget):
         combo.addItem(self._audio_passthrough_label(), self.AUDIO_PASSTHROUGH_ITEM)
         combo.setItemData(
             combo.count() - 1,
-            "Send Dolby / DTS audio untouched to your AV receiver (bitstream).\n"
-            "Formats the output refuses are decoded as usual.",
+            tr("Send Dolby / DTS audio untouched to your AV receiver (bitstream).\n"
+            "Formats the output refuses are decoded as usual."),
             Qt.ItemDataRole.ToolTipRole)
 
     def set_audio_passthrough_state(self, enabled, bitstream_live=False):
@@ -3473,7 +3689,7 @@ class PremiumControlsOverlay(QWidget):
         logger.info(f"[UI] update_subtitle_tracks called with {len(tracks) if tracks else 0} tracks")
         self.subtitle_track_combo.blockSignals(True)
         self.subtitle_track_combo.clear()
-        self.subtitle_track_combo.addItem("None", 0)
+        self.subtitle_track_combo.addItem(tr("None"), 0)
         if tracks:
             for track_id, title, lang in tracks:
                 # Compact but readable format
@@ -3483,6 +3699,7 @@ class PremiumControlsOverlay(QWidget):
                     label = title
                 logger.info(f"[UI]   Adding subtitle: track_id={track_id}")
                 self.subtitle_track_combo.addItem(label, track_id)
+        self._append_subtitle_open_item()
         self.subtitle_track_combo.setEnabled(True)
         self.subtitle_track_combo.blockSignals(False)
         logger.info(f"[UI] subtitle_track_combo now has {self.subtitle_track_combo.count()} items")
@@ -3496,7 +3713,7 @@ class PremiumControlsOverlay(QWidget):
         logger.info(f"[UI] update_subtitle_tracks_streaming called with {len(tracks) if tracks else 0} tracks")
         self.subtitle_track_combo.blockSignals(True)
         self.subtitle_track_combo.clear()
-        self.subtitle_track_combo.addItem("None", 0)
+        self.subtitle_track_combo.addItem(tr("None"), 0)
         if tracks:
             # Convert streaming format to tuple format and add to combo
             for i, track in enumerate(tracks):
@@ -3527,16 +3744,76 @@ class PremiumControlsOverlay(QWidget):
                     parts.append(f"[{language.upper()}]")
                 if codec_label:
                     parts.append(f"({codec_label})")
-                label = " ".join(parts) if parts else f"Subtitle {i + 1}"
+                label = " ".join(parts) if parts else tr('Subtitle {i}', i=i + 1)
 
                 # Use 1-based index for UI (matches track selection logic in GUI)
                 ui_index = i + 1
                 logger.info(f"[UI]   Adding streaming subtitle: ui_index={ui_index}, trackNumber={track_number}, isPGS={is_pgs}")
                 self.subtitle_track_combo.addItem(label, ui_index)
 
+        self._append_subtitle_open_item()
         self.subtitle_track_combo.setEnabled(True)
         self.subtitle_track_combo.blockSignals(False)
         logger.info(f"[UI] subtitle_track_combo now has {self.subtitle_track_combo.count()} items (streaming mode)")
+
+    # --- Subtitle files: rows of their own, then the row that opens one ---
+
+    def _append_subtitle_open_item(self):
+        combo = self.subtitle_track_combo
+        combo.insertSeparator(combo.count())
+        combo.addItem(tr("Open a subtitle file…"), self.SUBTITLE_OPEN_ITEM)
+
+    def set_external_subtitles(self, rows):
+        """Host -> UI: the subtitle files of this film, as (negative id, label)."""
+        combo = self.subtitle_track_combo
+        action = combo.findData(self.SUBTITLE_OPEN_ITEM)
+        if action < 0:
+            return                          # no film yet: nothing to list them in
+        current = combo.currentData()
+        blocked = combo.blockSignals(True)
+        try:
+            for row in range(combo.count() - 1, -1, -1):
+                data = combo.itemData(row)
+                if isinstance(data, int) and data < 0:
+                    combo.removeItem(row)
+            row = combo.findData(self.SUBTITLE_OPEN_ITEM) - 1      # before the separator
+            for offset, (track_id, label) in enumerate(rows):
+                combo.insertItem(row + offset, label, track_id)
+            back = combo.findData(current) if current is not None else 0
+            combo.setCurrentIndex(max(0, back))
+        finally:
+            combo.blockSignals(blocked)
+
+    def select_subtitle(self, track_id):
+        """Host -> UI: show this row as the current one, without announcing it."""
+        combo = self.subtitle_track_combo
+        row = combo.findData(track_id)
+        if row >= 0:
+            blocked = combo.blockSignals(True)
+            combo.setCurrentIndex(row)
+            combo.blockSignals(blocked)
+
+    def _on_subtitle_view_pressed(self, model_index):
+        """As for the passthrough row: only a click opens the file window."""
+        if model_index.data(Qt.ItemDataRole.UserRole) == self.SUBTITLE_OPEN_ITEM:
+            self._subtitle_open_armed_at = time.monotonic()
+            self._subtitle_index_before_action = self.subtitle_track_combo.currentIndex()
+        else:
+            self._subtitle_open_armed_at = 0.0
+
+    def _on_subtitle_open_row(self, index):
+        """The action row became current: put the subtitle back, then act on a click."""
+        combo = self.subtitle_track_combo
+        clicked = (time.monotonic() - self._subtitle_open_armed_at) < 2.0
+        self._subtitle_open_armed_at = 0.0
+        back = self._subtitle_index_before_action if clicked else index - 2   # over the separator
+        if not (0 <= back < combo.count()) or back == index:
+            back = 0
+        blocked = combo.blockSignals(True)
+        combo.setCurrentIndex(back)
+        combo.blockSignals(blocked)
+        if clicked:
+            self.external_subtitle_requested.emit()
 
     # === INTERNAL ===
 
@@ -3574,9 +3851,9 @@ class PremiumControlsOverlay(QWidget):
     def _on_stereo_mode_changed(self, text):
         # "MultiView" is the display label for the internal 'mvc' key (unchanged everywhere
         # internal). "MVC" kept as an alias for robustness against older callers.
-        mode_map = {"MultiView": "mvc", "MVC": "mvc",
-                    "Side-by-Side": "sbs", "Top-Bottom": "tab",
-                    "Dual Projector": "dual", "Glasses (F-SBS)": "glasses"}
+        mode_map = {**dict(zip(self.STEREO_COMBO_ITEMS,
+                               ("mvc", "sbs", "tab", "dual", "glasses"))),
+                    "MVC": "mvc", self.SHUTTER_COMBO_ITEM: "shutter"}
         self.stereo_mode_changed.emit(mode_map.get(text, "auto"))
 
     def _on_audio_track_changed(self, index):
@@ -3602,6 +3879,9 @@ class PremiumControlsOverlay(QWidget):
 
     def _on_subtitle_track_changed(self, index):
         track_id = self.subtitle_track_combo.itemData(index)
+        if track_id == self.SUBTITLE_OPEN_ITEM:
+            self._on_subtitle_open_row(index)
+            return
         logger.info(f"[UI] _on_subtitle_track_changed: index={index}, track_id={track_id}")
         if track_id is not None:
             logger.info(f"[UI] Emitting subtitle_track_changed({track_id})")
@@ -3695,7 +3975,7 @@ if __name__ == "__main__":
     """)
 
     window = QMainWindow()
-    window.setWindowTitle("Premium Controls Overlay - Test")
+    window.setWindowTitle(tr("Premium Controls Overlay - Test"))
     window.resize(1200, 200)
 
     overlay = PremiumControlsOverlay()

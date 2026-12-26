@@ -3,8 +3,8 @@
 The player stays on Python 3.14 while the PyTorch runtime lives in an isolated
 interpreter of its own (installed on demand by ``matte_fetcher``; a developer's
 ``uv`` environment is still recognised).  Frames cross the process boundary through a tiny binary
-stdio protocol.  Submission is latest-only: decoder/presentation pacing is
-never allowed to wait for matting.
+stdio protocol with an optional shared YUV slot. Submission is latest-only:
+decoder/presentation pacing is never allowed to wait for matting.
 """
 
 from __future__ import annotations
@@ -1100,6 +1100,35 @@ def _matte_dimensions(width: int, height: int,
     return out_w, out_h
 
 
+class _YuvSlot:
+    """Single writer, single reader. Only the worker's reply permits reuse.
+
+    Windows closes the mapping when both processes release their handles.
+    Keep its lifetime local to one pump, even across asynchronous restarts.
+    """
+
+    def __init__(self):
+        self.block = None
+
+    def store(self, planes, size):
+        from multiprocessing.shared_memory import SharedMemory
+        if self.block is None or self.block.size < size:
+            self.close()
+            self.block = SharedMemory(create=True, size=size)
+        offset = 0
+        for plane in planes:
+            end = offset + plane.nbytes
+            self.block.buf[offset:end] = memoryview(plane).cast("B")
+            offset = end
+        return self.block.name
+
+    def close(self):
+        if self.block is not None:
+            self.block.close()
+            self.block.unlink()
+            self.block = None
+
+
 class MatAnyone2Service:
     """Latest-only asynchronous client for ``synth3d_matanyone2_worker.py``."""
 
@@ -1146,7 +1175,12 @@ class MatAnyone2Service:
         self._pending = None
         self._controls = []
         self._worker_busy = False
+        self._shared_yuv = False
         self._latest: Optional[MatteFrame] = None
+        # The HEVC scout can offer T+3 while the contour bridge is still on
+        # T+1. Retain completed observations only, never a queue of inputs.
+        self._recent = collections.deque(maxlen=6)
+        self._ahead_pts = -math.inf
         self._generation = 1
         self._sequence = 0
         self._last_submit_pts = -math.inf
@@ -1159,8 +1193,7 @@ class MatAnyone2Service:
         self._dropped = 0
         self._outputs = 0
         self._started_at = 0.0
-        self._last_output_at = 0.0
-        self._output_fps = 0.0
+        self._output_times = collections.deque(maxlen=128)
         self._last_inference_ms = 0.0
         self._last_prep_ms = 0.0
         self._last_decode_ms = 0.0
@@ -1198,7 +1231,9 @@ class MatAnyone2Service:
             # host's current generation (its own counter restarts at 1) and
             # invalidates any result still in flight from the old one.
             self._worker_busy = False
+            self._shared_yuv = False
             self._controls = []
+            self._output_times.clear()
             self._reset_locked("worker start")
         command = [
             str(self.runtime.python), "-u", str(self.runtime.worker),
@@ -1256,6 +1291,32 @@ class MatAnyone2Service:
     # submit_yuv(..., borrow=True) is understood (see there).
     accepts_borrowed_planes = True
 
+    @property
+    def supports_early_yuv(self):
+        return self._shared_yuv and not self._fps_pinned and self.transport == "yuv420"
+
+    def offer_ahead(self, planes, pts_ms: float, generation: int) -> bool:
+        """Speculative HEVC submission. Never copy decoder buffers or wait here."""
+        if not planes or len(planes) != 3 or not all(map(_is_private_plane, planes)):
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if (generation != self._generation or not self.supports_early_yuv
+                    or self._last_submit_pts == -math.inf
+                    or not math.isfinite(pts_ms) or pts_ms <= self._last_submit_pts):
+                return False
+            if not self.submit_yuv(planes, pts_ms, borrow=True):
+                return False
+            self._ahead_pts = pts_ms
+            return True
+        finally:
+            self._lock.release()
+
+    @property
+    def generation(self):
+        return self._generation
+
     def submit_yuv(self, planes, pts_ms: float,
                    sample_peak: Optional[int] = None, *,
                    borrow: bool = False) -> bool:
@@ -1276,6 +1337,11 @@ class MatAnyone2Service:
         pts = float(pts_ms)
         schedule_pts = pts if math.isfinite(pts) and pts >= 0 else time.monotonic() * 1000.0
         with self._wake:
+            # The normal bridge still handles every frame and every cut. It
+            # must not rewind the worker for an already offered observation.
+            if (self._last_submit_pts == self._ahead_pts and
+                    self._ahead_pts - 250.0 <= schedule_pts <= self._ahead_pts):
+                return False
             if schedule_pts < self._last_submit_pts - 100.0:
                 # Defensive local reset if a caller forgot the explicit seek hook.
                 self._reset_locked("backward PTS")
@@ -1335,15 +1401,26 @@ class MatAnyone2Service:
         if not math.isfinite(self._next_submit_pts):
             self._next_submit_pts = schedule_pts + interval
             return True
-        if schedule_pts + 0.05 < self._next_submit_pts:
+        # Millisecond timestamps for 24000/1001 alternate between 41 and
+        # 42 ms. Two rounded timestamps can differ from their ideal spacing
+        # by up to 1 ms. Use the same tolerance for acceptance and catch-up
+        # so one slightly early frame cannot skip the next deadline.
+        due = schedule_pts + 1.0
+        if due < self._next_submit_pts:
             return False
         missed = max(0, int(math.floor(
-            (schedule_pts - self._next_submit_pts) / interval)))
+            (due - self._next_submit_pts) / interval)))
         self._next_submit_pts += (missed + 1) * interval
         return True
 
     def latest_for_pts(self, pts_ms: float) -> Optional[MatteFrame]:
         with self._lock:
+            if self._ahead_pts != -math.inf:
+                # Never apply a future result, even when a frame is shorter
+                # than the historical 40 ms timestamp tolerance.
+                return next((frame for frame in reversed(self._recent)
+                             if frame.generation == self._generation
+                             and 0.0 <= pts_ms - frame.pts_ms <= self.max_pts_delta_ms), None)
             item = self._latest
             generation = self._generation
         if item is None or item.generation != generation:
@@ -1402,6 +1479,8 @@ class MatAnyone2Service:
     def _reset_locked(self, reason: str) -> None:
         self._generation += 1
         self._latest = None
+        self._recent.clear()
+        self._ahead_pts = -math.inf
         self._pending = None
         self._last_submit_pts = -math.inf
         self._next_submit_pts = -math.inf
@@ -1424,6 +1503,7 @@ class MatAnyone2Service:
             self._proc = None
             self._pending = None
             self._latest = None
+            self._recent.clear()
             self._state = "off"
             self._wake.notify_all()
         if proc is None:
@@ -1486,7 +1566,7 @@ class MatAnyone2Service:
                 "submitted": self._submitted,
                 "dropped": self._dropped,
                 "outputs": self._outputs,
-                "fps": self._output_fps,
+                "fps": self._output_rate(),
                 "target_fps": self.target_fps,
                 "inference_ms": self._last_inference_ms,
                 "prep_ms": self._last_prep_ms,
@@ -1499,13 +1579,29 @@ class MatAnyone2Service:
                 "short_side": self.short_side,
                 "auto_cap": self.auto_cap,
                 "transport": self.transport,
+                "shared_yuv": self._shared_yuv,
                 "sample_peak": self._last_sample_peak,
                 "latest_pts_ms": latest_pts,
                 "pending": self._pending is not None,
                 "generation": self._generation,
             }
 
+    def _output_rate(self):
+        # Average actual arrivals, not their instantaneous reciprocals.
+        # A short interval following a slow one must not inflate the rate.
+        times = self._output_times
+        if len(times) < 2:
+            return 0.0
+        return (len(times) - 1) / max(1e-3, times[-1] - times[0])
+
     def _pump(self, proc) -> None:
+        slot = _YuvSlot()
+        try:
+            self._pump_frames(proc, slot)
+        finally:
+            slot.close()
+
+    def _pump_frames(self, proc, slot) -> None:
         while True:
             with self._wake:
                 while ((self._worker_busy or
@@ -1551,16 +1647,25 @@ class MatAnyone2Service:
                         y.shape[1], y.shape[0], self.short_side)
                     encoding = "yuv420p16" if y.dtype == np.uint16 \
                         else "yuv420p8"
-                    payload = b"".join(p.tobytes(order="C")
-                                       for p in (y, u, v))
+                    size = y.nbytes + u.nbytes + v.nbytes
                     frame_header = {
                         "kind": "frame", "generation": generation,
                         "pts_ms": pts, "width": out_w, "height": out_h,
                         "source_width": int(y.shape[1]),
                         "source_height": int(y.shape[0]),
-                        "encoding": encoding, "size": len(payload),
+                        "encoding": encoding, "size": size,
                         "sample_peak": int(sample_peak),
                     }
+                    payload = None
+                    if self._shared_yuv:
+                        try:
+                            frame_header["yuv_slot"] = slot.store((y, u, v), size)
+                            payload = b""
+                        except (ImportError, OSError, ValueError, MemoryError) as exc:
+                            self._shared_yuv = False
+                            log.warning("[MATANYONE2] using pipe for YUV: %s", exc)
+                    if payload is None:
+                        payload = b"".join(memoryview(p).cast("B") for p in (y, u, v))
                     input_shape = (out_h, out_w)
                 else:
                     rgb = yuv420_to_rgb(
@@ -1582,7 +1687,8 @@ class MatAnyone2Service:
                     payload = encoded.tobytes()
                 elif self.transport == "rgb8":
                     payload = rgb.tobytes(order="C")
-                frame_header["size"] = len(payload)
+                if "yuv_slot" not in frame_header:
+                    frame_header["size"] = len(payload)
                 self._send_header(frame_header, payload, proc=proc)
                 with self._lock:
                     self._last_prep_ms = (time.perf_counter() - started) * 1000.0
@@ -1647,6 +1753,11 @@ class MatAnyone2Service:
                 kind = message.get("kind")
                 if kind == "status":
                     with self._wake:
+                        if self._proc is not proc:
+                            return
+                        if "shared_yuv" in message:
+                            self._shared_yuv = (os.name == "nt" and bool(message["shared_yuv"])
+                                                and os.environ.get("SYLC_MATANYONE2_SHM", "1") != "0")
                         self._state = str(message.get("state", self._state))
                         self._error = str(message.get("error", ""))
                         if self._state in ("ready", "error"):
@@ -1655,6 +1766,10 @@ class MatAnyone2Service:
                     continue
                 if kind == "error":
                     with self._wake:
+                        if self._proc is not proc:
+                            return
+                        if message.get("slot_failed"):
+                            self._shared_yuv = False
                         self._worker_busy = False
                         self._state = "degraded"
                         self._error = str(message.get("error", "worker error"))
@@ -1671,6 +1786,8 @@ class MatAnyone2Service:
                 alpha = np.frombuffer(payload, dtype=np.uint8).reshape(height, width)
                 generation = int(message["generation"])
                 with self._wake:
+                    if self._proc is not proc:
+                        return
                     self._worker_busy = False
                     self._wake.notify()
                     if generation != self._generation:
@@ -1687,14 +1804,13 @@ class MatAnyone2Service:
                         bool(message.get("scene_cut", False)),
                         self._last_decode_ms, self._last_upload_ms,
                         self._last_model_ms, self._last_readback_ms)
+                    self._recent.append(self._latest)
                     self._outputs += 1
                     now = time.monotonic()
-                    if self._last_output_at > 0.0:
-                        instantaneous = 1.0 / max(1e-3, now - self._last_output_at)
-                        self._output_fps = (instantaneous if self._output_fps <= 0.0
-                                            else 0.20 * instantaneous
-                                            + 0.80 * self._output_fps)
-                    self._last_output_at = now
+                    times = self._output_times
+                    times.append(now)
+                    while len(times) > 2 and times[1] <= now - 2.0:
+                        times.popleft()
                     self._state = "running"
                     self._error = ""
         except Exception as exc:

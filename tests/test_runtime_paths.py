@@ -15,6 +15,29 @@ def test_source_checkout_resolves_project_runtime_and_assets():
     assert Path(runtime_paths.ASSETS_DIR) == root / 'assets'
 
 
+def test_portable_inside_checkout_keeps_its_own_runtime(tmp_path, monkeypatch):
+    # A standalone build uses <portable>/sylc/runtime_paths.py as __file__.
+    # Its grandparent may contain an unrelated copy of src/sylc.
+    portable = tmp_path / 'portable'
+    (tmp_path / 'src' / 'sylc').mkdir(parents=True)
+    for root in (tmp_path, portable):
+        (root / 'runtime').mkdir(parents=True)
+        (root / 'runtime' / 'edge264.dll').touch()
+        (root / 'assets').mkdir()
+        (root / 'assets' / 'icon.png').touch()
+    for name in ('SYLC_PROJECT_ROOT', 'SYLC_RUNTIME_DIR', 'SYLC_ASSETS_DIR'):
+        monkeypatch.delenv(name, raising=False)
+    exe = str(portable / 'SyLC_3D_Player.exe')
+    monkeypatch.setattr(sys, 'argv', [exe])
+    monkeypatch.setattr(sys, 'executable', exe)
+    monkeypatch.setattr(runtime_paths, '__file__', str(portable / 'sylc' / 'runtime_paths.py'))
+    monkeypatch.chdir(tmp_path)
+
+    assert Path(runtime_paths._application_roots()[0]) == portable
+    assert Path(runtime_paths.locate_runtime_dir()) == portable / 'runtime'
+    assert Path(runtime_paths.locate_assets_dir()) == portable / 'assets'
+
+
 def test_required_runtime_markers_are_grouped_outside_repository_root():
     runtime = Path(runtime_paths.RUNTIME_DIR)
     required = {

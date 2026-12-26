@@ -11,6 +11,7 @@
 #include "shader_resource_ids.h"
 #include "shader_resources.h"
 #include "synth3d.h"
+#include "synth3d_pair.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -210,7 +211,7 @@ bool layers_background_requested() {
     return requested;
 }
 
-// Mirrors cbuffer LayersCB in synth3d_layers.hlsl (64 bytes).
+// Mirrors cbuffer LayersCB in synth3d_layers.hlsl.
 struct LayersCB {
     float   low_size[2];
     float   low_texel[2];
@@ -219,9 +220,10 @@ struct LayersCB {
     float   zone_radius, min_height, min_sharp;
     float   guide_eps;
     float   far_free;
-    float   reserved[2];
+    float   transport_steps, volume_gain;
+    float   floating_window, fast_layers, pad[2];
 };
-static_assert(sizeof(LayersCB) == 64, "LayersCB layout");
+static_assert(sizeof(LayersCB) == 80, "LayersCB layout");
 
 enum LayerShader {
     kLayBase, kLayGuide, kLayAlign, kLaySpanH, kLaySpanV, kLayNearH,
@@ -743,6 +745,10 @@ bool Synth3D::run_layers(ID3D11DeviceContext* ctx, float max_disp,
     lc.min_sharp = 0.60f;
     lc.guide_eps = 4.0e-4f;
     lc.far_free = layers_background_requested() ? 1.0f : 0.0f;
+    lc.transport_steps = transport_steps_;
+    lc.volume_gain = volume_ && safety_valve_local_ && depthLowSrv_ ? 0.18f : 0.0f;
+    lc.floating_window = floating_window_ ? 1.0f : 0.0f;
+    lc.fast_layers = fast_layers_ ? 1.0f : 0.0f;
     ctx->UpdateSubresource(layersCb_.Get(), 0, nullptr, &lc, 0, 0);
     ID3D11Buffer* lcb = layersCb_.Get();
     ctx->PSSetConstantBuffers(1, 1, &lcb);
@@ -864,13 +870,15 @@ bool Synth3D::ensure_warp(uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h
             return false;
         }
     }
+    const bool changed_geometry = y_w_ && (y_w_ != y_w || y_h_ != y_h ||
+        c_w_ != c_w || c_h_ != c_h || plane_fmt_ != fmt);
     y_w_ = y_w; y_h_ = y_h; c_w_ = c_w; c_h_ = c_h; plane_fmt_ = fmt;
     // A geometry/format change means a new source: re-prime the shared temporal
     // filter on the next inference, exactly like a seek. Tagged apart from a
     // real seek: the service is SHARED, so one window re-creating its warp
     // targets resets the map for both, which on screen looks exactly like a
     // freeze rather than like a re-prime.
-    if (depth_service_)
+    if (depth_service_ && changed_geometry)
         depth_service_->notify_seek(SharedDepthService::kResetGeometry);
     return true;
 }
@@ -935,6 +943,7 @@ void Synth3D::release_depth_grid() {
 
 void Synth3D::release_gpu() {
     lab_outputs_valid_ = false;
+    shared_lab_status_.clear();
     lab_resources_prepared_ = false;
     if (stereo_lab_) stereo_lab_->release();
     for (int i = 0; i < kNumOut; ++i) {
@@ -999,6 +1008,7 @@ void Synth3D::push_readback(
         std::isfinite(video_time_ms) && video_time_ms >= 0.0
             ? video_time_ms : -1.0;
     stag_prep_transfer_[w] = prep_transfer_;
+    stag_aspect_[w] = prep_aspect_;
     ctx->CopyResource(stag_[w].Get(), prepTex_.Get());
     stag_seq_[w] = ++seq_ctr_;
     stag_write_  = (w + 1) % kRing;
@@ -1030,10 +1040,8 @@ void Synth3D::push_readback(
 void Synth3D::drain_readback(ID3D11DeviceContext* ctx) {
     if (!depth_service_) return;
 
-    // NEWEST ready slot wins. The model must see the most recent frame we actually
-    // have: draining oldest-first would hand it a map up to kRing frames old, and
-    // stale depth on a moving picture reads as the depth lagging the image. Walk the
-    // pending slots newest -> oldest and take the first whose copy has landed.
+    // Prefer the newest ready observation to bound ordinary motion lag.
+    // The first picture of the newest announced shot takes priority below.
     int order[kRing];
     int n = 0;
     for (int i = 0; i < kRing; ++i)
@@ -1046,11 +1054,27 @@ void Synth3D::drain_readback(ID3D11DeviceContext* ctx) {
         order[j + 1] = k;
     }
 
+    if (!params_.offline && n > 1) {
+        const double cut = depth_service_->latest_presented_cut(
+            stag_video_time_ms_[order[0]]);
+        if (cut >= 0.) {
+            for (int i = 0; i < n; ++i) {
+                const double pts = stag_video_time_ms_[order[i]];
+                if (pts >= 0. && std::abs(pts - cut) <= SharedDepthService::kPtsJitterMs) {
+                    // T0 and T0+1 can both become mappable in one pass.
+                    // Try T0 first without waiting, keep newer slots queued.
+                    std::rotate(order, order + i, order + i + 1);
+                    break;
+                }
+            }
+        }
+    }
+
     D3D11_MAPPED_SUBRESOURCE m = {};
     int best = -1;
     for (int i = 0; i < n; ++i) {
         const HRESULT hr = ctx->Map(stag_[order[i]].Get(), 0, D3D11_MAP_READ,
-                                    D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+                                    params_.offline ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
         if (SUCCEEDED(hr)) { best = order[i]; break; }
         if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
             stag_seq_[order[i]] = 0;  // broken: drop
@@ -1106,7 +1130,7 @@ void Synth3D::drain_readback(ID3D11DeviceContext* ctx) {
     if (depth_service_->submit(
             client_id_, in_scratch_, aspect_luma_scratch_,
             video_time_ms, capture_time,
-            static_cast<int>(y_w_), static_cast<int>(y_h_)))
+            static_cast<int>(y_w_), static_cast<int>(y_h_), input_epoch_, stag_aspect_[best]))
         depth_service_->note_prep_transfer(prep_transfer);
 }
 
@@ -1439,10 +1463,28 @@ bool Synth3D::upload_depth(ID3D11DeviceContext* ctx, std::string& err) {
         uint64_t sequence = depth_sequence_;
         double source_video_ms = -1.0;
         snapshot = depth_service_->snapshot(
-            depth_sequence_, sequence, source_video_ms);
+            depth_sequence_, sequence, source_video_ms, presented_ms_, batch_);
+        if (!sequence) {
+            depth_valid_ = false;
+            depth_sequence_ = 0;
+            depth_video_ms_ = -1.0;
+            return true;
+        }
         if (!snapshot) return true;                // keep the local GPU texture
         // Shot identity of the map this surface is about to warp with:
         // adopted together with the pixels (cross-shot gate, 04/08).
+        if (depth_sequence_ + 1 != sequence || snapshot->temporal_reset) {
+            safety_history_valid_ = false;
+            plate_valid_ = false;
+        }
+        map_convergence_ = snapshot->convergence;
+        face_model_ = snapshot->face_model;
+        face_score_ = snapshot->face_score;
+        face_z_ = snapshot->face_z;
+        face_ms_ = snapshot->face_ms;
+        face_tracked_ = snapshot->face_tracked;
+        map_snap_ms_ = snapshot->snap_video_ms;
+        map_period_ms_ = snapshot->source_dt_ms;
         depth_video_ms_ = source_video_ms;
         depth_edge_speed_ = snapshot->edge_speed_grid_px_per_ms;
         const size_t n = static_cast<size_t>(grid_width_) * grid_height_;
@@ -1491,7 +1533,7 @@ bool Synth3D::upload_depth(ID3D11DeviceContext* ctx, std::string& err) {
                                depth_upload_scratch_.data(),
                                4 * static_cast<UINT>(grid_width_), 0);
     }
-    if (transportTex_) {
+    if (transportTex_ && (pending_gpu_ownership || params_.temporal_fill || contour_layers_)) {
         D3D11_MAPPED_SUBRESOURCE mt = {};
         if (FAILED(ctx->Map(transportTex_.Get(), 0,
                             D3D11_MAP_WRITE_DISCARD, 0, &mt))) {
@@ -1648,7 +1690,17 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
                       uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h,
                       DXGI_FORMAT plane_fmt, float plane_scale,
                       int matrix_sel, int transfer_sel,
-                      double video_time_ms) {
+                      double video_time_ms,
+                      ID3D11ShaderResourceView* const lead[3],
+                      double lead_ms, uint64_t batch) {
+    cut_gain_ = 1.f;
+    flat_copy_ = false;
+    layers_active_ = false;
+    pair_mode_ = "local";
+    shared_lab_status_.clear();
+    presented_ms_ = video_time_ms;
+    batch_ = batch;
+    capture_ms_ = lead ? lead_ms : video_time_ms;
     outputs_valid_ = false;
     lab_outputs_valid_ = false;
     map_refreshed_ = false;
@@ -1676,7 +1728,8 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
 
     // Start-up (lot 4): the Lab's textures exist before the first depth map
     // instead of being allocated in the frame that shows it (65 ms measured).
-    if (!lab_resources_prepared_ && stereo_lab_ && params_.stereo_lab &&
+    if ((!contour_layers_ || layers_failed_ || params_.diagnostics) &&
+        !lab_resources_prepared_ && stereo_lab_ && params_.stereo_lab &&
         !params_.depth_view) {
         lab_resources_prepared_ = true;
         stereo_lab_->prepare_resources(device_.Get(), y_w, y_h, c_w, c_h,
@@ -1689,6 +1742,24 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     ID3D11ShaderResourceView* const kNoSrv[12] = {};
     ctx->PSSetShaderResources(0, 12, kNoSrv);
 
+    if (!test_armed_ && depth_service_) {
+        const auto epoch = depth_service_->epoch();
+        if (epoch != input_epoch_) {
+            input_epoch_ = epoch;
+            for (auto& seq : stag_seq_) seq = 0;
+            depth_valid_ = safety_history_valid_ = plate_valid_ = false;
+            depth_sequence_ = 0;
+            map_snap_ms_ = depth_video_ms_ = -1.0;
+            plate_cut_seen_ms_ = -1.0;
+        }
+    }
+    // Sample one immutable publication, including its convergence and cut
+    // clock, before building this frame's constants. Never use a future map.
+    if (!upload_depth(ctx, err) || !upload_matte(ctx, err)) {
+        set_local_error(err);
+        return false;
+    }
+
     SynthCB cb = {};
     cb.max_disp       = params_.strength_pct * 0.01f;   // % of width -> fraction
     cb.convergence    = params_.convergence;
@@ -1697,7 +1768,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // (golden/warp tests assert on exact geometry), and so does the window
     // before the first map (suggestion primes at 0.5 = the manual default).
     if (params_.auto_convergence && !test_armed_ && depth_service_) {
-        const float suggested = depth_service_->suggested_convergence();
+        const float suggested = map_convergence_;
         if (suggested >= 0.0f && suggested <= 1.0f)
             cb.convergence = suggested;
     }
@@ -1722,7 +1793,9 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     cb.crop_bottom = (std::max)(0.0f, (std::min)(0.45f, params_.crop_bottom));
     cb.inv_h = 1.0f / static_cast<float>(y_h);
     cb.matte_mode = matte_armed_ ? matte_mode_ : 0;
-    const bool plate_on = params_.temporal_fill &&
+    const bool needs_reveal = !params_.depth_view &&
+        (!contour_layers_ || params_.diagnostics || layers_failed_ || layers_background_requested());
+    const bool plate_on = needs_reveal && params_.temporal_fill &&
                           plateTex_[0] && plateTex_[1] && psPlateAccum_;
     // Mode 2 arms the use-time straddle guard in validated_plate_trust()
     // (2026-08-10, Oblivion 30:00 motion fringe); mode 1 is the legacy
@@ -1763,7 +1836,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // frame being presented, the source geometry/format must match, and no
     // decoder-reported cut may lie between t and t+1.
     const bool lookahead_armed = lookaheadValid_;
-    bool lookahead_on = lookahead_armed && lookaheadFlowSrv_ &&
+    bool lookahead_on = needs_reveal && lookahead_armed && lookaheadFlowSrv_ &&
         lookaheadSrv_[0] && lookaheadSrv_[1] && lookaheadSrv_[2] &&
         lookaheadWidth_[0] == y_w && lookaheadHeight_[0] == y_h &&
         lookaheadWidth_[1] == c_w && lookaheadHeight_[1] == c_h &&
@@ -1802,19 +1875,26 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         cb.crop_bottom = 0.0f;
     }
 
-    // Post-cut/seek ease-out ramp: a fresh snap teleports the stereo geometry
-    // in one frame (100-300ms for the eyes to re-fuse), which reads as a jolt.
-    // Scale the disparity budget down right after the snap and let it inflate
-    // back to full over ramp_ms_. The test-depth bypass keeps its full
-    // geometry unconditionally -- golden/warp tests assert on it directly.
-    double cut_in_diag = SharedDepthService::kLookaheadNone;
-    if (!test_armed_ && depth_service_) {
-        const double snap_video = depth_service_->last_snap_video_ms();
+    // A scout warning invalidates no current geometry. Only an observed
+    // boundary can separate the two PTS. Keep the old envelope for A/B.
+    static const bool legacy_cut = [] {
+        char* value = nullptr;
+        size_t len = 0;
+        _dupenv_s(&value, &len, "SYLC_SYNTH3D_LEGACY_CUT");
+        const bool on = value && value[0] == '1';
+        std::free(value);
+        return on;
+    }();
+    const float ramp_ms = legacy_cut && ramp_ms_ <= 0.f ? 300.f : ramp_ms_;
+    const double cut_in_diag = !test_armed_ && depth_service_
+        ? depth_service_->lookahead_cut_in_ms() : SharedDepthService::kLookaheadNone;
+    if (!test_armed_ && depth_service_ && ramp_ms > 0.f) {
+        const double snap_video = map_snap_ms_;
         const bool have_video_clock =
             std::isfinite(video_time_ms) && video_time_ms >= 0.0 &&
             std::isfinite(snap_video) && snap_video >= 0.0;
         const int64_t snap_steady = depth_service_->last_snap_steady_ms();
-        if ((have_video_clock || snap_steady >= 0) && ramp_ms_ > 0.0f) {
+        if (have_video_clock || snap_steady >= 0) {
             double elapsed_ms = 0.0;
             if (have_video_clock) {
                 elapsed_ms = video_time_ms - snap_video;
@@ -1824,54 +1904,15 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
                         std::chrono::steady_clock::now().time_since_epoch()).count();
                 elapsed_ms = static_cast<double>(now_ms - snap_steady);
             }
-            float t = static_cast<float>(elapsed_ms / ramp_ms_);
+            float t = static_cast<float>(elapsed_ms / ramp_ms);
             t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);   // windows.h min/max macros: no std::
             const float scale = t * (2.0f - t);   // ease-out
             cb.max_disp *= scale;
         }
-        // PRE-cut ease-down (author rule 2026-08-03: « il faut toujours
-        // anticiper la coupe d'au moins 1 image »). The scout observed a cut
-        // in the DECODED future, dated at the new shot's first frame; while
-        // the presented frame still belongs to the dying shot, glide its
-        // disparity toward flat with the MIRROR of the post-snap ease. At the
-        // cut the two ramps meet at zero: depth is continuous THROUGH the
-        // cut instead of jumping from full (T0) to flat (T1). The advisory
-        // self-purges at T1 and the post-snap ramp takes over seamlessly.
-        // A NEGATIVE delay (down to the scout's hold window, ~120ms) means
-        // the cut just landed: HOLD the flat until the post-snap ramp has
-        // certainly taken over — without it, a worker snap registering one
-        // frame late let T1 render at full disparity with a possibly
-        // cross-shot map (the author's "red/cyan residue overflowing onto
-        // the frame after the cut").
-        const double cut_in = depth_service_->lookahead_cut_in_ms();
-        cut_in_diag = cut_in;
-        if (cut_in > -150.0 && cut_in < static_cast<double>(ramp_ms_) &&
-            ramp_ms_ > 0.0f) {
-            // -150..0 = the scout's hold window (the sentinel is -1e9, far
-            // below): keep FLAT through it. 0..ramp = the mirrored ease-down.
-            float t2 = static_cast<float>(
-                (cut_in > 0.0 ? cut_in : 0.0) / ramp_ms_);
-            t2 = t2 > 1.0f ? 1.0f : t2;
-            cb.max_disp *= t2 * (2.0f - t2);
-            // Through the hold the presented frame belongs to the NEW shot
-            // while the published map/plate may still be the OLD shot's:
-            // never sample the plate there (its background IS old-shot
-            // pixels), and the zero budget makes diagnostic_yuv paint
-            // neutral instead of the stale map's color flats.
-            //
-            // NO pre-cut lead here, and that is deliberate — it was tried on
-            // 2026-08-03 and reverted the same evening on author A/B. Leading
-            // by one source frame kills the plate on the dying shot's LAST
-            // frame, where it is same-shot and entirely legitimate: plate_trust
-            // collapses to 0 and those disocclusions fall back to the stretch,
-            // which reads worse than the remembered background it replaced.
-            // The anticipation rule belongs to the DISPARITY (which does glide
-            // down over ramp_ms_ before the cut); the plate is not a continuous
-            // effect but a memory, and memory of the CURRENT shot stays valid
-            // right up to its last frame. The real exposure is on the other
-            // side of the cut — see the plate purge below.
-            if (cut_in <= 0.0)
-                cb.temporal_fill = 0;
+        if (cut_in_diag > -150.0 && cut_in_diag < ramp_ms) {
+            const float t = static_cast<float>((std::max)(0.0, cut_in_diag) / ramp_ms);
+            cb.max_disp *= t * (2.0f - t);
+            if (cut_in_diag <= 0.0) cb.temporal_fill = 0;
         }
     }
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
@@ -1893,7 +1934,8 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // the result — a test depth is armed (inference bypassed) or the engine is not
     // running (still loading, or failed) — so a dead engine costs zero GPU/PCIe.
     if (!test_armed_ && depth_service_ &&
-        depth_service_->wants_input(client_id_, video_time_ms)) {
+        depth_service_->wants_input(client_id_, capture_ms_)) {
+        if (lead) ctx->PSSetShaderResources(0, 3, lead);
         ID3D11RenderTargetView* rtv = prepRtv_.Get();
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         set_viewport(
@@ -1901,7 +1943,9 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             static_cast<uint32_t>(grid_height_));
         ctx->PSSetShader(psPrep_.Get(), nullptr, 0);
         ctx->Draw(3, 0);                 // the draw covers the whole RT -> no clear
-        push_readback(ctx, video_time_ms);
+        prep_aspect_ = float(y_w)/(float(y_h)*(1.f-cb.crop_top-cb.crop_bottom));
+        push_readback(ctx, capture_ms_);
+        if (lead) ctx->PSSetShaderResources(0, 3, src);
     }
     // Retire any copies that were already in flight when a repeated pause PTS
     // closed the capture gate. submit() performs the authoritative duplicate
@@ -1914,29 +1958,15 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
         if (staging_pending) drain_readback(ctx);
     }
 
-    // (2) publish the freshest nearness map (test bypass wins over the engine).
-    if (!upload_depth(ctx, err) || !upload_matte(ctx, err)) {
-        set_local_error(err);
-        ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        return false;
-    }
-    // The neighbourhood texture of the local safety valve is created by the
-    // first depth upload, after the constant buffer above was filled: on
-    // that frame, tell the shader now rather than one frame late.
-    {
-        const float valve_now =
-            (safety_valve_local_ && depthLowSrv_) ? 1.0f : 0.0f;
-        if (valve_now != cb.safety_valve_local) {
-            cb.safety_valve_local = valve_now;
-            ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
-        }
-    }
     // Resource setup/upload succeeded. A previous transient renderer error may
     // now be retried explicitly (or after a driver recovery) without leaving a
     // stale red UI state behind.
     local_error_.clear();
 
-    if (!depth_valid_) {
+    // The first export pass only prepares the inference input. Do not
+    // advance the temporal plate with the preceding frame's depth.
+    if (!depth_valid_ || (params_.offline &&
+            std::abs(depth_video_ms_ - video_time_ms) > 0.001)) {
         // No depth yet (engine still loading, no test depth): leave the caller on the
         // untouched source SRVs. Playback continues in 2D — it never waits for depth.
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1951,6 +1981,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // at T0, independently on every renderer surface.
     double reached_cut_pts = -1.0;
     bool plate_cut_crossed = false;
+    bool unverified_cut = false;
     if (depth_service_ && std::isfinite(video_time_ms) && video_time_ms >= 0.0) {
         reached_cut_pts = depth_service_->latest_presented_cut(video_time_ms);
         if (reached_cut_pts >= 0.0 &&
@@ -1960,14 +1991,12 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             plate_cut_seen_ms_ = reached_cut_pts;
             plate_valid_ = false;
             plate_cut_crossed = true;
-            // Exact-T0 reset is unconditional.  Even if the depth transport
-            // already labels its upload as post-cut, the boundary frame must
-            // never warp (or paint live-analysis false colours) with geometry
-            // whose visual identity has not yet been established on the new
-            // shot.  The regular cross-shot gate below then keeps subsequent
-            // frames flat until a genuinely post-cut map lands.
+            unverified_cut = !test_armed_ && !SharedDepthService::clean_cut_map(
+                depth_video_ms_, map_snap_ms_, reached_cut_pts, video_time_ms);
+            const bool clean = !legacy_cut && !params_.diagnostics &&
+                               !test_armed_ && !unverified_cut;
             cb.max_disp = SharedDepthService::cut_reset_disparity_budget(
-                cb.max_disp, true);
+                cb.max_disp, true, clean);
             // Likewise, do not sample a temporal plate on the boundary frame.
             // It may be rebuilt from T0 below, but becomes visible only on a
             // later same-shot frame.
@@ -1988,8 +2017,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // by state, never by timer. Evaluated HERE because only upload_depth
     // just decided which map this frame actually warps with; the cb was
     // already uploaded for the prep pass, so a triggered gate re-uploads it
-    // (80 bytes). The temporal ramps above stay: they ease comfort and are
-    // the only cover on untimed clocks. SYLC_SYNTH3D_SHOT_GATE=0 = rollback.
+    // (80 bytes). This gate applies even when the debug ramp is disabled.
     bool shot_gate = false;
     if (!test_armed_ && depth_service_ &&
         std::isfinite(video_time_ms) && video_time_ms >= 0.0) {
@@ -2031,11 +2059,20 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // shot. Test geometry is explicitly current-by-construction.
     const bool plate_map_gate =
         plate_on && !test_armed_ && reached_cut_pts >= 0.0 &&
-        (!(depth_video_ms_ >= 0.0) ||
+        (unverified_cut || !(depth_video_ms_ >= 0.0) ||
          depth_video_ms_ < reached_cut_pts - SharedDepthService::kPtsJitterMs);
     if (plate_map_gate)
         cb.temporal_fill = 0;
-    if (plate_cut_crossed || shot_gate || plate_map_gate)
+    if (!plate_on || plate_map_gate || shot_gate) plate_valid_ = false;
+    if (!test_armed_ && !params_.offline && !params_.diagnostics &&
+        !params_.depth_view && ramp_ms <= 0.f && reached_cut_pts >= 0.) {
+        // The first renderer dates the transition for the entire timeline.
+        // A second output or a redraw of the same PTS cannot advance it.
+        cut_gain_ = depth_service_->cut_gain(input_epoch_, video_time_ms,
+            reached_cut_pts, !unverified_cut, shot_gate);
+        cb.max_disp *= cut_gain_;
+    }
+    if (plate_cut_crossed || shot_gate || plate_map_gate || cut_gain_ < 1.f)
         ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
     // Instrument only the FINAL decision, after the PTS identity and map-state
     // gates. Otherwise a cut-driven purge could be falsely reported as a live
@@ -2049,9 +2086,11 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // NEW map (the transport is map-to-map displacement; per-frame reruns
     // would re-apply it), except under a test depth whose transport is the
     // identity and whose tests drive accumulation by present() calls.
-    if (plate_on) {
-        const int64_t snap = depth_service_
-            ? depth_service_->last_snap_steady_ms() : -1;
+    if (plate_on && !shot_gate && !plate_map_gate) {
+        // The worker may already be in the next shot. Purge on the selected
+        // map's snap, never on a future publication's wall clock.
+        const int64_t snap = map_snap_ms_ >= 0.0 ? int64_t(map_snap_ms_ * 1000.0) :
+            (depth_service_ && video_time_ms < 0.0 ? depth_service_->last_snap_steady_ms() : -1);
         if (snap != plate_snap_seen_) {
             plate_snap_seen_ = snap;
             plate_valid_ = false;   // cut/seek: never fill from another shot
@@ -2061,6 +2100,7 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             ctx->ClearRenderTargetView(plateRtv_[0].Get(), zero);
             ctx->ClearRenderTargetView(plateRtv_[1].Get(), zero);
             plate_valid_ = true;
+            plate_history_ = 14695981039346656037ull;
         }
         // Never accumulate THROUGH the cross-shot gate: the fresh map is by
         // definition pre-cut geometry while the frame pixels are post-cut —
@@ -2088,7 +2128,37 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
             ctx->PSSetShaderResources(5, 2, none);
             plate_read_ = write;
+            // A missed presentation can make two diagnostic plates differ
+            // even at the same current PTS. Match the entire ordered history
+            // since the last clear. Unbatched inputs have no shared identity.
+            if (batch && plate_history_) {
+                auto mix = [this](uint64_t v) {
+                    plate_history_ = (plate_history_ ^ v) * 1099511628211ull;
+                };
+                mix(batch);
+                mix(depth_sequence_);
+                mix(cb.matte_mode);
+            } else {
+                plate_history_ = 0;
+            }
         }
+    }
+
+    // At a flat cut the layer decomposition itself can change colours.
+    // Preserve the source byte-for-byte, also for readback, cast and archive.
+    if (cb.max_disp == 0.0f && !params_.diagnostics && !params_.depth_view) {
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        for (int i = 0; i < 3; ++i) {
+            CP<ID3D11Resource> plane;
+            src[i]->GetResource(&plane);
+            for (int k : {i, i + 3}) {
+                ctx->CopyResource(warpTex_[k].Get(), plane.Get());
+                out_srv_[k] = warpSrv_[k].Get();
+            }
+        }
+        layers_active_ = false;
+        flat_copy_ = outputs_valid_ = true;
+        return true;
     }
 
     // (3) These image-forming passes remain byte-identical to the v5.2.1c raw
@@ -2116,6 +2186,54 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // matte armed the layered passes do not read its alpha (their own
     // colour matte places the contour); only the close-up coherence of
     // disp_for_nearness still consults it.
+    // Predict at most a single flow step. Do not extrapolate a jump,
+    // a synthetic map, a distant past observation or a shot boundary.
+    static const bool predict = [] {
+        char* value = nullptr;
+        size_t length = 0;
+        _dupenv_s(&value, &length, "SYLC_SYNTH3D_PREDICT");
+        const bool on = !value || value[0] != '0';
+        free(value);
+        return on;
+    }();
+    transport_steps_ = 0.0f;
+    const double gap = video_time_ms - depth_video_ms_;
+    if (predict && !test_armed_ && !shot_gate && !plate_cut_crossed &&
+        depth_video_ms_ >= 0.0 && gap > SharedDepthService::kPtsJitterMs &&
+        gap <= 150.0 && map_period_ms_ > 0.0f && depth_edge_speed_ >= 0.0f)
+        transport_steps_ = (std::min)(1.0f, float(gap) / map_period_ms_);
+    ID3D11ShaderResourceView* motion = transportSrv_.Get();
+    ctx->PSSetShaderResources(6, 1, &motion);
+    // Each consumer keeps its own history warm so a lost output or
+    // incompatible device can take over without a temporal discontinuity.
+    // Serialize CPU submission only. Copies between devices are GPU-ordered.
+    SynthPair::Key request{batch, depth_sequence_, input_epoch_,
+        depth_service_.get(), video_time_ms, y_w, y_h, c_w, c_h, plane_fmt,
+        transport_steps_, volume_, floating_window_, fast_layers_, test_armed_};
+    static_assert(sizeof(request.constants) == sizeof(cb));
+    std::memcpy(request.constants, &cb, sizeof(cb));
+    std::unique_lock<std::mutex> pair_lock;
+    const bool share_lab = params_.diagnostics && params_.stereo_lab &&
+        !test_armed_ && !params_.offline &&
+        (!cb.temporal_fill || (plate_valid_ && plate_history_));
+    if (share_lab && cb.temporal_fill) request.plate_history = plate_history_;
+    if (batch && contour_layers_ && !params_.depth_view && (!params_.diagnostics || share_lab) &&
+        !lookahead_on && video_time_ms >= 0.0 && !layers_failed_) {
+        if (!pair_) pair_ = SynthPair::acquire();
+        pair_lock = std::unique_lock<std::mutex>(pair_->mutex);
+        if (pair_->key.compatible(request)) {
+            if (pair_->transfer(device_.Get(), ctx, warpTex_, request, false)) {
+                for (int i = 0; i < kNumOut; ++i) out_srv_[i] = warpSrv_[i].Get();
+                pair_mode_ = "reuse";
+                ++shared_reads_;
+                if (share_lab) shared_lab_status_ = pair_->lab_status;
+                layers_active_ = !share_lab;
+                outputs_valid_ = true;
+                return true;
+            }
+            pair_mode_ = "fallback";
+        }
+    }
     bool layers_now = false;
     if (contour_layers_ && !params_.depth_view &&
         !params_.diagnostics) {
@@ -2161,6 +2279,12 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
     // Release the OM stage so the optional final Lab can consume the raw warp.
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
 
+    if (pair_lock.owns_lock() && !share_lab) {
+        if (layers_now && !pair_->key.compatible(request))
+            pair_mode_ = pair_->transfer(device_.Get(), ctx, warpTex_, request, true)
+                ? "publish" : "fallback";
+        pair_lock.unlock();
+    }
     // Stereo Lab is deliberately downstream and additive: the six warp
     // textures above remain immutable golden/raw outputs. A Lab allocation or
     // shader failure falls back to them for this and every later frame instead
@@ -2204,6 +2328,19 @@ bool Synth3D::process(ID3D11DeviceContext* ctx,
             ID3D11ShaderResourceView* const* corrected =
                 stereo_lab_->output_srvs();
             for (int i = 0; i < kNumOut; ++i) out_srv_[i] = corrected[i];
+            // Share only the six finished planes. Provenance, plate updates
+            // and all diagnostic colours remain in the producer's result.
+            if (pair_lock.owns_lock() && share_lab && !pair_->key.compatible(request)) {
+                CP<ID3D11Texture2D> final_planes[kNumOut];
+                for (int i = 0; i < kNumOut; ++i)
+                    final_planes[i] = stereo_lab_->output_texture(i);
+                if (pair_->transfer(device_.Get(), ctx, final_planes, request, true)) {
+                    pair_->lab_status = stereo_lab_->status_suffix();
+                    pair_mode_ = "publish";
+                } else {
+                    pair_mode_ = "fallback";
+                }
+            }
         }
     }
     outputs_valid_ = true;
@@ -2650,7 +2787,7 @@ bool Synth3D::start(ID3D11Device* dev, const Synth3DParams& p, std::string& err)
             ? p.grid_height
             : requested_width;
     const bool same_source =
-        p.model_path == params_.model_path && p.ort_dir == params_.ort_dir &&
+        p.offline == params_.offline && p.model_path == params_.model_path && p.ort_dir == params_.ort_dir &&
         requested_width == grid_width_ && requested_height == grid_height_;
     const bool source_is_live =
         (service_attached_ && depth_service_) ||
@@ -2666,7 +2803,7 @@ bool Synth3D::start(ID3D11Device* dev, const Synth3DParams& p, std::string& err)
     if (!p.model_path.empty()) {
         depth_service_ = SharedDepthService::acquire_attached(
             p.model_path, p.ort_dir, requested_width, requested_height,
-            client_id_);
+            client_id_, p.offline);
         service_attached_ = true;
     }
     // An attached service is the authority on the grid (acquire() normalizes
@@ -2700,9 +2837,14 @@ bool Synth3D::start(ID3D11Device* dev, const Synth3DParams& p, std::string& err)
 }
 
 void Synth3D::request_stop() {
+    pair_.reset();
     if (depth_service_ && service_attached_)
         SharedDepthService::detach_and_release(depth_service_, client_id_);
     service_attached_ = false;
+    // Epochs are local to a service. A replacement model on the same grid
+    // can have the same epoch and reuse the staging textures. Force the
+    // first render to discard pending copies from the previous timeline.
+    input_epoch_ = 0;
     // acquire_attached() and service_attached_ are assigned together, so the
     // branch above always moves a non-null service to the reaper.
     outputs_valid_ = false;
@@ -2715,6 +2857,7 @@ void Synth3D::request_stop() {
     plate_snap_seen_ = -1;
     plate_cut_seen_ms_ = -1.0;
     lab_outputs_valid_ = false;
+    shared_lab_status_.clear();
     clear_lookahead();
     if (stereo_lab_) stereo_lab_->reset_epoch();
     params_.enabled = false;
@@ -2739,6 +2882,7 @@ void Synth3D::notify_seek() {
     safety_history_valid_ = false;
     plate_cut_seen_ms_ = -1.0;
     lab_outputs_valid_ = false;
+    shared_lab_status_.clear();
     clear_lookahead();
     if (stereo_lab_) stereo_lab_->reset_epoch();
     if (depth_service_) depth_service_->notify_seek();
@@ -2769,6 +2913,7 @@ void Synth3D::set_ramp_ms(float ramp_ms) {
 
 std::string Synth3D::status() const {
     const std::string lab_suffix =
+        !shared_lab_status_.empty() ? shared_lab_status_ :
         params_.stereo_lab && stereo_lab_ && !layers_active_
             ? stereo_lab_->status_suffix()
             : " lab=off lab_mean=0.000 lab_p95=0.000 "
@@ -2790,7 +2935,8 @@ std::string Synth3D::status() const {
         comfort_valid ? params_.comfort_soft_pct : 0.0f,
         comfort_valid ? params_.comfort_hard_pct : 0.0f);
     const std::string render_mode =
-        params_.stereo_lab && lab_outputs_valid_ ? "v521c+lab" : "v521c";
+        (lab_outputs_valid_ || !shared_lab_status_.empty()) && params_.stereo_lab
+            ? "v521c+lab" : "v521c";
     char lookahead_buf[128] = {};
     std::snprintf(
         lookahead_buf, sizeof(lookahead_buf),
@@ -2798,7 +2944,22 @@ std::string Synth3D::status() const {
         lookaheadFrames_ > 0 ? "live" : "off",
         static_cast<unsigned long long>(lookaheadFrames_),
         static_cast<unsigned long long>(lookaheadRejects_));
+    char timing[512] = {};
+    const double gap = !test_armed_ && depth_valid_ && presented_ms_ >= 0.0 &&
+        depth_video_ms_ >= 0.0 ? presented_ms_ - depth_video_ms_ : -1.0;
+    std::snprintf(timing, sizeof(timing),
+        " depth_pts_ms=%.3f pts_gap_ms=%.3f lead_ms=%.3f depth_seq=%llu flat_copy=%d ready_pts_ms=%.3f"
+        " lead_owner=%d cut_gain=%.4f snap_pts=%.3f conv=%.4f face_model=%d face=%d face_ms=%.3f face_score=%.4f face_z=%.4f face_lock=%d",
+        depth_video_ms_, gap, capture_ms_ - presented_ms_,
+        static_cast<unsigned long long>(depth_sequence_), flat_copy_ ? 1 : 0,
+        depth_service_ ? depth_service_->latest_pts() : -1.0,
+        depth_service_ && depth_service_->owns_input(client_id_) ? 1 : 0,
+        cut_gain_, map_snap_ms_, params_.auto_convergence ? map_convergence_ : params_.convergence,
+        face_model_, depth_valid_ && face_score_ > 0 ? 1 : 0, face_ms_,
+        face_score_, face_z_, face_tracked_ ? 1 : 0);
     const std::string final_suffix =
+        std::string(timing) + " pair_gpu=" + pair_mode_ +
+        " pair_reused=" + std::to_string(shared_reads_) +
         " render=" + render_mode +
         " layers=" + std::string(layers_active_ ? "on" : "off") +
         " valve=" + std::string(

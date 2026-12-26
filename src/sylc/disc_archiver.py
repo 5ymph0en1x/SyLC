@@ -28,6 +28,7 @@ from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QRadialGradient,
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
                                QLineEdit, QPushButton, QCheckBox, QFileDialog, QWidget,
                                QFrame, QMessageBox, QSizePolicy)
+from sylc.i18n import tr
 
 SECTOR = 2048                      # optical logical sector size
 CHUNK = 2048 * 2048                # 4 MiB bulk read (multiple of SECTOR)
@@ -75,17 +76,17 @@ _k32.GetDiskFreeSpaceExW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_u
 def error_text(code):
     """Human-readable Win32 error, with friendly notes for the common optical cases."""
     friendly = {
-        ERR_NOT_READY: "No disc in the drive (or it is still spinning up).",
-        ERR_ACCESS_DENIED: "Access denied.",
-        1117: "Device I/O error (the drive could not read the disc).",
-        23: "Data error / CRC (unreadable sector).",
+        ERR_NOT_READY: tr("No disc in the drive (or it is still spinning up)."),
+        ERR_ACCESS_DENIED: tr("Access denied."),
+        1117: tr("Device I/O error (the drive could not read the disc)."),
+        23: tr("Data error / CRC (unreadable sector)."),
     }
     if code in friendly:
         return friendly[code]
     try:
-        return ctypes.FormatError(code).strip() or f"Win32 error {code}"
+        return ctypes.FormatError(code).strip() or tr("Win32 error {code}", code=code)
     except Exception:
-        return f"Win32 error {code}"
+        return tr("Win32 error {code}", code=code)
 
 
 def list_optical_drives():
@@ -196,7 +197,7 @@ def probe_volume(letter):
         info["ok"] = length > 0
         info["length"] = length
         if not info["ok"]:
-            info["error"] = "Reported a zero-length volume."
+            info["error"] = tr("Reported a zero-length volume.")
         return info
     finally:
         _k32.CloseHandle(h)
@@ -384,19 +385,19 @@ class DiscImageWorker(QThread):
             os.fsync(out.fileno())
             out.close()
             out = None
-            msg = "Image created successfully."
+            msg = tr("Image created successfully.")
             if self.bad_sectors:
-                msg += f" {self.bad_sectors} unreadable sector(s) replaced with zeros."
+                msg += tr(" {bad_sectors} unreadable sector(s) replaced with zeros.", bad_sectors=self.bad_sectors)
             if hasher:
                 msg += f"\nSHA-256: {hasher.hexdigest()}"
             self.done.emit(True, msg)
 
         except _Cancelled:
             self._discard(out)
-            self.done.emit(False, "Cancelled — partial file deleted.")
+            self.done.emit(False, tr("Cancelled — partial file deleted."))
         except Exception as e:
             self._discard(out)
-            self.done.emit(False, f"Failed: {e}")
+            self.done.emit(False, tr("Failed: {e}", e=e))
         finally:
             if self._h:
                 _k32.CloseHandle(self._h)
@@ -636,7 +637,7 @@ class DiscArchiveDialog(QDialog):
         self._closing_after_stop = False
         self._locked = False
 
-        self.setWindowTitle("Archive Blu-ray to ISO")
+        self.setWindowTitle(tr("Archive Blu-ray to ISO"))
         self.setModal(True)
         self.setMinimumWidth(560)
         self.setStyleSheet(_DIALOG_QSS)
@@ -650,9 +651,9 @@ class DiscArchiveDialog(QDialog):
         root.setContentsMargins(24, 22, 24, 20)
         root.setSpacing(14)
 
-        title = QLabel("Archive Blu-ray to ISO image")
+        title = QLabel(tr("Archive Blu-ray to ISO image"))
         title.setObjectName("title")
-        sub = QLabel("Byte-perfect copy of the Blu-ray disc for archival.")
+        sub = QLabel(tr("Byte-perfect copy of the Blu-ray disc for archival."))
         sub.setObjectName("subtitle")
         root.addWidget(title)
         root.addWidget(sub)
@@ -664,22 +665,22 @@ class DiscArchiveDialog(QDialog):
         cfg.setContentsMargins(18, 16, 18, 16)
         cfg.setSpacing(12)
 
-        self.source_label = QLabel("Source: …")
+        self.source_label = QLabel(tr("Source: …"))
         self.source_label.setObjectName("source")
         self.source_label.setWordWrap(True)
         cfg.addWidget(self.source_label)
 
         dest_row = QHBoxLayout()
         self.dest_edit = QLineEdit()
-        self.dest_edit.setPlaceholderText("Destination .iso file…")
-        browse = QPushButton("Browse…")
+        self.dest_edit.setPlaceholderText(tr("Destination .iso file…"))
+        browse = QPushButton(tr("Browse…"))
         browse.clicked.connect(self._browse)
         dest_row.addWidget(self.dest_edit, 1)
         dest_row.addWidget(browse)
         cfg.addLayout(dest_row)
 
-        self.skip_cb = QCheckBox("Skip unreadable sectors (fill with zeros)")
-        self.verify_cb = QCheckBox("Compute a SHA-256 checksum (archive verification)")
+        self.skip_cb = QCheckBox(tr("Skip unreadable sectors (fill with zeros)"))
+        self.verify_cb = QCheckBox(tr("Compute a SHA-256 checksum (archive verification)"))
         self.verify_cb.setChecked(True)
         cfg.addWidget(self.skip_cb)
         cfg.addWidget(self.verify_cb)
@@ -702,9 +703,9 @@ class DiscArchiveDialog(QDialog):
 
         stats = QGridLayout()
         stats.setHorizontalSpacing(26)
-        self.val_rate = self._stat(stats, 0, "Read speed")
-        self.val_eta = self._stat(stats, 1, "Time remaining")
-        self.val_size = self._stat(stats, 2, "Copied / Total")
+        self.val_rate = self._stat(stats, 0, tr("Read speed"))
+        self.val_eta = self._stat(stats, 1, tr("Time remaining"))
+        self.val_size = self._stat(stats, 2, tr("Copied / Total"))
         prg.addLayout(stats)
 
         self.prg_note = QLabel("")
@@ -717,20 +718,20 @@ class DiscArchiveDialog(QDialog):
 
         # ---- SHARED FOOTER ----
         footer = QHBoxLayout()
-        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn = QPushButton(tr("Refresh"))
         self.refresh_btn.clicked.connect(self._refresh_source)
         footer.addWidget(self.refresh_btn)
         footer.addStretch(1)
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton(tr("Cancel"))
         self.cancel_btn.clicked.connect(self.reject)
-        self.start_btn = QPushButton("Start")
+        self.start_btn = QPushButton(tr("Start"))
         self.start_btn.setObjectName("primary")
         self.start_btn.clicked.connect(self._start)
-        self.stop_btn = QPushButton("Stop")
+        self.stop_btn = QPushButton(tr("Stop"))
         self.stop_btn.setObjectName("danger")
         self.stop_btn.clicked.connect(self._stop)
         self.stop_btn.hide()
-        self.close_btn = QPushButton("Close")
+        self.close_btn = QPushButton(tr("Close"))
         self.close_btn.clicked.connect(self.accept)
         self.close_btn.hide()
         footer.addWidget(self.cancel_btn)
@@ -755,24 +756,23 @@ class DiscArchiveDialog(QDialog):
         src = self.main_window._resolve_archive_source()
         self._source = src
         if not src or not src.get("found"):
-            self.source_label.setText("Source: <span style='color:#ff9a9a'>no optical drive detected</span>")
-            self.cfg_note.setText("Insert a Blu-ray into the drive, then click Refresh.")
+            self.source_label.setText(tr("Source: <span style='color:#ff9a9a'>no optical drive detected</span>"))
+            self.cfg_note.setText(tr("Insert a Blu-ray into the drive, then click Refresh."))
             self.start_btn.setEnabled(False)
             return
         kind = src.get("kind")
-        label = src.get("label") or ("ISO image" if kind == "file" else "Optical disc")
+        label = src.get("label") or (tr("ISO image") if kind == "file" else tr("Optical disc"))
         where = src.get("drive") or src.get("iso_path") or ""
         if not src.get("ready"):
             self.source_label.setText(
-                f"Source: <b>{label}</b> ({where}) — "
-                f"<span style='color:#ff9a9a'>{src.get('error', 'not ready')}</span>")
-            self.cfg_note.setText("Insert the disc and wait until it is ready, then Refresh.")
+                tr("Source: <b>{label}</b> ({where}) — <span style='color:#ff9a9a'>{ready}</span>", label=label, where=where, ready=src.get('error', tr('not ready'))))
+            self.cfg_note.setText(tr("Insert the disc and wait until it is ready, then Refresh."))
             self.start_btn.setEnabled(False)
             return
         total = src.get("length", 0)
         self.source_label.setText(
-            f"Source: <b>{label}</b> ({where}) — <b>{human_size(total)}</b>"
-            + ("  ·  already-mounted image (file copy)" if kind == "file" else ""))
+            tr("Source: <b>{label}</b> ({where}) — <b>{total}</b>", label=label, where=where, total=human_size(total))
+            + (tr("  ·  already-mounted image (file copy)") if kind == "file" else ""))
         self.cfg_note.setText("")
         self.start_btn.setEnabled(True)
         if not self.dest_edit.text().strip():
@@ -782,8 +782,8 @@ class DiscArchiveDialog(QDialog):
 
     def _browse(self):
         start = self.dest_edit.text().strip() or os.path.expanduser("~/BluRay.iso")
-        path, _ = QFileDialog.getSaveFileName(self, "Save the ISO image", start,
-                                              "Disc image (*.iso)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save the ISO image"), start,
+                                              tr("Disc image (*.iso)"))
         if path:
             if not path.lower().endswith(".iso"):
                 path += ".iso"
@@ -797,30 +797,29 @@ class DiscArchiveDialog(QDialog):
             return
         dest = self.dest_edit.text().strip()
         if not dest:
-            QMessageBox.warning(self, "Destination", "Choose a destination location.")
+            QMessageBox.warning(self, tr("Destination"), tr("Choose a destination location."))
             return
         if not dest.lower().endswith(".iso"):
             dest += ".iso"
             self.dest_edit.setText(dest)
         ddir = os.path.dirname(os.path.abspath(dest))
         if not os.path.isdir(ddir):
-            QMessageBox.warning(self, "Destination", "The destination folder does not exist.")
+            QMessageBox.warning(self, tr("Destination"), tr("The destination folder does not exist."))
             return
         total = src.get("length", 0)
         # don't write the image onto the source disc, and check free space
         if os.path.splitdrive(os.path.abspath(dest))[0].rstrip(":").upper() == (src.get("drive") or "").upper():
-            QMessageBox.warning(self, "Destination", "Choose a destination other than the source disc.")
+            QMessageBox.warning(self, tr("Destination"), tr("Choose a destination other than the source disc."))
             return
         fs = free_space(dest)
         if 0 <= fs < total:
             if QMessageBox.question(
-                    self, "Disk space",
-                    f"Free space ({human_size(fs)}) is less than the image size "
-                    f"({human_size(total)}). Continue anyway?") != QMessageBox.StandardButton.Yes:
+                    self, tr("Disk space"),
+                    tr("Free space ({fs}) is less than the image size ({total}). Continue anyway?", fs=human_size(fs), total=human_size(total))) != QMessageBox.StandardButton.Yes:
                 return
         if os.path.exists(dest):
-            if QMessageBox.question(self, "Overwrite",
-                                    "The file already exists. Replace it?") != QMessageBox.StandardButton.Yes:
+            if QMessageBox.question(self, tr("Overwrite"),
+                                    tr("The file already exists. Replace it?")) != QMessageBox.StandardButton.Yes:
                 return
 
         # lock playback (host stops the player + blocks new playback)
@@ -836,7 +835,7 @@ class DiscArchiveDialog(QDialog):
         self.cancel_btn.hide()
         self.start_btn.hide()
         self.stop_btn.setEnabled(True)
-        self.stop_btn.setText("Stop")
+        self.stop_btn.setText(tr("Stop"))
         self.stop_btn.show()
         self.adjustSize()
         self.anim.set_progress(0.0)
@@ -860,7 +859,7 @@ class DiscArchiveDialog(QDialog):
         self.val_size.setText(f"{human_size(done)} / {human_size(total)}")
         bad = st.get("bad_sectors", 0)
         if bad:
-            self.prg_note.setText(f"⚠ {bad} unreadable sector(s) replaced with zeros")
+            self.prg_note.setText(tr("⚠ {bad} unreadable sector(s) replaced with zeros", bad=bad))
 
     def _on_done(self, ok, msg):
         self.anim.set_done(ok)
@@ -875,7 +874,7 @@ class DiscArchiveDialog(QDialog):
         self.close_btn.show()
         self.val_eta.setText("—")
         if ok:
-            self.val_rate.setText("Done")
+            self.val_rate.setText(tr("Done"))
         self.prg_note.setText(msg)
         if self._closing_after_stop:
             self.accept()
@@ -883,15 +882,15 @@ class DiscArchiveDialog(QDialog):
     def _stop(self):
         if self.worker and self.worker.isRunning():
             self.stop_btn.setEnabled(False)
-            self.stop_btn.setText("Stopping…")
-            self.prg_note.setText("Stopping, cleaning up the partial file…")
+            self.stop_btn.setText(tr("Stopping…"))
+            self.prg_note.setText(tr("Stopping, cleaning up the partial file…"))
             self.worker.request_stop()
 
     # ---- closing safety ----
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
-            if QMessageBox.question(self, "Copy in progress",
-                                    "A copy is in progress. Stop it and close?") \
+            if QMessageBox.question(self, tr("Copy in progress"),
+                                    tr("A copy is in progress. Stop it and close?")) \
                     != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return

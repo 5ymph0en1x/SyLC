@@ -24,6 +24,7 @@ import ctypes
 import glob
 import os
 from dataclasses import dataclass
+from sylc.i18n import tr
 
 # CUresult. The CUDA driver API returns 0 for success and never raises; every
 # call below is checked, because "no NVIDIA driver on this machine" is an
@@ -167,10 +168,20 @@ def detect_gpu():
         return None
 
 
+def verified_models(marker):
+    """Read the per-graph names once, including for multi-pack summaries."""
+    try:
+        with open(marker, "r", encoding="utf-8", errors="replace") as handle:
+            return {line.split("=", 1)[1].strip().lower() for line in handle
+                    if line.startswith("probe_model=")}
+    except OSError:
+        return set()
+
+
 def marker_attests(marker, model_path):
     """True iff a `.trt_verified` marker covers the graph in question.
 
-    A byte-for-byte mirror of `SyLC_3D_Player.synth3d_marker_attests`, which
+    Mirrors the policy of `SyLC_3D_Player.synth3d_marker_attests`, which
     cannot be imported here (it lives in the Qt-importing player module). Both
     must stay identical; see this module's docstring for which one yields.
 
@@ -181,15 +192,8 @@ def marker_attests(marker, model_path):
     engine build succeeded against these DLLs. Absent information is not
     negative information.
     """
-    try:
-        with open(marker, "r", encoding="utf-8", errors="replace") as handle:
-            probed = [line.split("=", 1)[1].strip() for line in handle
-                      if line.startswith("probe_model=")]
-    except OSError:
-        return True
-    if not probed:
-        return True
-    return os.path.basename(model_path).lower() in {n.lower() for n in probed}
+    probed = verified_models(marker)
+    return not probed or os.path.basename(model_path).lower() in probed
 
 
 def runtime_status(ort_dir, model_path=None):
@@ -207,15 +211,16 @@ def runtime_status(ort_dir, model_path=None):
     """
     gpu = detect_gpu()
     if gpu is None:
-        return Status(NO_GPU, "no NVIDIA GPU detected", None)
+        return Status(NO_GPU, tr("no NVIDIA GPU detected"), None)
     if gpu.sm not in SUPPORTED_SM:
         return Status(
             UNSUPPORTED_SM,
-            f"sm{gpu.sm} is not supported by TensorRT {TENSORRT_VERSION}", gpu)
+            tr("{generation} is not supported by TensorRT {version}",
+               generation=f"sm{gpu.sm}", version=TENSORRT_VERSION), gpu)
 
     card = f" ({gpu.short_name}, sm{gpu.sm})"
     if not ort_dir or not os.path.isdir(ort_dir):
-        return Status(NOT_INSTALLED, "not installed" + card, gpu)
+        return Status(NOT_INSTALLED, tr("not installed") + card, gpu)
 
     # The first two conditions of _synth3d_ort_dir()'s gate: onnxruntime.dll AND
     # at least one nvinfer*.dll must COEXIST, so a half-populated staging
@@ -224,12 +229,12 @@ def runtime_status(ort_dir, model_path=None):
     has_ort = os.path.exists(os.path.join(ort_dir, "onnxruntime.dll"))
     has_nvinfer = bool(glob.glob(os.path.join(ort_dir, "nvinfer*.dll")))
     if not has_ort and not has_nvinfer:
-        return Status(NOT_INSTALLED, "not installed" + card, gpu)
+        return Status(NOT_INSTALLED, tr("not installed") + card, gpu)
     if not (has_ort and has_nvinfer):
         missing = "onnxruntime.dll" if not has_ort else "nvinfer_10.dll"
         return Status(
             INCOMPLETE,
-            f"incomplete install — {missing} is missing" + card, gpu)
+            tr("incomplete install — {missing} is missing", missing=missing) + card, gpu)
 
     # Condition three: the marker exists at all. It is written ONLY after a real
     # engine build plus an inference that passes the value gate -- never on DLL
@@ -237,8 +242,8 @@ def runtime_status(ort_dir, model_path=None):
     marker = os.path.join(ort_dir, ".trt_verified")
     if not os.path.exists(marker):
         return Status(
-            UNVERIFIED, "installed but not verified — no engine has been "
-                        "built and tested here yet" + card, gpu)
+            UNVERIFIED, tr("installed but not verified — no engine has been "
+                           "built and tested here yet") + card, gpu)
 
     # Condition four, FRESHNESS: any *.dll newer than the marker means the DLLs
     # were replaced without a matching re-verification, so the marker no longer
@@ -249,8 +254,8 @@ def runtime_status(ort_dir, model_path=None):
     newest_dll_mtime = max((os.path.getmtime(p) for p in dlls), default=0.0)
     if os.path.getmtime(marker) < newest_dll_mtime:
         return Status(
-            UNVERIFIED, "installed but not verified — the runtime files "
-                        "changed after the last verification" + card, gpu)
+            UNVERIFIED, tr("installed but not verified — the runtime files "
+                           "changed after the last verification") + card, gpu)
 
     # Condition five: the marker must attest THIS graph. Opening a graph the
     # probe never built would pay a full cold engine compile on the first
@@ -258,8 +263,8 @@ def runtime_status(ort_dir, model_path=None):
     # exists to absorb, and this feature never builds an engine during playback.
     if model_path is not None and not marker_attests(marker, model_path):
         return Status(
-            UNVERIFIED, "installed but not verified for the selected depth "
-                        "model" + card, gpu)
+            UNVERIFIED, tr("installed but not verified for the selected depth "
+                           "model") + card, gpu)
 
     # Two wordings for one state, and the difference is not cosmetic. "active"
     # is a claim about a GRAPH: the player picks this runtime per graph, so it
@@ -269,5 +274,5 @@ def runtime_status(ort_dir, model_path=None):
     # read "active" for a preset the player will silently run on DirectML.
     return Status(
         READY,
-        ("active" if model_path is not None else "installed and verified")
+        (tr("active") if model_path is not None else tr("installed and verified"))
         + card, gpu)

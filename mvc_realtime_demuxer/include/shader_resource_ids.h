@@ -43,3 +43,7 @@
 #define IDR_SYLC_LAYERS_PS_REF_V 148
 #define IDR_SYLC_LAYERS_PS_LUMA 149
 #define IDR_SYLC_LAYERS_PS_CHROMA 150
+
+// The sequential output for shutter glasses (sequential.hlsl), 2026-12-19.
+#define IDR_SYLC_SEQUENTIAL_VS 151
+#define IDR_SYLC_SEQUENTIAL_PS 152

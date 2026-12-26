@@ -153,6 +153,20 @@ public:
     // DIAG: count of resync events (forward-scans on sync-byte loss)
     long getResyncCount() const { return resync_count_; }
 
+    // While one of these lives, the reader asks the disc for 1 MB at a time instead of 16.
+    // For open(): it only looks at the head of a file, and 16 MB of each of two files is
+    // 25 s on an optical drive that mpv reads at the same time (1.3 MB/s measured).
+    // Playback keeps 16 MB: shared with mpv, small reads are up to twice as slow.
+    class HeadOnly {
+    public:
+        explicit HeadOnly(M2TSReader& reader) : reader_(reader) { reader_.refillBytes_ = size_t(1) << 20; }
+        ~HeadOnly() { reader_.refillBytes_ = kRefillBytes; }
+        HeadOnly(const HeadOnly&) = delete;
+        HeadOnly& operator=(const HeadOnly&) = delete;
+    private:
+        M2TSReader& reader_;
+    };
+
     // Attach/detach the cast-audio stream tap (see StreamTapBuffer above).
     // Thread-safe against a concurrent readBuffered() refill on the demux
     // thread; pass nullptr to detach. seek() clears the attached buffer so
@@ -177,6 +191,8 @@ private:
     // ourselves: one big source read fills io_buffer_, packets are served from it. Few large
     // sequential reads instead of thousands of tiny ones = optical drive streams at full speed.
     std::vector<char> io_buffer_;
+    static constexpr size_t kRefillBytes = size_t(16) << 20;  // some disc regions need >=16 MB reads
+    size_t refillBytes_ = kRefillBytes;                       // see HeadOnly
     size_t bufPos_ = 0;            // consumed offset within io_buffer_
     size_t bufLen_ = 0;            // valid bytes currently in io_buffer_
     uint64_t bufFileStart_ = 0;    // file byte offset of io_buffer_[0]

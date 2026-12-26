@@ -605,7 +605,13 @@ if(BUILD_NATIVE_RENDERER)
     sylc_compile_hlsl(SYLC_LAYERS_PS_LUMA_CSO layers_ps_luma "${_synth_layers_hlsl}" PS_LayersLuma ps_5_0 "${_synth_hlsl}")
     sylc_compile_hlsl(SYLC_LAYERS_PS_CHROMA_CSO layers_ps_chroma "${_synth_layers_hlsl}" PS_LayersChroma ps_5_0 "${_synth_hlsl}")
 
+    # Shutter glasses on a fast screen: each eye's picture, row by row.
+    set(_sequential_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sequential.hlsl")
+    sylc_compile_hlsl(SYLC_SEQUENTIAL_VS_CSO sequential_vs "${_sequential_hlsl}" VS vs_5_0)
+    sylc_compile_hlsl(SYLC_SEQUENTIAL_PS_CSO sequential_ps "${_sequential_hlsl}" PS ps_5_0)
+
     set(SYLC_SHADER_OUTPUTS
+        "${SYLC_SEQUENTIAL_VS_CSO}" "${SYLC_SEQUENTIAL_PS_CSO}"
         "${SYLC_NATIVE_VS_CSO}" "${SYLC_NATIVE_PS_CSO}"
         "${SYLC_SBS_VS_CSO}" "${SYLC_SBS_PS_LUMA_CSO}" "${SYLC_SBS_PS_CHROMA_CSO}"
         "${SYLC_SYNTH3D_VS_FULL_CSO}" "${SYLC_SYNTH3D_PS_DEPTH_PREP_CSO}"
@@ -657,7 +663,7 @@ if(BUILD_NATIVE_RENDERER)
     # synth3d (2D->3D): ONNX Runtime depth inference wrapper. ORT is dynamic-loaded
     # at runtime (LoadLibraryExW + GetProcAddress) -- no onnxruntime.lib is linked,
     # only the vendored C API headers are compiled in (see depth_engine.cpp).
-    target_sources(mvc_demuxer_cpp PRIVATE src/depth_engine.cpp)
+    target_sources(mvc_demuxer_cpp PRIVATE src/depth_engine.cpp src/face_relief.cpp)
     # synth3d: temporal depth stabilizer (fit scale/shift + EMA + scene-cut snap
     # + percentile normalization). Pure C++ math, no ORT/D3D dependency.
     target_sources(mvc_demuxer_cpp PRIVATE src/depth_stabilizer.cpp)
@@ -676,6 +682,19 @@ if(BUILD_NATIVE_RENDERER)
     # Stereo Lab: additive post-warp coherence guard. It consumes Synth3D's
     # immutable raw planes/provenance and owns separate corrected outputs.
     target_sources(mvc_demuxer_cpp PRIVATE src/stereo_lab.cpp)
+    # Shutter glasses on a fast screen (2026-12-19): the presenter's thread, the film's
+    # cadence on the glasses' beats, and the Leap Motion that beats them.
+    target_sources(mvc_demuxer_cpp PRIVATE
+        shutter/shutter_screen.cpp shutter/sequential_output.cpp shutter/eye_light.cpp
+        shutter/vblank_clock.cpp shutter/leap_glasses.cpp shutter/variable_refresh.cpp)
+    target_link_libraries(mvc_demuxer_cpp PRIVATE winusb cfgmgr32 winmm)
+    # Their arithmetic, tested without a graphics card, a window or a Leap:
+    #   cmake --build build_py314 --config Release --target shutter_tests
+    add_executable(shutter_tests EXCLUDE_FROM_ALL
+        shutter/tests/tests.cpp shutter/tests/test_sequential.cpp shutter/tests/test_film_beat.cpp
+        shutter/tests/test_pair_queue.cpp shutter/tests/test_leap_glasses.cpp
+        shutter/vblank_clock.cpp shutter/leap_glasses.cpp)
+    target_link_libraries(shutter_tests PRIVATE winusb cfgmgr32 dxgi user32)
     target_include_directories(mvc_demuxer_cpp PRIVATE third_party/onnxruntime/include)
     target_compile_definitions(mvc_demuxer_cpp PRIVATE SYLC_NATIVE_RENDERER)
     # Runtime needs only D3D11/DXGI; shader compilation is a build dependency.
@@ -694,7 +713,9 @@ if(BUILD_NATIVE_RENDERER)
         target_sources(mvc_demuxer_cpp PRIVATE src/nvof_flow.cpp)
         target_include_directories(mvc_demuxer_cpp PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/third_party/NVIDIAOpticalFlowSDK)
-        target_link_libraries(mvc_demuxer_cpp PRIVATE CUDA::cuda_driver)
+        # Use the declarations only. Importing cuda.lib pulls in LIBCMT on
+        # CUDA 13 and makes even DirectML playback require nvcuda.dll.
+        target_include_directories(mvc_demuxer_cpp PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_compile_definitions(mvc_demuxer_cpp PRIVATE SYLC_NVOF_CUDA)
         message(STATUS "NVIDIA Optical Flow CUDA backend: ENABLED")
     else()

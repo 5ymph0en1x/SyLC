@@ -2,6 +2,7 @@
 """Progress dialog for MV-HEVC exports."""
 
 from sylc import disc_archiver
+from sylc.i18n import tr
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QLayout, QProgressBar, QPushButton, QVBoxLayout,
 )
@@ -20,18 +21,18 @@ class MVHEVCExportDialog(QDialog):
     """
 
     _STEP_LABELS = {
-        'probe': "Analyzing source…",
-        'copy': "Copying without re-encoding…",
-        'extracting': "Extracting video stream…",
-        'audio': "Processing audio track…",
-        'muxing': "Building .mov container…",
-        'validating': "Validating output…",
-        'encoding': "Encoding with x265…",
-        'encoded': "Encoding complete, finalizing…",
-        'done': "Done.",
-        'fallback': "The copy could not be made: re-encoding the same range…",
+        'probe': tr("Analyzing source…"),
+        'copy': tr("Copying without re-encoding…"),
+        'extracting': tr("Extracting video stream…"),
+        'audio': tr("Processing audio track…"),
+        'muxing': tr("Building .mov container…"),
+        'validating': tr("Validating output…"),
+        'encoding': tr("Encoding with x265…"),
+        'encoded': tr("Encoding complete, finalizing…"),
+        'done': tr("Done."),
+        'fallback': tr("The copy could not be made: re-encoding the same range…"),
     }
-    _FILM_FALLBACK = "The copy could not be made: re-encoding the film…"
+    _FILM_FALLBACK = tr("The copy could not be made: re-encoding the film…")
     _range_label = None
 
     def set_range_label(self, text):
@@ -46,7 +47,7 @@ class MVHEVCExportDialog(QDialog):
         self._done = False
         self._total_frames = 0
         self._audio_status = None
-        self.setWindowTitle("Export to MV-HEVC")
+        self.setWindowTitle(tr("Export to MV-HEVC"))
         self.setModal(False)
         self.setMinimumWidth(460)
         try:
@@ -61,17 +62,17 @@ class MVHEVCExportDialog(QDialog):
         root.setContentsMargins(24, 20, 24, 18)
         root.setSpacing(12)
 
-        title = QLabel("Export MV-HEVC (.mov)")
+        title = QLabel(tr("Export MV-HEVC (.mov)"))
         title.setObjectName("title")
         root.addWidget(title)
 
-        self.subtitle = QLabel("Re-encoding with x265…" if reencode_hint
-                               else "Copying without re-encoding…")
+        self.subtitle = QLabel(tr("Re-encoding with x265…") if reencode_hint
+                               else tr("Copying without re-encoding…"))
         self.subtitle.setObjectName("subtitle")
         self.subtitle.setWordWrap(True)
         root.addWidget(self.subtitle)
 
-        self.status = QLabel("Preparing…")
+        self.status = QLabel(tr("Preparing…"))
         self.status.setObjectName("source")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -93,10 +94,10 @@ class MVHEVCExportDialog(QDialog):
 
         footer = QHBoxLayout()
         footer.addStretch(1)
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton(tr("Cancel"))
         self.cancel_btn.setObjectName("danger")
         self.cancel_btn.clicked.connect(self._cancel)
-        self.close_btn = QPushButton("Close")
+        self.close_btn = QPushButton(tr("Close"))
         self.close_btn.clicked.connect(self.accept)
         self.close_btn.hide()
         footer.addWidget(self.cancel_btn)
@@ -131,11 +132,11 @@ class MVHEVCExportDialog(QDialog):
         if self._range_label:
             pass                        # a range says what and how, once (lot 6)
         elif mode == 'reencode':
-            self.subtitle.setText(f"Re-encoding with {encoder}…")
+            self.subtitle.setText(tr("Re-encoding with {encoder}…", encoder=encoder))
         elif mode in ('remux-tier1', 'remux-tier2', 'range-copy', 'range-copy-tier2'):
-            self.subtitle.setText("Copying without re-encoding…")
+            self.subtitle.setText(tr("Copying without re-encoding…"))
         if step == 'encoding':
-            self.status.setText(f"Encoding with {encoder}…")
+            self.status.setText(tr("Encoding with {encoder}…", encoder=encoder))
         elif step == 'fallback' and d.get('scope') == 'film':
             self.status.setText(self._FILM_FALLBACK)
         else:
@@ -158,8 +159,7 @@ class MVHEVCExportDialog(QDialog):
             if (eta is None or eta < 0) and total > done and fps > 0:
                 eta = int((total - done) / fps)
             self.detail.setText(
-                f"{done}/{total if total else '?'} frames · {fps:.1f} fps · "
-                f"{self._fmt_eta(eta)} remaining")
+                tr("{done}/{total} frames · {fps:.1f} fps · {eta} remaining", done=done, total=total if total else '?', fps=fps, eta=self._fmt_eta(eta)))
         else:
             self.bar.setRange(0, 0)     # step-based (remux) / non-frame steps: busy
             self.detail.setText("")
@@ -168,10 +168,10 @@ class MVHEVCExportDialog(QDialog):
         self._done = True
         self.bar.setRange(0, 100)
         self.bar.setValue(100)
-        self.status.setText("Export complete.")
-        self.destination.setText(f"File created: {out_path}")
+        self.status.setText(tr("Export complete."))
+        self.destination.setText(tr("File created: {out_path}", out_path=out_path))
         self.detail.setText(
-            "⚠ The audio track could not be converted — the file is video-only."
+            tr("⚠ The audio track could not be converted — the file is video-only.")
             if self._audio_status == 'failed' else "")
         self._show_close_button()
 
@@ -180,10 +180,10 @@ class MVHEVCExportDialog(QDialog):
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         if reason == 'annule':
-            self.status.setText("Export cancelled.")
-            self.detail.setText("Temporary files removed.")
+            self.status.setText(tr("Export cancelled."))
+            self.detail.setText(tr("Temporary files removed."))
         else:
-            self.status.setText("Export failed.")
+            self.status.setText(tr("Export failed."))
             self.detail.setText(str(reason))
         self._show_close_button()
 
@@ -200,8 +200,8 @@ class MVHEVCExportDialog(QDialog):
     def _cancel(self):
         job = getattr(self.player, '_export_job', None)
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setText("Cancelling…")
-        self.status.setText("Cancellation in progress…")
+        self.cancel_btn.setText(tr("Cancelling…"))
+        self.status.setText(tr("Cancellation in progress…"))
         if job is not None:
             try:
                 job.cancel()

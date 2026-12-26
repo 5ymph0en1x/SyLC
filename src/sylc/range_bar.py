@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QFrame, QHBoxLayout,
                                QLabel, QPushButton, QVBoxLayout, QWidget)
 
 from sylc.export_range_marks import MODES, duration_text
+from sylc.i18n import tr
 
 IN_COLOR = '#68dcea'
 OUT_COLOR = '#ffc185'
@@ -53,7 +54,7 @@ class _MarkButton(QPushButton):
         stamp = f'{hours:02}:{minutes:02}:{whole_seconds:02}.{millis:03}'
         self.setText(stamp)
         self.setAccessibleName(f'{self.mark} {stamp}')
-        self.setToolTip(f'Go to {self.mark} · {stamp}')
+        self.setToolTip(tr("Go to {mark} · {stamp}", mark=self.mark, stamp=stamp))
 
 
 class RangeRow(QWidget):
@@ -82,13 +83,14 @@ class RangeRow(QWidget):
         self._marks.addSpacing(4)
         duration = QVBoxLayout()
         duration.setSpacing(0)
-        caption = QLabel('Duration')
+        caption = QLabel(tr('Duration'))
         caption.setStyleSheet(f"color: #a5b1bd; {_CAPTION}")
         self.span_label = QLabel('')
         self.span_label.setStyleSheet("background: transparent; color: #dce5ed; font: 9pt 'Segoe UI';")
         # Keep the actions in place as a dragged range crosses a minute or an hour.
         self.span_label.ensurePolished()
-        self.span_label.setMinimumWidth(self.span_label.fontMetrics().horizontalAdvance('99 h 59 min 59 s'))
+        self.span_label.setMinimumWidth(self.span_label.fontMetrics().horizontalAdvance(
+            duration_text(99 * 3600 + 3599)))
         duration.addWidget(caption)
         duration.addWidget(self.span_label)
         self._marks.addLayout(duration)
@@ -125,8 +127,8 @@ class RangeRow(QWidget):
         self._picture_group = QButtonGroup(self)
         self._picture_group.setExclusive(True)
         self.picture_buttons = {}
-        for key, text, tip in (('hdr', 'HDR', 'Keep the HDR picture of the source'),
-                               ('sdr', 'SDR', 'Convert to SDR, as an SDR screen shows it')):
+        for key, text, tip in (('hdr', 'HDR', tr('Keep the HDR picture of the source')),
+                               ('sdr', 'SDR', tr('Convert to SDR, as an SDR screen shows it'))):
             b = QPushButton(text)
             b.setCheckable(True)
             b.setStyleSheet(_SEGMENT)
@@ -140,12 +142,12 @@ class RangeRow(QWidget):
         self._pictures.hide()
         self._actions.addWidget(self._pictures, 0, Qt.AlignmentFlag.AlignVCenter)
         self._actions.addStretch(1)
-        self.export_button = QPushButton('Export')
+        self.export_button = QPushButton(tr('Export'))
         self.export_button.setStyleSheet(_ACTION)
         self.close_button = QPushButton('✕')
         self.close_button.setStyleSheet(_CLOSE)
-        self.close_button.setToolTip('Close the range bar')
-        self.close_button.setAccessibleName('Close the range bar')
+        self.close_button.setToolTip(tr('Close the range bar'))
+        self.close_button.setAccessibleName(tr('Close the range bar'))
         self._actions.addWidget(self.export_button)
         self._actions.addWidget(self.close_button)
         for b in (self.in_pill, self.out_pill, self.export_button, self.close_button,

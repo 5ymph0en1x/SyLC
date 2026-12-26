@@ -2,7 +2,7 @@
 
 # Output keys emitted by the stereo presentation selector. ``auto`` denotes
 # the absence of an explicit pick and is therefore intentionally excluded.
-PRESENTATION_KEYS = ('mvc', 'sbs', 'tab', 'dual', 'glasses')
+PRESENTATION_KEYS = ('mvc', 'sbs', 'tab', 'dual', 'glasses', 'shutter')
 
 # The window the player opens with. The controls bar is the window less 20 px
 # and lays out its last button (picture format) from 1336 px on: 1376 shows

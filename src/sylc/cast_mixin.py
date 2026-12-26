@@ -4,6 +4,7 @@
 import logging
 import os
 
+from sylc.i18n import tr
 from sylc.time_slider import _decide_thumbs_mode
 
 
@@ -115,7 +116,7 @@ class CastMixin:
             self._cast_connected = False
             self._cast_transport = None
             self.controls_overlay.set_cast_transport_state(None)
-            self.show_3d_notification("Streaming to Quest stopped.", success=True)
+            self.show_3d_notification(tr("Streaming to Quest stopped."), success=True)
             return
 
         # Defense in depth (the menu gate already enforces this): a live 3D session
@@ -125,23 +126,23 @@ class CastMixin:
                       or getattr(self, '_hevc_mode_active', False))
         if renderer is None or not session_3d:
             self.show_3d_notification(
-                "Streaming unavailable — start 3D playback first.", success=False)
+                tr("Streaming unavailable — start 3D playback first."), success=False)
             return
         try:
             if not renderer.cast_available():
                 self.show_3d_notification(
-                    "Streaming unavailable — no NVENC encoder (NVIDIA GPU) was found.",
+                    tr("Streaming unavailable — no NVENC encoder (NVIDIA GPU) was found."),
                     success=False)
                 return
         except Exception:
             logger.exception("[CAST] cast_available() check failed")
-            self.show_3d_notification("Streaming unavailable.", success=False)
+            self.show_3d_notification(tr("Streaming unavailable."), success=False)
             return
         try:
             from sylc.cast_sender.cast_controller import CastController
         except Exception as e:
             logger.exception("[CAST] CastController import failed")
-            self.show_3d_notification(f"Streaming unavailable: {e}", success=False)
+            self.show_3d_notification(tr("Streaming unavailable: {e}", e=e), success=False)
             return
 
         self._cast_connected = False
@@ -176,10 +177,10 @@ class CastMixin:
         self.controls_overlay.set_cast_transport_state(transport, False)
         label = "Wi-Fi" if transport == "wifi" else "USB-C"
         if cast.audio_active:
-            self.show_3d_notification(f"Streaming to Quest ({label})…", success=True)
+            self.show_3d_notification(tr("Streaming to Quest ({label})…", label=label), success=True)
         else:
             self.show_3d_notification(
-                f"Streaming to Quest ({label})… video only (no audio source).",
+                tr("Streaming to Quest ({label})… video only (no audio source).", label=label),
                 success=True)
 
     def _on_cast_seek(self, pos_ms):
@@ -204,7 +205,7 @@ class CastMixin:
         try:
             err = status.get('error') if isinstance(status, dict) else None
             if err:
-                self.show_3d_notification(f"Streaming to Quest: {err}", success=False)
+                self.show_3d_notification(tr("Streaming to Quest: {err}", err=err), success=False)
                 logger.warning("[CAST] %s", err)
                 # An errored session tears itself down -> lights off.
                 self._cast_transport = None
@@ -212,7 +213,7 @@ class CastMixin:
                 return
             connected = bool(status.get('connected'))
             if connected and not self._cast_connected:
-                self.show_3d_notification("Quest connected — streaming.", success=True)
+                self.show_3d_notification(tr("Quest connected — streaming."), success=True)
             self._cast_connected = connected
             # Status light: green while the Quest is attached, orange while the
             # session waits for it (incl. the paused-on-client-lost state), off

@@ -569,6 +569,23 @@ def test_a_boundary_known_only_to_the_decoder_resets_the_epoch_at_t0(player_of):
     assert player._synth3d_note_cut_boundary(cut_pts) is False
 
 
+def test_early_matte_observation_cannot_cross_pending_cut_or_recycled_thread(player_of):
+    service = _Service()
+    service.generation = 7
+    calls = []
+    service.offer_ahead = lambda planes, pts, gen: calls.append((pts, gen)) or True
+    player = player_of(service)
+    player._synth3d_temporal_fill = True
+    thread = player.hevc_thread
+    player._synth3d_prefeed_cut(thread, 1100.)
+    observe = player._synth3d_observe_matte_ahead
+    assert observe(thread, _planes(), 1050.)
+    assert not observe(thread, _planes(), 1100.)
+    assert not observe(thread, _planes(), 1200.)
+    assert not observe(object(), _planes(), 1050.)
+    assert calls == [(1050., 7)]
+
+
 def test_surfaces_are_cleared_by_the_interface_thread_when_it_reaches_t0(player_of):
     service = _Service()
     player = player_of(service)
@@ -1653,3 +1670,93 @@ def test_the_native_layout_function_is_found_when_the_module_is_loaded():
     assert np.array_equal(out.packed, pack(matte.alpha, matte.reliability))
     assert np.array_equal(out.packed[..., 0], matte.alpha)
     assert np.array_equal(out.packed[..., 2], matte.reliability)
+
+
+@pytest.mark.parametrize("with_matte", [False, True])
+def test_depth_lead_does_not_change_hevc_display_order_or_hold_the_tail(with_matte):
+    from sylc.hevc_decode_thread import HevcDecodeThread
+    from sylc.native_decoder_mixin import _depth_lead_for_delivery
+
+    uv = np.full((36, 64), 128, np.uint8)
+    frames = [((np.full((72, 128), i, np.uint8), uv, uv), i * FT)
+              for i in range(6)]
+    t = HevcDecodeThread()
+    t.configure(_Source(frames), mode=None, half=False, inverted=False,
+                require_master_clock=False, bounded_delivery=False)
+    t.synth3d_lead_frames = 3
+    if with_matte:
+        t.matte_prefeed = lambda *args: None
+    t.set_lookahead_enabled(True)
+    seen = []
+
+    def frame(left, right, pts):
+        ahead = _depth_lead_for_delivery(t, left, pts)
+        seen.append((int(left[0][0, 0]), None if not ahead else int(ahead[0][0][0, 0])))
+
+    t.frameYUVTimedReady.connect(frame)
+    t.run()
+    assert seen == [(0, 3), (1, 4), (2, 5), (3, 5), (4, 5), (5, None)]
+
+
+def test_full_rate_hevc_matte_preserves_depth_headroom(monkeypatch):
+    monkeypatch.delenv("SYLC_SYNTH3D_ADAPT_LEAD", raising=False)
+    host = Synth3DCoordinationMixin()
+    host._synth3d_active = host._hevc_mode_active = True
+    host._synth3d_matte_stage = object()
+    host._synth3d_auto_convergence = True
+    service = host._synth3d_matte_service = SimpleNamespace(supports_early_yuv=True)
+    thread = host.hevc_thread = SimpleNamespace(target_frame_time=FT / 1000)
+    choose = host._synth3d_matte_depth_lead
+    assert [choose(thread, k) for k in (0, 2, 3, 4, 5)] == [0, 4, 4, 4, 5]
+    assert choose(SimpleNamespace(target_frame_time=FT / 1000), 3) == 3
+    thread.target_frame_time = .080
+    assert choose(thread, 3) == 3
+    thread.target_frame_time = FT / 1000
+    service.supports_early_yuv = False
+    assert choose(thread, 3) == 3
+    service.supports_early_yuv = True
+    host._synth3d_auto_convergence = False
+    assert choose(thread, 3) == 3
+    host._synth3d_temporal_fill = True
+    assert choose(thread, 3) == 4
+    monkeypatch.setenv("SYLC_SYNTH3D_ADAPT_LEAD", "0")
+    assert choose(thread, 3) == 3
+    monkeypatch.delenv("SYLC_SYNTH3D_ADAPT_LEAD")
+    host._synth3d_matte_stage = None
+    assert choose(thread, 3) == 3
+
+
+@pytest.mark.parametrize('lead', [2, 3, 4, 5])
+def test_hevc_confirms_cut_before_first_depth_offer_for_new_shot(lead):
+    from sylc.hevc_decode_thread import HevcDecodeThread
+
+    uv = np.full((36, 64), 128, np.uint8)
+    cut = lead + 2
+    frames = [((np.full((72, 128), 28 if i < cut else 205, np.uint8), uv, uv), i * FT)
+              for i in range(cut + 4)]
+    t = HevcDecodeThread()
+    t.configure(_Source(frames), mode=None, half=False, inverted=False,
+                require_master_clock=False, bounded_delivery=False)
+    t.synth3d_lead_frames = 3 if lead == 4 else lead
+    if lead == 4:
+        t.matte_depth_lead = lambda current: max(current, 4)
+    t.set_lookahead_enabled(True)
+    order = []
+    t.matte_prefeed = lambda *args: None
+    t.matte_cut_hook = lambda pts: order.append(('boundary', round(pts / FT)))
+    t.matte_observe_ahead = lambda left, pts: order.append(('observe', round(pts / FT)))
+    t.lookaheadCutReady.connect(lambda pts: order.append(('cut', round(pts / FT))))
+
+    def offer(left, right, pts):
+        if t.synth3d_offer is not None:
+            order.append(('offer', round(t.synth3d_offer[-1] / FT)))
+
+    t.frameYUVTimedReady.connect(offer)
+    t.run()
+    assert next(i for kind, i in order if kind == 'offer') == lead
+    assert order.index(('cut', cut)) < order.index(('offer', cut))
+    assert order.count(('cut', cut)) == 1
+    if lead >= 3:
+        assert order.index(('boundary', cut)) < order.index(('observe', cut))
+    else:
+        assert not any(k == 'observe' for k, _ in order)

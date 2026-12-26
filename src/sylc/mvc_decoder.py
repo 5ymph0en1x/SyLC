@@ -930,6 +930,7 @@ class SequenceDemuxer:
         self._total_ms = acc
         self._idx = 0
         self._inner = None
+        self._opening = None                      # the clip demuxer whose open() is running
         self._offset_ms = 0
         self._primed = False                      # current inner has read >=1 frame (seek-ready)
         self.clip_changed = False                 # True right after an auto-advance (junction hook)
@@ -952,7 +953,12 @@ class SequenceDemuxer:
     def _open_segment(self, i, *, at_in=False):
         seg = self._segments[i]
         inner = self._make()
-        if not inner.open(seg['path']):
+        self._opening = inner
+        try:
+            opened = inner.open(seg['path'])
+        finally:
+            self._opening = None
+        if not opened:
             logger.error(f"[SEQ-DEMUX] failed to open segment {i+1}: {seg['path']}")
             return False
         try:
@@ -1182,6 +1188,13 @@ class SequenceDemuxer:
                         pass
         return ok, block
 
+    def request_abort(self):
+        # From another thread, maybe while a clip is being opened: on a disc that is
+        # many seconds, and that clip is not the current one yet.
+        for demuxer in (self._opening, self._inner):
+            if demuxer is not None and hasattr(demuxer, 'request_abort'):
+                demuxer.request_abort()
+
     def set_external_duration_ms(self, _ms):
         # per-clip durations are applied when each segment opens; ignore the global value
         return None
@@ -1328,6 +1341,10 @@ class MVCDecoderThread(QThread):
         # V13 CRASH FIX: Cleanup flag - set BEFORE any cleanup starts
         # This flag is checked before ALL memory access operations
         self._cleanup_in_progress = False
+        # When the source finished opening (time.monotonic()), None until then. A cold
+        # Blu-ray read by mpv at the same time can take 40 s: the player's first-picture
+        # guard counts from here (_startup_wait_ms).
+        self.source_opened_at = None
 
         # V7c FIX: EOS flag - decodingFinished is emitted AFTER cleanup completes
         self._eos_reached = False
@@ -1374,6 +1391,9 @@ class MVCDecoderThread(QThread):
         # clock was fixed. Tunable live with [ and ]; the GUI persists the value
         # per install (~/.sylc3d_player.json) and re-applies it on every load.
         self._av_sync_offset_s = 0.0
+        # How much earlier than its sound a picture is emitted, for an output that places
+        # it itself (shutter glasses). Apart from the viewer's trim above: never saved.
+        self._output_lead_s = 0.0
 
         self.decoder_ready = False
         self._fatal_error = False
@@ -1562,6 +1582,7 @@ class MVCDecoderThread(QThread):
         return
 
     def _arm_audio_seek_gate(self):
+        self._sync_sample = None
         # V7b STRATEGY CHANGE: Fire on Sight + HOLD.
         # Show first frame, then wait for audio to catch up.
         self._audio_mutex.lock()
@@ -1838,6 +1859,20 @@ class MVCDecoderThread(QThread):
         self._av_sync_offset_s = max(-1.0, min(2.0, self._av_sync_offset_s + delta))
         return self._av_sync_offset_s
 
+    def set_output_lead(self, seconds):
+        """Emit every picture `seconds` before its sound is heard (0: with it)."""
+        self._output_lead_s = max(0.0, min(0.25, float(seconds)))
+
+    def heard_in_ms(self, pts_ms):
+        """In how many ms the sound of the picture at `pts_ms` is heard, the viewer's trim
+        included; None while the sound's clock cannot be trusted."""
+        if self._is_paused or getattr(self, '_v12_audio_stale_freerun', False):
+            return None
+        clock = self._get_audio_clock()
+        if clock is None or clock <= 0.1:
+            return None
+        return float(pts_ms) - (clock - self._av_sync_offset_s) * 1000.0
+
     def _push_pair_pts(self, base, dep):
         """V60 SYNC-PTS: register the container PTS (display time, ms in the demuxer
         dicts) of a frame pair that was actually FED to the decoder."""
@@ -1988,7 +2023,13 @@ class MVCDecoderThread(QThread):
                     self.filepath = _eff  # Use SSIF path for demuxer
                 logger.info(f"[MVC-THREAD] Using {type(self.demuxer).__name__} (create_demuxer)")
 
-            if not self._open_demuxer():
+            opened = self._open_demuxer()
+            if self._stop_requested or self._cleanup_in_progress:
+                logger.info("[MVC-THREAD] Opening given up: the player is stopping")
+                self.demuxer.close()
+                self.demuxer = None
+                return False
+            if not opened:
                 # FRESH-MOUNT SETTLE RETRY (2026-07-14, Avatar ISO): right after
                 # an ISO mount, reads can transiently return nothing — the
                 # codec-private extraction failed at T+0 while the IDENTICAL
@@ -2030,6 +2071,11 @@ class MVCDecoderThread(QThread):
             if not isinstance(self.demuxer, SequenceDemuxer):
                 self._setup_seek_tables()
 
+            # Subtitles chosen while the source was opening (the interface runs meanwhile).
+            if self._active_subtitle_track:
+                self.set_subtitle_track(self._active_subtitle_track)
+
+            self.source_opened_at = time.monotonic()
             logger.info("[MVC-THREAD] Demuxer opened successfully")
 
             # ========== SUBTITLE TRACK DETECTION ==========
@@ -3509,6 +3555,10 @@ class MVCDecoderThread(QThread):
                         break
 
                     logger.info("[MVC-THREAD] EOS. Flushing final frames.")
+                    # Room for the pictures still in the decoder: a full queue
+                    # would drop its oldest, not yet shown, to take them.
+                    shown = self._let_the_presenter_finish(
+                        self.presentation_queue.maxlen // 3)
 
                     # SOL CRASH FIX: Protect flush from 0xe24c4a02
                     try:
@@ -3559,19 +3609,15 @@ class MVCDecoderThread(QThread):
                         while self.frame_buffer:
                             self._repair_and_queue(self.frame_buffer.pop(0)['data'])
 
-                        while self.presentation_queue:
-                            self._emit_single_frame(self.presentation_queue.popleft())
-                            self._precise_wait(self.target_frame_time)  # Use hybrid wait instead of sleep
+                        shown = shown and self._let_the_presenter_finish()
 
                     except Exception as e:
                         logger.error(f"[MVC-THREAD] Error during final flush: {e}")
-                    finally:
-                        # V7c FIX: Don't emit decodingFinished here - set flag for later
-                        # This prevents GUI cleanup racing with our own cleanup
-                        self._eos_reached = True
-                    # break OUTSIDE the finally: same control flow (the except above
-                    # already handles every Exception), but a break inside finally
-                    # would swallow KeyboardInterrupt/SystemExit (Py3.14 warns).
+                    if not shown:
+                        continue    # a seek during the last seconds: back into the film
+                    # V7c FIX: Don't emit decodingFinished here - set flag for later
+                    # This prevents GUI cleanup racing with our own cleanup
+                    self._eos_reached = True
                     break
 
                 # 3. Aggressive Keyframe Draining
@@ -4881,7 +4927,17 @@ class MVCDecoderThread(QThread):
             # Read by the player's frame slot: how far behind this emission the
             # frame it is handling is (a plain float, written before the emit).
             self.last_emitted_pts_ms = pts_ms
+            self.synth3d_offer = None
+            lead = getattr(self, 'synth3d_lead_frames', 0)
+            if lead and self._lookahead_enabled and self.presentation_queue:
+                try:
+                    future = self.presentation_queue[min(lead, len(self.presentation_queue)) - 1]
+                    self.synth3d_offer = (left_planes[0], pts_ms, future['left'],
+                                          float(future['timestamp']) * 1000.0)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    pass  # seek, incomplete pair or queue flush
             self.frameYUVTimedReady.emit(left_planes, right_planes, pts_ms)
+            self._last_emit_ts = time.monotonic()
 
             # Legacy signal for backward compatibility (not used in V7b)
             if not self._display_widget:
@@ -5067,6 +5123,7 @@ class MVCDecoderThread(QThread):
         this frame's base POC, so the two views show the SAME instant. The reorder buffer
         depth absorbs the ~1-frame delay before the matching dependent is decoded. Falls back
         to the frame's own dependent when the match isn't pooled (e.g. startup / genuine gap)."""
+        self._last_decoded_ts = time.monotonic()
         try:
             bp = data.get('base_poc')
             if bp is not None:
@@ -5536,6 +5593,28 @@ class MVCDecoderThread(QThread):
         except (OSError, Exception):
             pass  # Ignore any exceptions during sleep
 
+    def _let_the_presenter_finish(self, down_to=0):
+        """End of the stream: wait until the presenter has shown all the pictures
+        in the queue but `down_to`. False when a seek came meanwhile.
+
+        The decode thread used to empty the queue itself, one picture every 5 ms
+        beside the presenter: the last 2.7 s of a film went by in half a second.
+        A presenter that shows nothing for a second is no longer waited for.
+        """
+        left, since = len(self.presentation_queue), time.monotonic()
+        while left > down_to and not self._stop_requested and not self._cleanup_in_progress:
+            if self._seek_requested or self._seek_in_progress:
+                return False
+            if not self._presenter_active:
+                self._process_presentation_queue()
+            time.sleep(0.005)
+            now = len(self.presentation_queue)
+            if now != left or self._is_paused:
+                left, since = now, time.monotonic()
+            elif time.monotonic() - since > 1.0:
+                break
+        return True
+
     def _ensure_presenter(self):
         """V54: start the dedicated presenter thread once (idempotent). Decouples
         presentation pacing from decode so an I-frame decode spike can't freeze video."""
@@ -5783,8 +5862,9 @@ class MVCDecoderThread(QThread):
                 audio_smooth = self._get_audio_clock()
                 # V58: shift the audio reference back by the output-latency offset, so the
                 # presenter shows the frame matching the HEARD audio (not MPV's fed position).
-                if audio_smooth is not None and self._av_sync_offset_s:
-                    audio_smooth -= self._av_sync_offset_s
+                av_offset_s = self._av_sync_offset_s - self._output_lead_s
+                if audio_smooth is not None and av_offset_s:
+                    audio_smooth -= av_offset_s
 
                 # V43 STARTUP GRACE: Skip V12 sync for the first 30 frames (~1.25s at 24fps)
                 # This ensures initial visual feedback appears quickly without being
@@ -5793,6 +5873,8 @@ class MVCDecoderThread(QThread):
                 v12_active = (audio_smooth is not None and audio_smooth > 0.1
                               and v12_frames_emitted >= 30)
 
+                if not v12_active:
+                    self._sync_sample = None
                 if v12_active:
                     # Get frame timestamp
                     frame_ts = frame.get('timestamp', 0.0)
@@ -5800,6 +5882,16 @@ class MVCDecoderThread(QThread):
                         frame_ts = self.base_timestamp + (self.frame_count * self.target_frame_time)
 
                     diff = frame_ts - audio_smooth
+                    # Preserve the two clocks independently. The rolling
+                    # percentiles cannot say which one just jumped (issue #3).
+                    previous = getattr(self, '_sync_sample', None)
+                    self._sync_sample = (frame_ts, audio_smooth)
+                    if previous and abs(diff - (previous[0] - previous[1])) > 5.0:
+                        logger.warning(
+                            "[MVC-SYNC] Clock discontinuity: video %.3f -> %.3fs, "
+                            "audio %.3f -> %.3fs (mpv raw %.3fs), multi_segment=%s",
+                            previous[0], frame_ts, previous[1], audio_smooth,
+                            self._external_audio_clock, bool(self._feature_segments))
 
                     # V59 STALE-AUDIO FREE-RUN: after a seek, mpv's audio clock can
                     # stay frozen for a while (seek+restart latency). The old behavior
@@ -5899,6 +5991,8 @@ class MVCDecoderThread(QThread):
                             dropped += 1
                         if velvet_probe.ENABLED:
                             velvet_probe.on_bulkdrop(dropped)
+                        self._last_sync_drop_ts = time.monotonic()
+                        self._sync_drops = getattr(self, '_sync_drops', 0) + dropped
                         if self._v12_drift_log_counter % 10 == 0:
                             logger.debug(f"[V12-SYNC] Video Late ({diff*1000:.1f}ms). Bulk-dropped {dropped} frame(s).")
                         # V55 SMOOTH CATCH-UP: the old code `return`ed here, emitting NOTHING

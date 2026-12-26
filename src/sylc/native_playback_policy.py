@@ -97,8 +97,24 @@ def _edge264_startup_timeout_ms(video_info):
     info = video_info if isinstance(video_info, dict) else {}
     return 25000 if info.get('is_3d') else 12000
 
+# An optical drive shared between the decoder and mpv has been measured at 1.3 MB/s:
+# 42 s to open a disc. Past this, the source is given up even if it is still opening.
+_SOURCE_OPENING_LIMIT_S = 120.0
+
+def _startup_wait_ms(now, armed_at, opened_at, timeout_ms):
+    """How much longer to wait for the first decoded picture, 0 to give up.
+
+    The deadline judges the decoder, so it runs from the moment the source is open:
+    a disc still being read is slow, not undecodable. (2026-12-08: a disc that took
+    39 s to open was dropped to 2D at the moment it became ready.)
+    """
+    if opened_at is None:
+        return 5000 if now - armed_at < _SOURCE_OPENING_LIMIT_S else 0
+    return max(0, int(round(timeout_ms - (now - opened_at) * 1000.0)))
+
 def _select_stereo_presentation_targets(embedded, framepacking_window, active,
-                                        eye_windows=None):
+                                        eye_windows=None, shutter_window=None,
+                                        preview_covered=False):
     """Return ``[(widget, vsync), ...]`` for one decoded stereo frame.
 
     With `eye_windows` set (Dual Projector), the two eye outputs REPLACE the
@@ -108,6 +124,10 @@ def _select_stereo_presentation_targets(embedded, framepacking_window, active,
     because two vsync-blocking swapchains on two projectors can halve the
     decoder cadence -- the same hazard the framepack/preview pair already
     documents.
+
+    `shutter_window` (shutter glasses on a fast screen) likewise replaces them: its
+    surface waits for nothing, the glasses' beat is the timing authority. The
+    main-window preview is left out while that output covers it (`preview_covered`).
     """
     selected = []
     seen = set()
@@ -123,6 +143,12 @@ def _select_stereo_presentation_targets(embedded, framepacking_window, active,
             return
         seen.add(id(widget))
         selected.append((widget, bool(vsync)))
+
+    if shutter_window is not None:
+        _add(getattr(shutter_window, 'display_widget', None), False)
+        if not preview_covered and _visible(embedded):
+            _add(embedded, False)
+        return selected
 
     eye_widgets = []
     for window in (eye_windows or ()):
@@ -233,6 +259,7 @@ def _framepack_present_async(conversion_active, renderer_shared=False,
 __all__ = [
     '_EDGE264_WORKER_SATURATION', '_physical_core_count',
     '_recommended_edge264_threads', '_edge264_startup_timeout_ms',
+    '_startup_wait_ms',
     '_select_stereo_presentation_targets', '_framepack_present_vsync',
     '_framepack_present_async',
 ]

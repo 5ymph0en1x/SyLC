@@ -25,13 +25,16 @@ from PySide6.QtWidgets import QWidget
 from PySide6.QtCore import Qt, Signal
 
 from sylc import picture_format
+from sylc.synth3d_delivery import LeadCache
 
 logger = logging.getLogger("SyLC.NativeWidget")
 
 # 'glasses' deliberately shares SBS's value: it IS the side-by-side arrangement.
 # The distinct key exists so the window can choose a 3840x1080 geometry for it
 # (see Framepacking3DWindow.apply_output_geometry), not so the shader differs.
-_MODE = {'2d': 0, 'framepack': 1, 'sbs': 2, 'tab': 3, 'glasses': 2}
+_MODE = {'2d': 0, 'framepack': 1, 'sbs': 2, 'tab': 3, 'glasses': 2,
+         # one eye over the whole surface, drawn twice (sylc.shutter_output)
+         'shutter': 4}
 
 
 # All native presentation surfaces see the same immutable decoded arrays on
@@ -120,6 +123,9 @@ def _pct(sorted_vals, q):
     return sorted_vals[idx]
 
 
+_DISPLAY_SAID = {}      # what the journal was last told of each display
+
+
 def query_display_hdr(hwnd=None):
     """(Windows HDR on, SDR white level in scRGB units) of the monitor that
     holds `hwnd` -- the primary display when there is no window yet.
@@ -200,8 +206,10 @@ def query_display_hdr(hwnd=None):
                    and hdr_from_advanced_color(colour.value))
         level = (white.level / 1000.0
                  if user32.DisplayConfigGetDeviceInfo(byref(white)) == 0 and white.level else 1.0)
-        logger.info(f"[NATIVE-WIDGET] display {wanted or '(first path)'}: HDR "
-                    f"{'on' if enabled else 'off'}, SDR white x{level:.2f}")
+        if _DISPLAY_SAID.get(wanted) != (enabled, level):      # asked every two seconds by some
+            _DISPLAY_SAID[wanted] = (enabled, level)
+            logger.info(f"[NATIVE-WIDGET] display {wanted or '(first path)'}: HDR "
+                        f"{'on' if enabled else 'off'}, SDR white x{level:.2f}")
         return enabled, level
     except Exception as e:
         logger.debug(f"[NATIVE-WIDGET] display HDR query failed: {e}")
@@ -510,6 +518,7 @@ class NativeFramepackWidget(QWidget):
         # in one-eye coordinates and duplicated by the native shader for every
         # packed stereo layout, while subtitles retain their own depth/texture.
         self._hud = None               # (rgba, rect, disparity, opacity) or None
+        self._hud_preview = None       # (x, y, HdrPreview) in HUD pixels
         self._hud_dirty = False
         self._hud_state_dirty = False
         self._have_hud_api = True
@@ -563,6 +572,8 @@ class NativeFramepackWidget(QWidget):
         # writes it beside present_vsync immediately before this slot. It is
         # forwarded independently from GUI arrival/compute time.
         self.video_time_ms = -1.0
+        self.synth3d_delivery = None
+        self._lead_cache = LeadCache()
         self._have_video_time = True
 
         # 2D->3D AI synthesis (spec 2026-07-28): pushed to the renderer on change only.
@@ -586,6 +597,8 @@ class NativeFramepackWidget(QWidget):
         self.synth3d_crop_bottom = 0.0
         self.synth3d_auto_convergence = False
         self.synth3d_temporal_fill = False
+        self.synth3d_volume = self.synth3d_window = False
+        self._fast_layers = os.environ.get("SYLC_SYNTH3D_FAST_LAYERS", "1") != "0"
         # Stereo Lab is an additive final pass above the immutable v5.2.1c
         # planes. SYLC_STEREO_LAB=0 remains the exact raw-pair rollback.
         self.synth3d_stereo_lab = True
@@ -795,6 +808,18 @@ class NativeFramepackWidget(QWidget):
             except Exception as exc:
                 self._invalidate_renderer("resize exception", exc)
 
+    # --- what another kind of output does its own way (sylc.shutter_output) ---
+    def _open_chain(self, renderer, width, height):
+        """Give the new renderer its window; False when it cannot have it."""
+        return renderer.initialize(int(self.winId()), width, height, self._hdr)
+
+    def _wants_hdr(self, display_hdr, source_hdr):
+        """The HDR swap chain for this source on this display?"""
+        return hdr_output(display_hdr, source_hdr)
+
+    def _before_present(self):
+        """A delivered picture is uploaded and about to be presented."""
+
     # --- native renderer lifecycle -------------------------------------------
     def _forget_renderer_caches(self):
         """A new renderer instance has received nothing yet: everything pushed on
@@ -884,7 +909,7 @@ class NativeFramepackWidget(QWidget):
             self._display_hdr, self._sdr_white = query_display_hdr(int(self.winId()))
             self._sdr_white_level = self._sdr_white
             self._display_peak = query_display_peak(int(self.winId())) if self._display_hdr else 0.0
-            self._set_output_hdr(hdr_output(self._display_hdr, self._source_hdr))
+            self._set_output_hdr(self._wants_hdr(self._display_hdr, self._source_hdr))
             # always: a selector copied from another widget (an eye window seeded
             # from the preview) may have been chosen for the other chain
             self.transfer_sel = _retarget_transfer(int(self.transfer_sel), self._hdr)
@@ -897,7 +922,7 @@ class NativeFramepackWidget(QWidget):
             r = m.NativeRenderer()
             sz = self.size()
             pw, ph = self._phys(sz.width(), sz.height())
-            if not r.initialize(int(self.winId()), pw, ph, self._hdr):
+            if not self._open_chain(r, pw, ph):
                 return self._invalidate_renderer("initialize", renderer=r)
             logger.info(f"[NATIVE-WIDGET] {r.backend_info()} | hdr={self._hdr} gamma={self._gamma} sdr_white={self._sdr_white}")
             self._r = r
@@ -988,7 +1013,9 @@ class NativeFramepackWidget(QWidget):
         matte = self._synth3d_human_matte
         matte_key = self._synth3d_human_matte_key
         passthrough = (False, yl, ul, vl, pts, matte, matte_key, None)
-        active = (self._lookahead_requested and self.synth3d_enabled and
+        # No future colour is consumed by the depth-only view.
+        active = (not getattr(self, 'synth3d_depth_view', False) and
+                  self._lookahead_requested and self.synth3d_enabled and
                   self._have_synth3d and self._lookahead_native_supported)
         if not active:
             if self._lookahead_held is not None or self._lookahead_native_armed:
@@ -1205,6 +1232,15 @@ class NativeFramepackWidget(QWidget):
                 logger.warning("[NATIVE-WIDGET] set_synth3d unavailable "
                                "(old .pyd); 2D->3D synthesis disabled")
             if self._have_synth3d:
+                relief = (bool(getattr(self, 'synth3d_volume', False)),
+                          bool(getattr(self, 'synth3d_window', False)),
+                          getattr(self, '_fast_layers', True))
+                if (self.synth3d_enabled and
+                        getattr(self, '_relief_sent', None) != (self._r, relief)):
+                    setter = getattr(self._r, 'synth3d_set_relief', None)
+                    if setter is not None:
+                        setter(*relief)
+                    self._relief_sent = self._r, relief
                 state = (bool(self.synth3d_enabled), float(self.synth3d_strength),
                          float(self.synth3d_convergence), bool(self.synth3d_depth_view),
                          bool(self.synth3d_diagnostics),
@@ -1497,7 +1533,18 @@ class NativeFramepackWidget(QWidget):
             # 10-bit frames (logged once) instead of crashing; 8-bit is unaffected.
             is16 = (yl is not None and getattr(yl, 'dtype', None) == np.uint16)
             _t_up0 = time.perf_counter() if self._diag else 0.0
-            if is16:
+            delivery = getattr(self, 'synth3d_delivery', None)
+            self.synth3d_delivery = None
+            cache = getattr(self, '_lead_cache', None)
+            mono = ((yr is None and ur is None and vr is None)
+                    or (yr is yl and ur is ul and vr is vl))
+            reused = (delivery and self.synth3d_enabled and self._have_video_time
+                      and mono and cache and display_time_ms >= 0.0
+                      and cache.reuse(self._r, (yl, ul, vl), display_time_ms,
+                                      float(self.plane_scale) if is16 else 1.0))
+            if reused:
+                uploaded = True
+            elif is16:
                 if not self._have_yuv16:
                     return False
                 try:
@@ -1515,9 +1562,21 @@ class NativeFramepackWidget(QWidget):
             if not uploaded:
                 return self._invalidate_renderer(
                     "16-bit YUV upload" if is16 else "YUV upload")
+            if (delivery and self.synth3d_enabled and self._have_video_time
+                    and display_time_ms >= 0.0
+                    and hasattr(self._r, 'synth3d_lead')):
+                batch, lead = delivery
+                if batch and display_time_ms == self.video_time_ms:
+                    self._r.synth3d_batch(batch)
+                if lead is not None:
+                    if mono and cache:
+                        cache.offer(self._r, *lead)
+                    else:
+                        self._r.synth3d_lead(*lead[0], lead[1])
             if self._diag:
                 _t_up1 = time.perf_counter()
                 self._diag_upload.append((_t_up1 - _t_up0) * 1000.0)
+            self._before_present()
             interval = 1 if self.present_vsync else 0
             handed_over = bool(
                 self.present_async and self._present_interval_supported
@@ -1712,7 +1771,16 @@ class NativeFramepackWidget(QWidget):
                                           disparity, opacity)
                 self._hud_state_dirty = False
             if self._hud is not None and self._hud_dirty:
-                if not self._r.set_hud_rgba(self._hud[0]):
+                preview = self._hud_preview
+                upload = getattr(self._r, 'set_hud_with_preview', None)
+                if (preview and upload and self.transfer_sel in (1, 2, 3, 4)
+                        and self.yuv_matrix_sel == preview[2].matrix
+                        and self.transfer_sel in (preview[2].transfer, preview[2].transfer + 1)):
+                    x, y, frame = preview
+                    ok = upload(self._hud[0], x, y, *frame.planes)
+                else:
+                    ok = self._r.set_hud_rgba(self._hud[0])
+                if not ok:
                     return False
                 self._hud_dirty = False
             return True
@@ -1728,7 +1796,8 @@ class NativeFramepackWidget(QWidget):
             logger.warning(f"[NATIVE-WIDGET] stereo HUD push failed: {exc}")
             return False
 
-    def set_hud(self, rgba_array, x, y, w, h, disparity=0.003, opacity=1.0):
+    def set_hud(self, rgba_array, x, y, w, h, disparity=0.003, opacity=1.0,
+                preview=None):
         """Stage an HxWx4 HUD in normalized one-eye video coordinates."""
         try:
             rect = (float(x), float(y), float(w), float(h))
@@ -1742,17 +1811,20 @@ class NativeFramepackWidget(QWidget):
                 raise ValueError("HUD texture must have shape HxWx4")
             self._hud = (owned_rgba, rect,
                          float(disparity), max(0.0, min(1.0, float(opacity))))
+            self._hud_preview = preview
             self._hud_dirty = True
             self._hud_state_dirty = True
         except Exception as exc:
             logger.warning(f"[NATIVE-WIDGET] set_hud failed: {exc}")
             self._hud = None
+            self._hud_preview = None
             self._hud_state_dirty = True
 
     def clear_hud(self):
         if self._hud is None and not self._hud_state_dirty:
             return
         self._hud = None
+        self._hud_preview = None
         self._hud_dirty = False
         self._hud_state_dirty = True
 
@@ -2101,7 +2173,7 @@ class NativeFramepackWidget(QWidget):
         (_rebuild_if_chain_changed). Call it before choosing the source's
         transfer selector from _hdr."""
         self._source_hdr = bool(source_hdr)
-        hdr = hdr_output(self._display_hdr, self._source_hdr)
+        hdr = self._wants_hdr(self._display_hdr, self._source_hdr)
         self.transfer_sel = _retarget_transfer(int(getattr(self, 'transfer_sel', 0)), hdr)
         if hdr != self._hdr:
             logger.info(f"[NATIVE-WIDGET] swap chain -> {'HDR' if hdr else 'SDR'} "

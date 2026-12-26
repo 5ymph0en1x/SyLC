@@ -56,14 +56,16 @@ public:
     // Get all subtitle tracks in the file
     std::vector<SubtitleTrackInfo> getSubtitleTracks() const;
 
-    // Enable streaming for a specific subtitle track (0 = disable)
+    // Enable streaming for a specific subtitle track (0 = disable). Callable from any
+    // thread, also while open() or a read is running: the choice is noted, then taken by
+    // the thread that reads (applySubtitleChoice).
     void setActiveSubtitleTrack(uint32_t trackNumber);
 
     // Get currently active subtitle track (0 = none)
     uint32_t getActiveSubtitleTrack() const;
 
     // Check if subtitle data is available in the queue
-    bool hasSubtitleData() const;
+    bool hasSubtitleData();
 
     // Read next subtitle block (non-blocking, returns false if queue empty)
     bool readNextSubtitleBlock(SubtitleBlock& block);

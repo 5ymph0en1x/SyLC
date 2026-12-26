@@ -27,8 +27,8 @@ ROOT_FILES = [
     # REFACTORING_PLAN.md: they are the maintainers' working notes, the
     # repository has never carried them, and listing them here made the tool
     # copy them into the publication tree from the source checkout and fail
-    # ("MISSING") when run from a published one. What users read about a
-    # release is the text of its GitHub Release.
+    # when run from a published one. Only public notes under docs/releases/
+    # belong to the distribution. They are listed in EXTRA_FILES.
     "README.md", "BUILD.md", "LICENSE", "NOTICE-THIRD-PARTY.md",
 ]
 
@@ -75,11 +75,31 @@ TREES = [
 ]
 
 EXTRA_FILES = ["models/MANIFEST.json", "models/MATTE_MANIFEST.json",
+               "models/face/face_detection_short_range.onnx",
+               "models/face/face_mesh_Nx3x192x192.onnx",
+               "models/face/LICENSE.txt",
+               "models/face/NOTICE.txt",
                "tools_dev/gen_matte_manifest.py",
                "docs/Z2A_VALIDATION.md",
                "docs/PROJECT_LAYOUT.md",
+               "docs/SYNTH3D_DELIVERY.md",
+               "docs/releases/v5.6.0.md",
+               "docs/releases/v5.7.0.md",
+               "docs/validation/Synth3D_cuts_5.6.0.csv",
+               "docs/validation/SyLC_5.6.0_RTX4090.md",
+               "docs/validation/SyLC_5.6.0_cuts.csv",
+               "docs/validation/SyLC_5.6.0_depth.csv",
+               "docs/validation/SyLC_5.6.0_eyes.csv",
+               "docs/validation/SyLC_5.6.0_engines.csv",
+               "tools_dev/probe_synth3d_delivery.py",
+               "tools_dev/probe_synth3d_films.py",
+               "tools_dev/probe_synth3d_cuts.py",
+               "tools_dev/eval_mvc_reference.py",
+               "tools_dev/shutter_probe.py",
                "tools_dev/make_github_release.py",
                "tools_dev/analyze.py", "tools_dev/build_add_icon.py",
+               # setup_tensorrt.py launches this helper in a separate process.
+               "tests/synth3d/_trt_engine_probe.py",
                "tools_dev/setup_tensorrt.py", "tools_dev/da3_to_onnx.py",
                "tools_dev/fetch_da3_model.py", "tools_dev/gen_model_manifest.py",
                "tools_dev/hf_repo_docs/README.md",
@@ -88,6 +108,7 @@ EXTRA_FILES = ["models/MANIFEST.json", "models/MATTE_MANIFEST.json",
 
 # Matched against the path relative to ROOT, with forward slashes.
 EXCLUDE = [
+    "assets/illu2.png",  # Retired artwork still present in older workspaces.
     "*/__pycache__/*", "*.pyc", "*.pyo",
     "*/.git/*", "*/.git", "*/.gradle/*",
     # Local to one developer's machine, and in one case secret: the APK signing
@@ -98,8 +119,7 @@ EXCLUDE = [
     "*.keystore", "*.jks", "*.lineage", "*/keystore.properties",
     "*/local.properties", "*/.idea/*",
     # A note kept beside the signing files, and the Kotlin daemon's own state.
-    # The first one was published once (2026-12-05) because nothing named it:
-    # _holds_signing_secret() below now refuses such a file whatever its name.
+    # _holds_signing_secret() below refuses such a file whatever its name.
     "*/mdp.txt", "*/.kotlin/*",
     # Gradle build OUTPUT, not the cache: 656 MB across 3008 files, and one of
     # them (app/build/outputs/apk/debug/app-debug.apk, 104 MB) is over GitHub's
@@ -158,6 +178,34 @@ def _holds_signing_secret(src):
     with open(src, "rb") as handle:
         data = handle.read()
     return any(secret in data for secret in secrets)
+
+
+def _is_leap_program(src):
+    """True for a program of the Leap Motion's USB chip (shutter glasses output).
+
+    Some of its images are linked with the chip maker's libraries, not ours to pass on:
+    the player looks for it in the viewer's own folder and never carries it. Known by its
+    name, or by the way such an image begins ("CY", a control byte, then 0xB0).
+    """
+    name = os.path.basename(src).lower()
+    if name == "emitter.img" or "leap_emitter" in name or name == "leap_slot0.img":
+        return True
+    with open(src, "rb") as handle:
+        head = handle.read(4)
+    return len(head) == 4 and head[:2] == b"CY" and head[3] == 0xB0
+
+
+def check_folder(folder):
+    """Look through a packaged folder; 1 when it holds what must not be given away."""
+    found = []
+    for dirpath, _dirs, filenames in os.walk(folder):
+        for filename in filenames:
+            src = os.path.join(dirpath, filename)
+            if _is_leap_program(src) or _holds_signing_secret(src):
+                found.append(os.path.relpath(src, folder))
+    for name in found:
+        print(f"MUST NOT BE GIVEN AWAY: {name}")
+    return 1 if found else 0
 
 
 def _copy(src, dst, dry):
@@ -229,7 +277,12 @@ def main():
         help=("include required >100 MB media DLLs, all manifest ONNX graphs, "
               "the installed human matte (matanyone2/) when there is one and "
               "the local TensorRT runtime"))
+    parser.add_argument(
+        "--check", metavar="FOLDER",
+        help="only look through a packaged folder for what must not be given away")
     args = parser.parse_args()
+    if args.check:
+        return check_folder(args.check)
 
     dest_root = os.path.join(ROOT, args.dest)
     total, count, missing, secret = 0, 0, [], []
@@ -244,7 +297,7 @@ def main():
             if name not in ROOT_FILES_OPTIONAL:
                 missing.append(name)
             continue
-        if _holds_signing_secret(src):
+        if _holds_signing_secret(src) or _is_leap_program(src):
             secret.append(name)
             continue
         total += _copy(src, os.path.join(dest_root, name), args.dry_run)
@@ -269,7 +322,7 @@ def main():
                 relative = os.path.relpath(src, ROOT)
                 if _excluded(relative):
                     continue
-                if _holds_signing_secret(src):
+                if _holds_signing_secret(src) or _is_leap_program(src):
                     secret.append(relative)
                     continue
                 total += _copy(src, os.path.join(dest_root, relative),
@@ -295,8 +348,8 @@ def main():
         for name in missing:
             print(f"  {name}")
     if secret:
-        print("HOLDS A SIGNING PASSWORD -- NOT COPIED, and it must not be "
-              "published under any name:")
+        print("HOLDS A SIGNING PASSWORD OR THE LEAP MOTION'S PROGRAM -- NOT COPIED, "
+              "and it must not be published under any name:")
         for name in secret:
             print(f"  {name}")
     if over:

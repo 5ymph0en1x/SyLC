@@ -469,6 +469,10 @@ bool DepthEngine::infer(const float* chw, float* out, std::string& err,
 const char* DepthEngine::provider() const { return impl_->provider.c_str(); }
 int DepthEngine::input_views() const { return impl_->input_views; }
 
+const OrtApi* DepthEngine::ort_api() const { return impl_->api; }
+OrtEnv* DepthEngine::ort_env() const { return impl_->env; }
+OrtMemoryInfo* DepthEngine::ort_memory() const { return impl_->mem; }
+
 void DepthEngine::shutdown() {
     Impl* d = impl_;
     if (!d) return;

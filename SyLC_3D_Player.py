@@ -754,11 +754,15 @@ from sylc.player_widgets import IconButton, InfoOverlay, LoadingOverlay, Preview
 from sylc.mvhevc_export_dialog import MVHEVCExportDialog
 from sylc.player_memory_mixin import PlayerMemoryMixin
 from sylc.subtitle_track_mixin import SubtitleTrackMixin, configure_subtitle_support
+from sylc.external_subtitles import ExternalSubtitleMixin
 from sylc.audio_passthrough_mixin import AudioPassthroughMixin
 from sylc.picture_format_mixin import PictureFormatMixin
 from sylc.cast_mixin import CastMixin
 from sylc.archive_export_mixin import ArchiveExportMixin
+from sylc import i18n
+from sylc.i18n import tr
 from sylc.range_bar_mixin import RangeBarMixin
+from sylc.shutter_mixin import ShutterMixin
 from sylc.window_presentation_mixin import WindowPresentationMixin
 from sylc.synth3d_coordination_mixin import (
     Synth3DCoordinationMixin, configure_synth3d_support,
@@ -796,9 +800,10 @@ configure_media_loading_support(
 
 
 class PlayerWindow(
-        WindowPresentationMixin, Synth3DCoordinationMixin, NativeDecoderMixin,
+        WindowPresentationMixin, Synth3DCoordinationMixin, ShutterMixin, NativeDecoderMixin,
         MediaSessionMixin, PlaybackTimelineMixin, MediaLoadingMixin, CastMixin,
-        ArchiveExportMixin, RangeBarMixin, SubtitleTrackMixin, AudioPassthroughMixin,
+        ArchiveExportMixin, RangeBarMixin, ExternalSubtitleMixin, SubtitleTrackMixin,
+        AudioPassthroughMixin,
         PictureFormatMixin, PlayerMemoryMixin, QMainWindow):
     """Main window."""
 
@@ -818,6 +823,8 @@ class PlayerWindow(
     # Authored 3D depth of the active text track (disparity, measured pairs) —
     # emitted from the background analysis thread, handled on the main thread.
     text_sub_depth_ready = Signal(object)
+    # A subtitle file given to mpv was read, or refused (mpv's event thread).
+    external_subtitle_added = Signal(object)
     # python-mpv invokes observers from its event thread.  These signals are the
     # only bridge to Qt/UI work; their payload also pins the owning mpv core and
     # media session so an event queued by the previous title cannot affect the next.
@@ -902,7 +909,7 @@ class PlayerWindow(
         self.stereo_hud = StereoHudController(self, self.controls_overlay)
 
         print("[STARTUP] Controls overlay created")
-        self.info_overlay = InfoOverlay("Click here or drop a file", self)
+        self.info_overlay = InfoOverlay(tr("Click here or drop a file"), self)
         print("[STARTUP] Info overlay created")
         self.loading_overlay = LoadingOverlay(self)
         print("[STARTUP] Loading overlay created")
@@ -991,6 +998,7 @@ class PlayerWindow(
         # Picture format for anamorphic lenses (a plain picture unless set).
         self._init_picture_format()
         self._init_hdr_brightness()
+        self._init_interface_language()
 
         # 2D->3D AI synthesis (real-time depth-based stereo synthesis on the
         # native decode path): state + persisted strength/convergence.
@@ -1004,6 +1012,8 @@ class PlayerWindow(
             self._synth3d_strength, self._synth3d_convergence = 1.5, 0.5
         self._synth3d_auto_convergence = bool(
             self._app_settings.get('synth3d_auto_convergence', False))
+        self._synth3d_volume = bool(self._app_settings.get('synth3d_volume', False))
+        self._synth3d_window = bool(self._app_settings.get('synth3d_window', False))
         self._synth3d_temporal_fill = bool(
             self._app_settings.get('synth3d_temporal_fill', False))
         # Physical geometry is loaded before any synthesis surface exists. The
@@ -1284,11 +1294,10 @@ class PlayerWindow(
             # retain priority, while an ordinary installation uses `profile`.
             self._reload_synth3d_comfort_profile()
             self._push_synth3d_to_widgets()
-            state = "enabled" if profile.enabled else "disabled"
+            state = tr("enabled") if profile.enabled else tr("disabled")
             geometry = profile.envelope.geometry
             self.show_3d_notification(
-                f"Stereo Lab calibrated: {geometry.screen_width_m:.2f} m at "
-                f"{geometry.viewing_distance_m:.2f} m · comfort {state}",
+                tr("Stereo Lab calibrated: {screen_width_m:.2f} m at {viewing_distance_m:.2f} m · comfort {state}", screen_width_m=geometry.screen_width_m, viewing_distance_m=geometry.viewing_distance_m, state=state),
                 success=True)
         finally:
             self._stereo_calibration_open = False
@@ -1311,8 +1320,8 @@ class PlayerWindow(
             settings.setValue("synth3d/models_prompted", True)
             settings.sync()
             self.show_3d_notification(
-                "2D→3D AI: depth models not installed — see “Depth models” "
-                "at the top of the 2D→3D menu")
+                tr("2D→3D AI: depth models not installed — see “Depth models” "
+                "at the top of the 2D→3D menu"))
         except Exception:
             logger.warning("[2D3D] first-launch model prompt failed",
                            exc_info=True)
@@ -1356,6 +1365,7 @@ class PlayerWindow(
         self.controls_overlay.picture_format_selected.connect(self.set_picture_format)
         self.controls_overlay.picture_lens_selected.connect(self.set_picture_lens)
         self.controls_overlay.hdr_brightness_selected.connect(self.set_hdr_brightness)
+        self.controls_overlay.language_selected.connect(self.set_interface_language)
         self.controls_overlay.picture_scale_preview.connect(self.preview_picture_scale)
         self.controls_overlay.picture_scale_changed.connect(self.set_picture_scale)
 
@@ -1389,8 +1399,13 @@ class PlayerWindow(
         self.controls_overlay.cast_requested.connect(self._on_cast_requested)
         self.controls_overlay.mode_3d_toggled.connect(self.toggle_3d_mode)
         self.controls_overlay.stereo_mode_changed.connect(self.change_stereo_mode)
+        self.controls_overlay.glasses_calibration_requested.connect(self.start_glasses_calibration)
+        self.controls_overlay.glasses_bright_requested.connect(self.set_glasses_bright)
+        self.controls_overlay.glasses_calm_requested.connect(self.set_glasses_calm)
         self.controls_overlay.audio_track_changed.connect(self.change_audio_track)
         self.controls_overlay.subtitle_track_changed.connect(self.change_subtitle_track)
+        self.controls_overlay.external_subtitle_requested.connect(self.open_subtitle_dialog)
+        self.external_subtitle_added.connect(self._on_external_subtitle_added)
         # Per-file memory: an explicit eye-order pick is per-title by design
         # (the load path resets it) — remember it for this title's replays.
         try:
@@ -1423,6 +1438,7 @@ class PlayerWindow(
         self.controls_overlay.synth3d_convergence_changed.connect(self.set_synth3d_convergence)
         self.controls_overlay.synth3d_auto_convergence_toggled.connect(
             self.set_synth3d_auto_convergence)
+        self.controls_overlay.synth3d_relief_changed.connect(self.set_synth3d_relief)
         self.controls_overlay.synth3d_temporal_fill_toggled.connect(
             self.set_synth3d_temporal_fill)
         self.controls_overlay.synth3d_menu.aboutToShow.connect(self._update_synth3d_menu_state)
@@ -1499,7 +1515,7 @@ class PlayerWindow(
                 btn.blockSignals(False)
             except Exception:
                 pass
-            self.show_3d_notification("2D video — 3D mode unavailable", success=False)
+            self.show_3d_notification(tr("2D video — 3D mode unavailable"), success=False)
             return
         self.is_3d_enabled = enabled
         # Per-file memory: 3D auto-enables for 3D content, so the meaningful
@@ -1523,23 +1539,23 @@ class PlayerWindow(
         if self.has_media:
             self.configure_3d_output(enabled, self.current_stereo_mode)
             if self.video_3d_info and self.video_3d_info['is_3d']:
-                mode_names = {'mvc': 'MultiView', 'sbs': 'Side-by-Side', 'tab': 'Top-Bottom'}
+                mode_names = {'mvc': tr('MultiView'), 'sbs': tr('Side-by-Side'), 'tab': tr('Top-Bottom')}
                 stereo_mode = self.video_3d_info['stereo_mode']
                 if enabled:
                     self.show_3d_notification(
-                        f"3D File: {mode_names.get(stereo_mode, stereo_mode.upper())} - 3D Playback Active",
+                        tr("3D File: {stereo_mode} - 3D Playback Active", stereo_mode=mode_names.get(stereo_mode, stereo_mode.upper())),
                         success=True, permanent=True
                     )
                 else:
                     self.show_3d_notification(
-                        f"3D File: {mode_names.get(stereo_mode, stereo_mode.upper())} - Downgraded to 2D",
+                        tr("3D File: {stereo_mode} - Downgraded to 2D", stereo_mode=mode_names.get(stereo_mode, stereo_mode.upper())),
                         success=False, permanent=True
                     )
             else:
                 if enabled:
-                    self.show_3d_notification("2D File - 3D Mode Enabled", success=True, permanent=True)
+                    self.show_3d_notification(tr("2D File - 3D Mode Enabled"), success=True, permanent=True)
                 else:
-                    self.show_3d_notification("2D File", success=True, permanent=True)
+                    self.show_3d_notification(tr("2D File"), success=True, permanent=True)
 
     def _display_widgets(self):
         """Every live display widget: the embedded preview, the framepack
@@ -1555,7 +1571,8 @@ class PlayerWindow(
         the same trap wearing a second face."""
         seen = set()
         windows = (getattr(self, 'framepacking_window', None),
-                   *(getattr(self, 'eye_windows', None) or ()))
+                   *(getattr(self, 'eye_windows', None) or ()),
+                   getattr(self, 'shutter_window', None))
         for widget in (getattr(self, 'mvc_embedded_widget', None),
                        *(getattr(w, 'display_widget', None) for w in windows)):
             if widget is None or id(widget) in seen:
@@ -1580,7 +1597,8 @@ class PlayerWindow(
                 return float(mi.width) / float(mi.height)
             except (TypeError, ZeroDivisionError):
                 pass
-        return 0.0
+        # A half-packed H.264 film: measured on its own picture.
+        return getattr(self, '_packed_half_aspect', None) or 0.0
 
     def _glasses_eye_aspect(self):
         """The per-eye display aspect Glasses doubles for its source_aspect
@@ -1604,7 +1622,7 @@ class PlayerWindow(
         16:9 remains only the LAST-RESORT interim value before any frame of
         the current source has arrived to seed the cache; the first frame
         corrects it."""
-        if getattr(self, '_hevc_half', False):
+        if getattr(self, '_hevc_half', False) or getattr(self, '_packed_half_aspect', None):
             return self._hevc_source_aspect_baseline()
         dims = getattr(self, '_glasses_eye_plane_dims', None)
         if dims:
@@ -1754,6 +1772,9 @@ class PlayerWindow(
         # presentation gives it back to the framepack/main-window paths.
         self._set_dual_projector_enabled(
             mode == 'dual' and self.has_media and self.is_3d_enabled)
+        close_shutter = getattr(self, '_set_shutter_enabled', None)
+        if mode != 'shutter' and close_shutter is not None:
+            close_shutter(False)
         
         _mvhevc = bool(getattr(getattr(self, 'hevc_media_info', None), 'multiview', False))
         if (getattr(self, '_hevc_mode_active', False)
@@ -1853,7 +1874,7 @@ class PlayerWindow(
         capable = self._effective_3d() and getattr(self, 'has_media', False)
         if capable:
             btn.setEnabled(True)
-            btn.setToolTip("Toggle 3D mode")
+            btn.setToolTip(tr("Toggle 3D mode"))
             # Keep the visual check in step with reality: a synth3d enable sets
             # is_3d_enabled programmatically, which never went through the
             # button's own toggle — sync it here (single authority).
@@ -1866,18 +1887,18 @@ class PlayerWindow(
             combo.blockSignals(True)
             combo.setEnabled(True)
             combo.blockSignals(False)
-            combo.setToolTip("Stereo presentation mode")
+            combo.setToolTip(tr("Stereo presentation mode"))
         else:
             if btn.isChecked():
                 btn.blockSignals(True)
                 btn.setChecked(False)
                 btn.blockSignals(False)
             btn.setEnabled(False)
-            btn.setToolTip("2D video — 3D unavailable")
+            btn.setToolTip(tr("2D video — 3D unavailable"))
             combo.blockSignals(True)
             combo.setEnabled(False)
             combo.blockSignals(False)
-            combo.setToolTip("2D video — stereo mode unavailable")
+            combo.setToolTip(tr("2D video — stereo mode unavailable"))
         # AI (2D->3D) button: same three-state cycle as the 3D button —
         # greyed when nothing can be synthesized, white letters when
         # available, blue background while the synthesis is running.
@@ -1903,20 +1924,20 @@ class PlayerWindow(
                     reason = self._synth3d_unsupported_reason()
                     if reason == 'runtime':
                         ai.setToolTip(
-                            "2D->3D AI unavailable - onnxruntime.dll is "
-                            "missing from this install")
+                            tr("2D->3D AI unavailable - onnxruntime.dll is "
+                            "missing from this install"))
                     elif reason == 'renderer':
                         ai.setToolTip(
-                            "2D->3D AI unavailable - the native renderer is "
-                            "not available in this build")
+                            tr("2D->3D AI unavailable - the native renderer is "
+                            "not available in this build"))
                     else:
                         ai.setToolTip(
-                            "2D->3D AI unavailable - open this menu and choose "
-                            "“Depth models” at the top to download them")
+                            tr("2D->3D AI unavailable - open this menu and choose "
+                            "“Depth models” at the top to download them"))
                 elif active:
-                    ai.setToolTip("2D->3D AI conversion - active")
+                    ai.setToolTip(tr("2D->3D AI conversion - active"))
                 else:
-                    ai.setToolTip("2D->3D AI conversion")
+                    ai.setToolTip(tr("2D->3D AI conversion"))
         except Exception:
             pass
 
@@ -2169,6 +2190,7 @@ class PlayerWindow(
         # freeze reads as "(ne répond pas)" ghosting and files a WER
         # AppHangTransient; hidden, the same teardown is imperceptible.
         self.hide()
+        self._set_shutter_enabled(False)
         _fp = getattr(self, 'framepacking_window', None)
         if _fp is not None:
             try:
@@ -2398,6 +2420,7 @@ if __name__ == "__main__":
 
     print("[MAIN] Creating QApplication...")
     app = QApplication(sys.argv)
+    i18n.prepare(app)               # before any widget: fonts and Qt's own buttons
     # App / taskbar icon. On Windows, set an explicit AppUserModelID so the taskbar uses
     # our window icon (and groups correctly) even when run from source; the built .exe also
     # carries the icon via Nuitka --windows-icon-from-ico.

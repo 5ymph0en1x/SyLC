@@ -69,6 +69,7 @@ void DepthStabilizer::reset() {
     last_confidence_ = 1.0f;
     last_cut_ = false;
     last_depth_cut_ = false;
+    pending_inversion_ = false;
     last_scene_cut_ = false;
     last_depth_residual_ = 0.0f;
     residual_baseline_ = 0.0f;
@@ -272,7 +273,7 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
                            const float* motion, float scene_change,
                            const float* confidence,
                            const float* surface_boundary,
-                           const float* fine_structure) {
+                           const float* fine_structure, bool continuing_source) {
     const size_t n = ema_.size();
     bool cut = false;
     // Video-time scale of this source observation relative to the calibration
@@ -557,6 +558,16 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
             }
         }
 
+        // With strong image continuity a scale outlier alone is not an edit.
+        // On a negative fit use the reprojected estimate for one observation,
+        // never the inverted prediction. A confirmed inversion, flat-to-detail
+        // transition, or an explicit scene boundary retains the hard reset.
+        const bool inverted = cut && a <= 0.f && !ema_flat;
+        const bool defer = cut && continuing_source && !ema_flat &&
+            last_scene_change_ < scene_cut_threshold &&
+            !(inverted && pending_inversion_);
+        pending_inversion_ = inverted && defer;
+        if (defer) cut = false;
         last_depth_cut_ = cut;
 
         // The source-image signal is independent of the model's arbitrary
@@ -637,7 +648,7 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
             for (size_t i = static_cast<size_t>(i_begin);
                  i < static_cast<size_t>(i_end); ++i) {
                 const size_t current_hi = i * kHistorySlots + current_slot;
-                history_values_[current_hi] = a * raw[i] + b;
+                history_values_[current_hi] = pending_inversion_ ? ema_[i] : a * raw[i] + b;
                 history_weights_[current_hi] = confidence
                     ? std::max(0.0f, std::min(1.0f, confidence[i])) : 1.0f;
                 float al = alpha;
@@ -706,7 +717,7 @@ bool DepthStabilizer::step(const float* raw, uint16_t* out_q16,
                 // Low-confidence observations gently defer to the transported
                 // history instead of injecting unstable geometry.
                 al *= confidence_floor + (1.0f - confidence_floor) * conf;
-                const float fitted = a * raw[i] + b;
+                const float fitted = history_values_[current_hi];
                 float target = fitted;
                 size_t desired_history = 1;
                 // Smooth surface interiors are already handled efficiently by

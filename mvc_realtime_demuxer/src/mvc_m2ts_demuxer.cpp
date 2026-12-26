@@ -68,6 +68,7 @@ bool MVCM2TSDemuxer::open(const std::string& filePath) {
     g_nalFirstCall = true;
     std::memset(g_nalTypeHistogram, 0, sizeof(g_nalTypeHistogram));
 
+    const M2TSReader::HeadOnly head(*reader_);
     if (!reader_->open(filePath)) {
         return false;
     }

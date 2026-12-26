@@ -8,6 +8,7 @@
 #include "shader_resource_ids.h"
 #include "shader_resources.h"
 #include "synth3d.h"                   // synth3d (2D->3D): depth prep + DIBR warp passes
+#include "../shutter/shutter_screen.h"  // shutter glasses on a fast screen
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -43,15 +44,17 @@ static std::string d3d_error(const char* operation, HRESULT hr,
 
 // Texture slots match the HLSL register bindings:
 //   t0 = subtitle (RGBA8), t1..t3 = Y/U/V left, t4..t6 = Y/U/V right,
-//   t7 = stereoscopic playback HUD (RGBA8). Appending the HUD keeps every
-// existing YUV/synth3d/cast slot stable.
-static constexpr int kNumTex = 8;
+//   t7 = stereoscopic playback HUD (RGBA8), t8..t10 = hover Y/U/V (R16).
+// The depth lookahead ring starts after the display textures.
+static constexpr int kNumTex = 11;
+static constexpr int kLeadCount = 5;
+static constexpr int kStorage = kNumTex + 3 * kLeadCount;
 
 // cbuffer 'buf' (register b0) — layout must match the HLSL packoffsets:
 //   c0.x int stereo_mode, c0.y int subtitle_enabled, c0.z float subtitle_disparity,
 //   c0.w int slot_fit (picture format: every layout fits its eyes with fp_*fill),
 //   c1 float4 subtitle_rect, c2.x float sdr_white_level, c3.x float plane_scale,
-//   c4 HUD flags/depth/opacity, c5 float4 HUD rect. 96 bytes total (6 x 16).
+//   c4 HUD flags/depth/opacity, c5 HUD rect, c6 tone, c7 preview rect.
 struct FrameCB {
     int   stereo_mode;        // c0.x (offset 0)
     int   subtitle_enabled;   // c0.y (offset 4)
@@ -75,9 +78,10 @@ struct FrameCB {
                               //                   1 = the former decoding of SDR (SYLC_LIMITED_RANGE=0)
     float display_peak_nits;  // c6.y (offset 100) HDR output: the display's peak; <=0 = absolute light
     float hdr_gain;           // c6.z (offset 104) HDR output: brightness gain (<=0 = 1)
-    float _pad3;              // c6.w
+    int   eye;                // c6.w (offset 108) stereo_mode 4: the eye being drawn, 0 left, 1 right
+    float preview_rect[4];    // c7, HUD-normalized xywh. Zero width disables it.
 };
-static_assert(sizeof(FrameCB) == 112, "cbuffer must be 112 bytes");
+static_assert(sizeof(FrameCB) == 128, "cbuffer must be 128 bytes");
 
 // SyLC Cast pipeline: the Task-2 NV12-SBS packer + the Task-1 NVENC encoder, both
 // bound to the renderer's D3D11 device. Held by value (both are non-copyable, unique
@@ -108,12 +112,30 @@ struct NativeRenderer::Impl {
     ComPtr<ID3D11SamplerState>     sampler;
     ComPtr<ID3D11RasterizerState>  raster;
 
+    // Shutter glasses: the presenter that has the window, in place of the swap chain.
+    std::unique_ptr<ShutterScreen> shutter;
+
     // Textures + SRVs
-    ComPtr<ID3D11Texture2D>          tex[kNumTex];
-    ComPtr<ID3D11ShaderResourceView> srv[kNumTex];
-    uint32_t   tex_w[kNumTex] = {0};
-    uint32_t   tex_h[kNumTex] = {0};
-    TexFormat  tex_fmt[kNumTex] = { TexFormat::R8, TexFormat::R8, TexFormat::R8,
+    bool volume = false, window = false, fast = true;
+    bool offline = false;
+    double lead_ms = -1.0;
+    int lead_slot = kNumTex;
+    struct Cached { uint64_t token = 0; double pts = -1.0; };
+    Cached cached[kLeadCount]{};
+    void clear_leads() {
+        lead_ms = -1.0;
+        for (auto& item : cached) item = {};
+        for (int i = kNumTex; i < kStorage; ++i) {
+            srv[i].Reset();
+            tex[i].Reset();
+        }
+    }
+    uint64_t batch = 0;
+    ComPtr<ID3D11Texture2D>          tex[kStorage];
+    ComPtr<ID3D11ShaderResourceView> srv[kStorage];
+    uint32_t   tex_w[kStorage] = {0};
+    uint32_t   tex_h[kStorage] = {0};
+    TexFormat  tex_fmt[kStorage] = { TexFormat::R8, TexFormat::R8, TexFormat::R8,
                                     TexFormat::R8, TexFormat::R8, TexFormat::R8,
                                     TexFormat::R8, TexFormat::R8 };
 
@@ -174,16 +196,7 @@ NativeRenderer::~NativeRenderer() {
 // ---------------------------------------------------------------------------
 // S1: device + swapchain
 // ---------------------------------------------------------------------------
-bool NativeRenderer::initialize(uint64_t hwnd, uint32_t width, uint32_t height, bool hdr) {
-    last_error_.clear();
-    if (!hwnd)  { last_error_ = "initialize: null HWND"; return false; }
-    if (!impl_) { last_error_ = "initialize: no impl";  return false; }
-
-    width_  = width  ? width  : 1u;
-    height_ = height ? height : 1u;
-    hwnd_   = hwnd;   // remembered so present() can self-heal a drifted backbuffer size
-    aspect_ = 0.0f;   // C2: fresh session derives display aspect from planes until overridden
-
+bool NativeRenderer::create_device() {
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
@@ -198,6 +211,73 @@ bool NativeRenderer::initialize(uint64_t hwnd, uint32_t width, uint32_t height, 
             &want[1], 1, D3D11_SDK_VERSION, &impl_->device, &got, &impl_->context);
         if (FAILED(hr)) { last_error_ = d3d_error("D3D11CreateDevice", hr); return false; }
     }
+    return true;
+}
+
+bool NativeRenderer::initialize_shutter(const ShutterPlan& plan) {
+    // Asked again after a refusal (no HDR on this screen): nothing of the first try may
+    // stay. Its textures belong to a device that is about to go, and writing in them from
+    // the next one is an access violation.
+    if (impl_ && impl_->device) shutdown();
+    last_error_.clear();
+    if (!impl_ || !plan.hwnd || !plan.width || !plan.height) {
+        last_error_ = "initialize_shutter: no window";
+        return false;
+    }
+    width_ = plan.width;
+    height_ = plan.height;
+    hwnd_ = 0;        // the presenter's: present() has no back buffer to keep to its size
+    aspect_ = 0.0f;
+    hdr_enabled_ = false;
+    if (!create_device() || !create_pipeline()) return false;
+    impl_->shutter = ShutterScreen::open(impl_->device.Get(), plan, last_error_);
+    if (!impl_->shutter) return false;
+    hdr_enabled_ = plan.hdr;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "shutter glasses | %s | %ux%u at %.0f Hz | %d refreshes for %d beats (%.2f Hz) | offset %.1f ms | Leap Motion %s",
+        plan.hdr ? "HDR-FP16-scRGB-G10(linear)" : "SDR-8bit-G22(gamma)", width_, height_, plan.screen_hz,
+        plan.refreshes, plan.beats, plan.screen_hz * plan.beats / plan.refreshes, plan.offset_ms,
+        plan.use_leap ? "asked" : "not asked");
+    backend_info_ = buf;
+    return true;
+}
+
+bool NativeRenderer::is_shutter() const { return impl_ && impl_->shutter; }
+
+void NativeRenderer::set_shutter_due(double pts_ms, double in_ms) {
+    if (!is_shutter()) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->shutter->due(pts_ms, in_ms);
+}
+
+void NativeRenderer::set_shutter(double offset_ms, double lit, double scan, bool swap_eyes) {
+    if (is_shutter()) impl_->shutter->set(offset_ms, lit, scan, swap_eyes);
+}
+
+void NativeRenderer::shutter_forget() {
+    if (!is_shutter()) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->shutter->forget_pairs();
+}
+
+void NativeRenderer::shutter_suspend() { if (is_shutter()) impl_->shutter->suspend(); }
+
+ShutterTold NativeRenderer::shutter_told() { return is_shutter() ? impl_->shutter->tell() : ShutterTold{}; }
+
+bool NativeRenderer::initialize(uint64_t hwnd, uint32_t width, uint32_t height, bool hdr) {
+    last_error_.clear();
+    if (!hwnd)  { last_error_ = "initialize: null HWND"; return false; }
+    if (!impl_) { last_error_ = "initialize: no impl";  return false; }
+
+    width_  = width  ? width  : 1u;
+    height_ = height ? height : 1u;
+    hwnd_   = hwnd;   // remembered so present() can self-heal a drifted backbuffer size
+    aspect_ = 0.0f;   // C2: fresh session derives display aspect from planes until overridden
+
+    if (!create_device()) return false;
+    const D3D_FEATURE_LEVEL got = impl_->device->GetFeatureLevel();
+    HRESULT hr = S_OK;
 
     ComPtr<IDXGIDevice> dxgiDevice;
     if (FAILED(impl_->device.As(&dxgiDevice))) { last_error_ = "QI IDXGIDevice failed"; return false; }
@@ -313,6 +393,7 @@ bool NativeRenderer::resize_backbuffer_locked(uint32_t width, uint32_t height) {
 }
 
 bool NativeRenderer::resize(uint32_t width, uint32_t height) {
+    if (is_shutter()) return true;   // always the screen's size, whatever a row short
     if (!impl_ || !impl_->swapchain) { last_error_ = "resize before initialize"; return false; }
     if (width == 0 || height == 0) return true;
     std::lock_guard<std::mutex> lk(impl_->mtx);
@@ -408,7 +489,7 @@ bool NativeRenderer::create_pipeline() {
 }
 
 bool NativeRenderer::ensure_texture(int slot, uint32_t w, uint32_t h, TexFormat fmt) {
-    if (slot < 0 || slot >= kNumTex) { last_error_ = "ensure_texture: bad slot"; return false; }
+    if (slot < 0 || slot >= kStorage) { last_error_ = "ensure_texture: bad slot"; return false; }
     if (w == 0 || h == 0) { last_error_ = "ensure_texture: zero size"; return false; }
     if (impl_->tex[slot] && impl_->tex_w[slot] == w && impl_->tex_h[slot] == h &&
         impl_->tex_fmt[slot] == fmt) {
@@ -538,7 +619,7 @@ bool NativeRenderer::upload_subtitle(const uint8_t* data, uint32_t width, uint32
 }
 
 bool NativeRenderer::upload_hud(const uint8_t* data, uint32_t width, uint32_t height,
-                                uint32_t src_stride) {
+                                uint32_t src_stride, const HudPreview* preview) {
     if (!impl_ || !impl_->context) { last_error_ = "upload_hud before initialize"; return false; }
     if (!data) { last_error_ = "upload_hud: null data"; return false; }
     std::lock_guard<std::mutex> lk(impl_->mtx);
@@ -549,6 +630,34 @@ bool NativeRenderer::upload_hud(const uint8_t* data, uint32_t width, uint32_t he
     if (FAILED(hr)) {
         last_error_ = d3d_error("Map(hud)", hr, impl_->device.Get());
         return false;
+    }
+    // Keep the SDR bitmap as a complete fallback. Never fail playback because
+    // an optional hover texture cannot be allocated, or leave the last one up.
+    float rect[4] = {};
+    if (preview && preview->width && preview->height &&
+        preview->width <= width && preview->height <= height &&
+        preview->x <= width - preview->width && preview->y <= height - preview->height) {
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t w = i == 0 ? preview->width : preview->width / 2;
+            const uint32_t h = i == 0 ? preview->height : preview->height / 2;
+            if (!preview->planes[i] || !ensure_texture(8+i, w, h, TexFormat::R16) ||
+                FAILED(upload_to_tex(impl_->context.Get(), impl_->tex[8+i].Get(),
+                    reinterpret_cast<const uint8_t*>(preview->planes[i]), w, h, 2*w, 2))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            rect[0] = float(preview->x) / width;
+            rect[1] = float(preview->y) / height;
+            rect[2] = float(preview->width) / width;
+            rect[3] = float(preview->height) / height;
+        }
+    }
+    if (!std::equal(rect, rect + 4, impl_->cb.preview_rect)) {
+        std::copy_n(rect, 4, impl_->cb.preview_rect);
+        impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
     }
     return true;
 }
@@ -716,6 +825,105 @@ void NativeRenderer::set_video_time_ms(double video_time_ms) {
     if (!impl_) { video_time_ms_ = value; return; }
     std::lock_guard<std::mutex> lk(impl_->mtx);
     video_time_ms_ = value;
+    impl_->lead_ms = -1.0;
+    impl_->batch = 0;
+}
+
+void NativeRenderer::synth3d_set_relief(bool volume, bool window, bool fast) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->volume = volume;
+    impl_->window = window;
+    impl_->fast = fast;
+    if (impl_->synth3d) impl_->synth3d->set_relief(volume, window, fast);
+}
+
+void NativeRenderer::synth3d_batch(uint64_t batch) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->batch = batch;
+}
+
+bool NativeRenderer::synth3d_export_mode() {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (impl_->synth3d_params.enabled) return false;
+    impl_->offline = true;
+    return true;
+}
+
+bool NativeRenderer::synth3d_wait(double pts, int timeout_ms) {
+    if (!impl_ || timeout_ms < 0 || timeout_ms > 1000) return false;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return impl_->offline && impl_->synth3d && impl_->synth3d->wait_for_pts(pts, timeout_ms);
+}
+
+bool NativeRenderer::synth3d_reuse(uint64_t token, float scale) {
+    if (!impl_ || !token || !std::isfinite(scale) || scale <= 0) return false;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!impl_->synth3d_params.enabled || !impl_->context || !impl_->cbuffer) return false;
+    for (int n = 0; n < kLeadCount; ++n) {
+        auto& item = impl_->cached[n];
+        if (item.token != token || video_time_ms_ != item.pts) continue;
+        item = {};
+        for (int i = 0; i < 3; ++i) {
+            int a = 1+i, b = kNumTex+3*n+i;
+            impl_->tex[a].Swap(impl_->tex[b]);
+            impl_->srv[a].Swap(impl_->srv[b]);
+            std::swap(impl_->tex_w[a], impl_->tex_w[b]);
+            std::swap(impl_->tex_h[a], impl_->tex_h[b]);
+            std::swap(impl_->tex_fmt[a], impl_->tex_fmt[b]);
+            // Reuse is mono-only. Bind the same view to both eyes for
+            // passthrough and Cast. A later stereo upload recreates its
+            // own right texture and can never overwrite the left eye.
+            impl_->tex[a+3].Reset();
+            impl_->srv[a+3] = impl_->srv[a];
+        }
+        src_w_ = impl_->tex_w[1];
+        src_h_ = impl_->tex_h[1];
+        has_frame_ = true;
+        if (plane_scale_ != scale || impl_->cb.plane_scale != scale) {
+            impl_->cb.plane_scale = plane_scale_ = scale;
+            impl_->context->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool NativeRenderer::synth3d_lead(const uint8_t* const planes[3],
+        const uint32_t strides[3], uint32_t w, uint32_t h, uint32_t cw,
+        uint32_t ch, bool wide, double future_ms, uint64_t token) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->lead_ms = -1.0;
+    if (!impl_->context || !impl_->synth3d || !impl_->synth3d->accepts_lead() ||
+        video_time_ms_ < 0 || !std::isfinite(future_ms) ||
+        future_ms <= video_time_ms_ || future_ms - video_time_ms_ > 250.0)
+        return false;
+    // Only grow the ring when all previous entries are still in flight.
+    int n = 0;
+    for (int i = 0; i < kLeadCount; ++i) {
+        const auto& item = impl_->cached[i];
+        if (!item.token || item.pts <= video_time_ms_) { n = i; break; }
+        if (item.pts < impl_->cached[n].pts) n = i;
+    }
+    impl_->cached[n] = {};
+    const int base = kNumTex + 3*n;
+    const auto fmt = wide ? TexFormat::R16 : TexFormat::R8;
+    for (int i = 0; i < 3; ++i) {
+        const auto width = i ? cw : w;
+        const auto height = i ? ch : h;
+        if (impl_->tex_fmt[1+i] != fmt || impl_->tex_w[1+i] != width ||
+            impl_->tex_h[1+i] != height ||
+            !ensure_texture(base+i, width, height, fmt) ||
+            FAILED(upload_to_tex(impl_->context.Get(), impl_->tex[base+i].Get(),
+                planes[i], width, height, strides[i], wide ? 2 : 1))) return false;
+    }
+    impl_->lead_slot = base;
+    impl_->cached[n] = {token, future_ms};
+    impl_->lead_ms = future_ms;
+    return true;
 }
 
 void NativeRenderer::set_synth3d_output_eye(int eye) {
@@ -739,6 +947,7 @@ void NativeRenderer::set_uniforms(int stereo_mode, int subtitle_enabled,
     cb.hud_disparity  = impl_->cb.hud_disparity;
     cb.hud_opacity    = impl_->cb.hud_opacity;
     std::copy_n(impl_->cb.hud_rect, 4, cb.hud_rect);
+    std::copy_n(impl_->cb.preview_rect, 4, cb.preview_rect);
     cb.stereo_mode        = stereo_mode;
     cb.subtitle_enabled   = subtitle_enabled;
     cb.subtitle_disparity = subtitle_disparity;
@@ -808,57 +1017,42 @@ void NativeRenderer::resume() {
     paused_ = false;
 }
 
-bool NativeRenderer::present(uint32_t sync_interval) {
-    if (!impl_ || !impl_->swapchain || !impl_->context) { last_error_ = "present before initialize"; return false; }
-    using timing_clock = std::chrono::steady_clock;
-    const auto t_enter = timing_clock::now();
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    const auto t_locked = timing_clock::now();
-    if (paused_) return true;   // seek/pause gate: hold last frame, no GPU work
-
-    // Self-heal a drifted backbuffer. A resize event can be MISSED (fake-fullscreen
-    // SetWindowPos with SWP_NOZORDER, a DPI change, an off-thread SetWindowPos) leaving
-    // the swapchain a few px off the true client area — DXGI then stretches (blur) or the
-    // aspect-fit viewport leaves an uncovered edge column. GetClientRect is in PHYSICAL
-    // pixels, so syncing to it every present ALSO corrects a widget that resized with
-    // logical (DPI-unscaled) sizes. Best-effort: the rtv guard below covers any failure.
-    if (hwnd_) {
-        RECT rc = {};
-        if (GetClientRect(reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_)), &rc)) {
-            const uint32_t cw = static_cast<uint32_t>(rc.right - rc.left);
-            const uint32_t ch = static_cast<uint32_t>(rc.bottom - rc.top);
-            if (cw > 0 && ch > 0 && (cw != width_ || ch != height_) &&
-                !resize_backbuffer_locked(cw, ch))
-                return false;
-        }
-    }
-
-    if (!impl_->rtv && !create_rtv_for_backbuffer()) return false;
-
-    ID3D11DeviceContext* ctx = impl_->context.Get();
-
+// The 2D->3D passes of one picture. Caller holds impl_->mtx.
+bool NativeRenderer::run_synth_locked() {
     // synth3d (2D->3D): run the depth-prep / readback / warp passes BEFORE any display
     // state is set. process() binds its own render targets, viewport, shaders, sampler,
     // constant buffer and resources — every one of which the display path below re-sets
     // — so the only thing it must leave clean is the OM stage, which it unbinds itself.
     // A false return (no depth yet, a creation failure) leaves the untouched source
     // SRVs bound: the 2D picture keeps playing, it never waits for depth.
+    ID3D11DeviceContext* ctx = impl_->context.Get();
     bool synth_ok = false;
     if (has_frame_ && pipeline_ready_ && impl_->synth3d && impl_->synth3d_params.enabled) {
         ID3D11ShaderResourceView* src[3] = { impl_->srv[1].Get(), impl_->srv[2].Get(),
                                              impl_->srv[3].Get() };
         if (src[0] && src[1] && src[2]) {
+            const int slot = impl_->lead_slot;
+            ID3D11ShaderResourceView* lead[3] = {impl_->srv[slot].Get(),
+                impl_->srv[slot+1].Get(), impl_->srv[slot+2].Get()};
             synth_ok = impl_->synth3d->process(
                 ctx, src, impl_->tex_w[1], impl_->tex_h[1], impl_->tex_w[2], impl_->tex_h[2],
                 impl_->tex_fmt[1] == TexFormat::R16 ? DXGI_FORMAT_R16_UNORM
                                                     : DXGI_FORMAT_R8_UNORM,
                 impl_->cb.plane_scale, impl_->cb.yuv_matrix_sel,
-                impl_->cb.transfer_sel, video_time_ms_);
+                impl_->cb.transfer_sel, video_time_ms_,
+                impl_->lead_ms >= 0.0 ? lead : nullptr, impl_->lead_ms, impl_->batch);
+            impl_->lead_ms = -1.0;
+            impl_->batch = 0;
         }
     }
-    const auto t_synth = timing_clock::now();
+    return synth_ok;
+}
 
-    ID3D11RenderTargetView* rtv = impl_->rtv.Get();
+// The picture, its subtitles and its controls into `target`, `ow` x `oh` pixels. Caller holds
+// impl_->mtx.
+void NativeRenderer::draw_picture_locked(void* target, uint32_t ow, uint32_t oh, bool synth_ok) {
+    ID3D11DeviceContext* ctx = impl_->context.Get();
+    ID3D11RenderTargetView* rtv = static_cast<ID3D11RenderTargetView*>(target);
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
     const float black[4] = { 0.f, 0.f, 0.f, 1.f };
     ctx->ClearRenderTargetView(rtv, black);
@@ -893,7 +1087,6 @@ bool NativeRenderer::present(uint32_t sync_interval) {
 
         D3D11_VIEWPORT vp = {};
         vp.MinDepth = 0.f; vp.MaxDepth = 1.f;
-        const uint32_t ow = width_, oh = height_;
         uint32_t vw = ow, vh = oh, vx = 0, vy = 0;
         // slot_fit: the whole surface is drawn and the shader places each eye.
         if (!slot_fit && ow > 0 && oh > 0 && target_aspect > 0.0f) {
@@ -967,6 +1160,64 @@ bool NativeRenderer::present(uint32_t sync_interval) {
 
         ctx->Draw(4, 0);
     }
+}
+
+// Both eyes of the picture into the presenter's queue. Nothing here waits for the screen.
+bool NativeRenderer::present_shutter() {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (paused_) return true;
+    if (impl_->shutter->failed(last_error_)) return false;
+    ID3D11RenderTargetView* eyes[2] = {};
+    const int slot = impl_->shutter->open_pair(eyes);
+    if (slot < 0) return true;      // every place is taken: this picture is let go, and counted
+    const bool synth_ok = run_synth_locked();
+    ID3D11DeviceContext* ctx = impl_->context.Get();
+    for (int eye = 0; eye < 2; ++eye) {
+        impl_->cb.eye = eye;
+        ctx->UpdateSubresource(impl_->cbuffer.Get(), 0, nullptr, &impl_->cb, 0, 0);
+        draw_picture_locked(eyes[eye], width_, height_, synth_ok);
+    }
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    impl_->shutter->give_pair(ctx, slot);
+    const HRESULT removed = impl_->device->GetDeviceRemovedReason();
+    if (FAILED(removed)) { last_error_ = d3d_error("present", removed, impl_->device.Get()); return false; }
+    return true;
+}
+
+bool NativeRenderer::present(uint32_t sync_interval) {
+    if (is_shutter()) return present_shutter();
+    if (!impl_ || !impl_->swapchain || !impl_->context) { last_error_ = "present before initialize"; return false; }
+    using timing_clock = std::chrono::steady_clock;
+    const auto t_enter = timing_clock::now();
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    const auto t_locked = timing_clock::now();
+    if (paused_) return true;   // seek/pause gate: hold last frame, no GPU work
+
+    // Self-heal a drifted backbuffer. A resize event can be MISSED (fake-fullscreen
+    // SetWindowPos with SWP_NOZORDER, a DPI change, an off-thread SetWindowPos) leaving
+    // the swapchain a few px off the true client area — DXGI then stretches (blur) or the
+    // aspect-fit viewport leaves an uncovered edge column. GetClientRect is in PHYSICAL
+    // pixels, so syncing to it every present ALSO corrects a widget that resized with
+    // logical (DPI-unscaled) sizes. Best-effort: the rtv guard below covers any failure.
+    if (hwnd_) {
+        RECT rc = {};
+        if (GetClientRect(reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_)), &rc)) {
+            const uint32_t cw = static_cast<uint32_t>(rc.right - rc.left);
+            const uint32_t ch = static_cast<uint32_t>(rc.bottom - rc.top);
+            if (cw > 0 && ch > 0 && (cw != width_ || ch != height_) &&
+                !resize_backbuffer_locked(cw, ch))
+                return false;
+        }
+    }
+
+    if (!impl_->rtv && !create_rtv_for_backbuffer()) return false;
+
+    ID3D11DeviceContext* ctx = impl_->context.Get();
+
+    const bool synth_ok = run_synth_locked();
+    const auto t_synth = timing_clock::now();
+
+    draw_picture_locked(impl_->rtv.Get(), width_, height_, synth_ok);
 
     // DXGI accepts 0..4. The player uses 1 for the framepack timing authority
     // and 0 for the simultaneous main-window preview.
@@ -1068,6 +1319,16 @@ static void draw_offscreen(ImplT* impl, ID3D11DeviceContext* ctx,
     ctx->PSSetSamplers(0, kNumTex, samps);
     ctx->Draw(4, 0);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);   // the next present() rebinds its own
+}
+
+bool NativeRenderer::render_readback_eye(int eye, std::vector<uint8_t>& out, uint32_t& w,
+                                         uint32_t& h, std::string& err) {
+    if (!impl_) { err = "before initialize"; return false; }
+    {
+        std::lock_guard<std::mutex> lk(impl_->mtx);
+        impl_->cb.eye = eye == 1 ? 1 : 0;
+    }
+    return render_readback_rgba(out, w, h, err);
 }
 
 bool NativeRenderer::render_readback_rgba(std::vector<uint8_t>& out, uint32_t& w,
@@ -1369,6 +1630,7 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
     if (!impl_->device) { last_error_ = "set_synth3d before initialize"; return false; }
 
     if (!enabled) {
+        impl_->clear_leads();
         impl_->synth3d_params.enabled = false;
         // Detach only. The bounded registry either keeps this one warm or hands
         // its final reference to the reaper, so disabling never waits for ORT
@@ -1378,6 +1640,7 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
     }
 
     Synth3DParams p;
+    p.offline = impl_->offline;
     p.enabled      = true;
     p.strength_pct = strength_pct;
     p.convergence  = convergence;
@@ -1427,6 +1690,7 @@ bool NativeRenderer::set_synth3d(bool enabled, float strength_pct, float converg
     impl_->synth3d_warm.reset();
     impl_->synth3d->set_safety_valve_local(synth3d_valve_local_);
     impl_->synth3d->set_contour_layers(synth3d_contour_layers_);
+    impl_->synth3d->set_relief(impl_->volume, impl_->window, impl_->fast);
     std::string err;
     if (!impl_->synth3d->start(impl_->device.Get(), p, err)) {
         last_error_ = "set_synth3d: " + err;
@@ -1475,6 +1739,7 @@ void NativeRenderer::synth3d_notify_seek() {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mtx);
     if (!impl_->synth3d) return;   // no pipeline yet: nothing to re-prime
+    impl_->clear_leads();
     impl_->synth3d->notify_seek();
 }
 
@@ -1666,6 +1931,8 @@ bool NativeRenderer::synth3d_read_plate(std::vector<uint8_t>& out, uint32_t& w,
 void NativeRenderer::shutdown() {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mtx);
+    // Its thread reads pictures that live on this device: gone before it is.
+    impl_->shutter.reset();
     // Detach from the process-wide service before releasing device-local resources.
     // stop() is non-blocking: the cached service owns the ORT worker.
     if (impl_->synth3d) impl_->synth3d->stop();
@@ -1684,7 +1951,9 @@ void NativeRenderer::shutdown() {
     impl_->synth3d.reset();
     impl_->synth3d_warm.reset();
     impl_->synth3d_params = Synth3DParams{};
-    for (int i = 0; i < kNumTex; ++i) { impl_->srv[i].Reset(); impl_->tex[i].Reset(); }
+    impl_->clear_leads();
+    impl_->offline = false;
+    for (int i = 0; i < kStorage; ++i) { impl_->srv[i].Reset(); impl_->tex[i].Reset(); }
     impl_->raster.Reset(); impl_->sampler.Reset(); impl_->cbuffer.Reset();
     impl_->vbuffer.Reset(); impl_->input_layout.Reset();
     impl_->ps.Reset(); impl_->vs.Reset();

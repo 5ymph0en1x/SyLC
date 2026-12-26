@@ -28,9 +28,11 @@ def _application_roots():
         candidates.append(getattr(__compiled__, 'containing_dir', None))
     except Exception:
         pass
-    source_checkout = Path(__file__).resolve().parents[2]
-    if (source_checkout / 'src' / 'sylc').is_dir():
-        candidates.append(source_checkout)
+    # Only claim a checkout when this module comes from its src/sylc.
+    # A standalone portable may itself be unpacked inside another checkout.
+    package = Path(__file__).resolve().parent
+    if package.name == 'sylc' and package.parent.name == 'src':
+        candidates.append(package.parent.parent)
     candidates.extend((
         os.path.dirname(os.path.abspath(sys.argv[0])),
         os.path.dirname(sys.executable),

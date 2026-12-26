@@ -8,6 +8,9 @@ from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QWidget
 
+from sylc import sound_pace
+from sylc.i18n import tr
+
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,8 @@ class WindowPresentationMixin:
             has_external = True
         eyes = getattr(self, 'eye_windows', None)
         if eyes and any(e and getattr(e, 'isVisible', lambda: False)() for e in eyes):
+            has_external = True
+        if getattr(self, '_shutter_external', lambda: False)():
             has_external = True
         
         hide_native = hud_active and not has_external
@@ -158,7 +163,7 @@ class WindowPresentationMixin:
                     return True
             except Exception:
                 pass
-        for ew in getattr(self, 'eye_windows', None) or ():
+        for ew in (*(getattr(self, 'eye_windows', None) or ()), getattr(self, 'shutter_window', None)):
             try:
                 if ew is not None and ew.isVisible() and ew.frameGeometry().contains(pos):
                     return True
@@ -240,6 +245,8 @@ class WindowPresentationMixin:
             self.controls_overlay.setWindowOpacity(1.0)
             
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        if getattr(self, 'shutter_window', None) is not None:
+            self.shutter_window.setCursor(Qt.CursorShape.ArrowCursor)
 
         # V14b RENDER HEARTBEAT: Stop heartbeat when controls are visible (UI activity is sufficient)
         if self._render_heartbeat_timer.isActive():
@@ -257,6 +264,8 @@ class WindowPresentationMixin:
             has_external = True
         eyes = getattr(self, 'eye_windows', None)
         if eyes and any(e and getattr(e, 'isVisible', lambda: False)() for e in eyes):
+            has_external = True
+        if getattr(self, '_shutter_external', lambda: False)():
             has_external = True
 
         hud = getattr(self, 'stereo_hud', None)
@@ -289,6 +298,8 @@ class WindowPresentationMixin:
 
         # La souris disparaît de l'écran principal
         self.setCursor(Qt.CursorShape.BlankCursor)
+        if getattr(self, 'shutter_window', None) is not None:
+            self.shutter_window.setCursor(Qt.CursorShape.BlankCursor)
 
         if (self._nav_is_fullscreen() and not self._render_heartbeat_timer.isActive()
                 and not self.mvc_mode_active and not getattr(self, '_hevc_mode_active', False)):
@@ -497,7 +508,7 @@ class WindowPresentationMixin:
         if not self.player:
             return
         try:
-            self.player['video-sync'] = 'display-resample'
+            self.player['video-sync'] = 'audio' if sound_pace.sound_only(self.player) else 'display-resample'
             
             # Force MPV to reset HDR/brightness settings after fullscreen transition
             # Method 1: Toggle gamma briefly
@@ -623,7 +634,7 @@ class WindowPresentationMixin:
         if not self.player:
             return
         try:
-            self.player['video-sync'] = 'display-resample'
+            self.player['video-sync'] = 'audio' if sound_pace.sound_only(self.player) else 'display-resample'
             logger.info("[WINDOWED] Applied windowed video settings")
         except Exception as e:
             logger.warning(f"[WINDOWED] Could not apply settings: {e}")
@@ -742,14 +753,12 @@ class WindowPresentationMixin:
             pass
 
     def dropEvent(self, event):
-        """Play a dropped file, or auto-detect the 3D feature from a dropped folder/disc."""
+        """Play a dropped film or disc; load dropped subtitle files."""
         try:
-            urls = event.mimeData().urls()
-            if urls:
-                path = urls[0].toLocalFile()
-                if path:
-                    event.acceptProposedAction()
-                    self.play_file(path)  # smart: file, folder, drive root, or BDMV
+            paths = [p for p in (url.toLocalFile() for url in event.mimeData().urls()) if p]
+            if paths:
+                event.acceptProposedAction()
+                self.open_dropped(paths)
         except Exception as e:
             logger.warning(f"[DROP] {e}")
 
@@ -926,9 +935,9 @@ class WindowPresentationMixin:
                 self._app_settings['av_sync_offset_s'] = off
                 self._save_app_settings()
                 if off >= 0:
-                    self.show_3d_notification(f"A/V sync — video delayed by {off*1000:.0f} ms", success=True)
+                    self.show_3d_notification(tr("A/V sync — video delayed by {off:.0f} ms", off=off * 1000), success=True)
                 else:
-                    self.show_3d_notification(f"A/V sync — video advanced by {-off*1000:.0f} ms", success=True)
+                    self.show_3d_notification(tr("A/V sync — video advanced by {off:.0f} ms", off=-off * 1000), success=True)
             event.accept()
             return
 

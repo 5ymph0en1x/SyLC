@@ -201,17 +201,28 @@ def hlg_nits(e):
     return 1000.0 * np.power(np.maximum(ys, 1e-6), 0.2)[..., None] * scene
 
 
-def reference_rgb8(y, u, v, matrix_sel=2, transfer='pq', peak_nits=None):
+def reference_rgb8(y, u, v, matrix_sel=2, transfer='pq', peak_nits=None, *,
+                   linear_chroma=False):
     """numpy mirror of YUVtoRGB (10-bit limited planes, 4:2:0) for an SDR
     display: R'G'B' 8-bit as the swap chain receives it. peak_nits: the
     source's peak (None: sdr_curve_peak's default for that transfer; 0: the
-    former curve)."""
+    former curve). The tooltip requests the display sampler's bilinear chroma.
+    Keep nearest sampling by default for the reference tests."""
     if peak_nits is None:
         peak_nits = sdr_curve_peak(None, None, 'arib-std-b67' if transfer == 'hlg' else 'smpte2084')
     # 10-bit limited range expanded as the standard says (the shader's PQ / HLG path)
     y = (y.astype(np.float32) - 64.0) / 876.0
-    u = (np.repeat(np.repeat(u, 2, 0), 2, 1)[:y.shape[0], :y.shape[1]].astype(np.float32) - 512.0) / 896.0
-    v = (np.repeat(np.repeat(v, 2, 0), 2, 1)[:y.shape[0], :y.shape[1]].astype(np.float32) - 512.0) / 896.0
+    def chroma(plane):
+        if linear_chroma:
+            import cv2
+            values = cv2.resize(plane.astype(np.float32), (y.shape[1], y.shape[0]),
+                                interpolation=cv2.INTER_LINEAR)
+        else:
+            full = np.repeat(np.repeat(plane, 2, 0), 2, 1)
+            values = full[:y.shape[0], :y.shape[1]].astype(np.float32)
+        return (values - 512.0) / 896.0
+
+    u, v = chroma(u), chroma(v)
     if matrix_sel == 2:
         rgb = np.stack((y + 1.4746 * v, y - 0.16455 * u - 0.57135 * v, y + 1.8814 * u), -1)
     elif matrix_sel == 1:

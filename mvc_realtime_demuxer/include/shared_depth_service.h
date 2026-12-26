@@ -20,7 +20,9 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -216,6 +218,11 @@ public:
     // two RGBA16 input planes plus RGBA16 transport; the renderer completes
     // ownership/safety directly into its device-local RG16 warp texture.
     struct GeometryFrame {
+        float convergence = 0.5f;
+        double snap_video_ms = -1.0;
+        int face_model = 0;
+        float face_ms = 0, face_score = 0, face_z = 0;
+        bool face_tracked = false;
         bool gpu_ownership = false;
         // Renderer-local temporal filters must never carry state across a
         // cut/seek. source_dt_ms makes their release rate invariant to source
@@ -239,7 +246,12 @@ public:
     // gap between returning it and attach().
     static std::shared_ptr<SharedDepthService> acquire_attached(
         const std::wstring& model_path, const std::wstring& ort_dir,
-        int width, int height, uint64_t client_id);
+        int width, int height, uint64_t client_id, bool offline = false);
+    bool wait_for_pts(double pts, uint64_t generation, int timeout_ms);
+    double latest_pts() const {
+        std::lock_guard<std::mutex> lock(output_mtx_);
+        return output_video_ms_;
+    }
 
     // Detach and hand the renderer's owning reference to the registry reaper.
     // The caller's shared_ptr is empty on return; the last ORT/thread teardown
@@ -287,7 +299,8 @@ public:
                 std::vector<float>& full_frame_luma,
                 double video_time_ms,
                 std::chrono::steady_clock::time_point capture_time,
-                int source_width = 0, int source_height = 0);
+                int source_width = 0, int source_height = 0, uint64_t input_epoch = 0,
+                float content_aspect = 0);
     // PS_DepthPrep selector of the input submit() just accepted (plan
     // 2026-12-06, instrument 0.4): only the leader's preparation reaches the
     // model, so the status reports it, whichever surface is polled.
@@ -320,17 +333,19 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
 
-    // Returns an immutable latest map only when its publication sequence is
-    // newer than `after_sequence`; null means "keep the local GPU texture".
-    // `source_video_ms` is the media PTS of the SOURCE OBSERVATION this map
-    // was computed from (-1 when the timed frame path is unavailable): the
-    // map's shot identity (04/08). The readback + pipeline overlap put the
-    // published map 1-2 frames behind the presented image, so the consumer
-    // must be able to ask "does this map belong to the shot on screen?"
-    // rather than approximate it with racing wall-clock deadlines.
+    // Select the most recent causal publication at the requested PTS.
+    // A null return with a nonzero sequence keeps the uploaded texture.
+    // Sequence zero invalidates it. Untimed callers take the latest map.
     std::shared_ptr<const GeometryFrame> snapshot(
         uint64_t after_sequence, uint64_t& sequence,
-        double& source_video_ms) const;
+        double& source_video_ms, double target_ms = -1.0,
+        uint64_t batch = 0) const;
+    uint64_t epoch() const { return timeline_epoch_.load(); }
+    bool input_leader(uint64_t client_id) const;
+    bool owns_input(uint64_t client_id) const;
+    bool is_cut_frame(double pts) const;
+    // select the nearest observation at or before the presented PTS
+    static int choose_pts(const double* pts, int n, double target);
     std::shared_ptr<const GeometryFrame> snapshot(
         uint64_t after_sequence, uint64_t& sequence) const {
         double ignored_video_ms = -1.0;
@@ -468,14 +483,53 @@ public:
     // (frame spacing >= ~16 ms at 60 fps). Invalid (<0) clocks never gate:
     // the temporal protections remain the only cover on untimed paths.
     static constexpr double kPtsJitterMs = 4.0;
-    // Exact boundary-frame invariant shared by the renderer and its native
-    // regression binding.  A newly reached cut always removes the disparity
-    // budget, even when transport PTS metadata claims that the uploaded map
-    // is already post-cut.  That makes both stereo warp and diagnostic_yuv
-    // neutral on T0; cross_shot() governs the following frames.
+    // A PTS match alone is insufficient if inference ran before a late
+    // scout event. Require the selected map's own reset, never a worker
+    // clock that may already describe a future shot.
+    static bool clean_cut_map(double map_ms, double snap_ms, double cut_ms,
+                              double presented_ms) {
+        return cut_ms >= 0.0 && map_ms >= 0.0 && snap_ms >= 0.0 &&
+               std::isfinite(cut_ms) && std::isfinite(map_ms) &&
+               std::isfinite(snap_ms) && std::isfinite(presented_ms) &&
+               snap_ms >= cut_ms - kPtsJitterMs &&
+               snap_ms <= map_ms + kPtsJitterMs &&
+               std::abs(map_ms - presented_ms) <= kPtsJitterMs;
+    }
+    // A cut with its own clean geometry costs no stereo. Only a genuinely
+    // flat presentation arms recovery. Advance on media time, at most one
+    // third per distinct picture even after a stall or skipped PTS.
+    struct CutRecovery {
+        double cut = -1., last = -1.;
+        float gain = 1.f;
+
+        float update(double pts, double boundary, bool clean, bool blocked) {
+            if (!(boundary >= 0.) || !std::isfinite(boundary) ||
+                !(pts >= 0.) || !std::isfinite(pts)) return 1.f;
+            if (cut < 0. || boundary > cut + kPtsJitterMs) {
+                cut = boundary;
+                last = pts;
+                gain = clean && !blocked ? 1.f : 0.f;
+            } else if (pts > last + kPtsJitterMs) {
+                const double step = (pts - last) / 125.;
+                last = pts;
+                if (blocked) gain = 0.f;
+                else if (gain < 1.f) {
+                    gain += static_cast<float>(step < 1./3. ? step : 1./3.);
+                    // Integer millisecond PTS round 23.976 fps intervals
+                    // to either 41 or 42 ms. Absorb the final rounding error.
+                    if (gain >= .99f) gain = 1.f;
+                }
+            }
+            return blocked ? 0.f : gain;
+        }
+    };
+    float cut_gain(uint64_t generation, double pts, double boundary,
+                   bool clean, bool blocked);
+
     static float cut_reset_disparity_budget(float requested_max_disp,
-                                            bool cut_crossed) {
-        return cut_crossed ? 0.0f : requested_max_disp;
+                                            bool cut_crossed,
+                                            bool clean_map = false) {
+        return cut_crossed && !clean_map ? 0.0f : requested_max_disp;
     }
     static bool cross_shot_gate(double map_video_ms,
                                 double presented_video_ms,
@@ -507,12 +561,8 @@ public:
     }
 
     // Freshness-checked delay to the next OBSERVED cut (<0 = none/stale).
-    // First consumer: Synth3D::process()'s PRE-cut disparity ease-down — the
-    // scout dates a cut at the first frame of the NEW shot (T1), so a
-    // positive value means "the presented frame still belongs to the dying
-    // shot": glide its depth to flat so it meets the post-snap ramp's flat
-    // start and the cut carries no stereo jump (author rule 2026-08-03:
-    // always anticipate the cut, never merely react at T1).
+    // The absolute scout boundary still primes the new shot in advance.
+    // The advisory delay is for monitoring and the optional legacy A/B ramp.
     // "No event" sentinel. MUST be far outside the hold window: small
     // negative delays are REAL data ("the cut landed ~1 frame ago, hold the
     // flat"), so -1.0 would collide with them and flatten depth forever.
@@ -615,12 +665,25 @@ private:
     double input_video_time_ms_ = -1.0;
     int input_source_width_ = 0;
     int input_source_height_ = 0;
+    float input_content_aspect_ = 0;
     bool input_fresh_ = false;
     uint64_t leader_id_ = 0;
     std::chrono::steady_clock::time_point leader_seen_{};
 
+    bool offline_ = false;
+    std::condition_variable published_cv_;
     mutable std::mutex output_mtx_;
-    std::shared_ptr<const GeometryFrame> latest_;
+    struct Publication {
+        uint64_t seq = 0;
+        double pts = -1.0;
+        std::shared_ptr<const GeometryFrame> frame;
+    };
+    std::atomic<uint64_t> timeline_epoch_{1};
+    std::deque<Publication> history_;
+    // Short-lived immutable selection across the outputs of a delivery,
+    // including the case where no usable geometry exists yet.
+    struct Selection { uint64_t batch; double pts; Publication map; };
+    mutable std::deque<Selection> selections_;
     uint64_t output_sequence_ = 0;
     std::chrono::steady_clock::time_point output_time_{};
     // Media PTS of the source observation the published map was computed
@@ -632,6 +695,7 @@ private:
     // cross_shot(). Small and bounded (kMaxCutBoundaries).
     static constexpr size_t kMaxCutBoundaries = 16;
     mutable std::mutex cut_pts_mtx_;
+    CutRecovery recovery_;  // one timeline for the preview and both eyes
     // mutable: cross_shot() prunes long-passed boundaries in place (cache
     // maintenance, observably const).
     mutable std::vector<double> cut_pts_;

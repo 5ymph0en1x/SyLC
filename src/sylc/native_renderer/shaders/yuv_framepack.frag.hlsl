@@ -50,6 +50,9 @@ cbuffer buf : register(b0)
     // brightness gain (<= 0: 1).
     float _401_display_peak_nits : packoffset(c6.y);
     float _401_hdr_gain : packoffset(c6.z);
+    // Shutter glasses (stereo_mode 4): the eye being drawn, 0 left, 1 right.
+    int _401_eye : packoffset(c6.w);
+    float4 preview_rect : packoffset(c7);
 };
 
 Texture2D<float4> texSubtitle : register(t0);
@@ -68,6 +71,9 @@ Texture2D<float4> texV_R : register(t6);
 SamplerState _texV_R_sampler : register(s6);
 Texture2D<float4> texHud : register(t7);
 SamplerState _texHud_sampler : register(s7);
+Texture2D<float4> previewY : register(t8);
+Texture2D<float4> previewU : register(t9);
+Texture2D<float4> previewV : register(t10);
 
 static float2 v_texCoord;
 static float4 fragColor;
@@ -167,7 +173,7 @@ static const float3x3 kBt2020to709 = {
     -0.0182f, -0.1006f,  1.1187f
 };
 
-float3 YUVtoRGB(inout float y, inout float u, inout float v)
+float3 decodeVideo(float y, float u, float v, bool tenBit)
 {
     if (_401_transfer_sel != 0 || _401_range_mode == 0)
     {
@@ -177,7 +183,6 @@ float3 YUVtoRGB(inout float y, inout float u, inout float v)
         // plane_scale != 1) or 8-bit (plane_scale == 1). The former expansion below
         // left chroma unexpanded (-12 % saturation) and centred half a code off (a
         // tint); it remains as the rollback for SDR (SYLC_LIMITED_RANGE=0).
-        const bool tenBit = abs(_401_plane_scale - 1.0f) > 1.0e-4f;
         const float full = tenBit ? 1023.0f : 255.0f;
         const float black = tenBit ? 64.0f : 16.0f;
         const float yRange = tenBit ? 876.0f : 219.0f;
@@ -271,6 +276,11 @@ float3 YUVtoRGB(inout float y, inout float u, inout float v)
     float3 l = lin709 / 250.0f;
     float3 mapped = l / (1.0f.xxx + l);
     return pow(mapped, (1.0f / 2.2f).xxx);
+}
+
+float3 YUVtoRGB(float y, float u, float v)
+{
+    return decodeVideo(y, u, v, abs(_401_plane_scale - 1.0f) > 1.0e-4f);
 }
 
 float3 sampleYUV(Texture2D<float4> texY, SamplerState _texY_sampler, Texture2D<float4> texU, SamplerState _texU_sampler, Texture2D<float4> texV, SamplerState _texV_sampler, inout float2 uv)
@@ -457,7 +467,7 @@ float3 blendSubtitle(float3 videoRGB, float4 subtitleRGBA)
     return lerp(videoRGB, subtitleRGBA.xyz, subtitleRGBA.w.xxx);
 }
 
-float4 sampleHud(float2 videoUV, float eyeShift)
+float4 sampleHud(float2 videoUV, float eyeShift, bool hdrOut)
 {
     if (_401_hud_enabled == 0)
     {
@@ -476,7 +486,23 @@ float4 sampleHud(float2 videoUV, float eyeShift)
         return 0.0f.xxxx;
     }
     float2 hudUV = float2((x - sx) / sw, (videoUV.y - sy) / sh);
+    // The picture follows the movie's light, including gain and display fitting.
+    // The clock, frame and controls below keep their own desktop white level.
+    // Hover planes always come from the software decoder, even during P010 playback.
+    [branch] if (preview_rect.z > 0.0f && _401_transfer_sel != 0 &&
+                 all(hudUV >= preview_rect.xy) && all(hudUV < preview_rect.xy + preview_rect.zw))
+    {
+        float2 uv = (hudUV - preview_rect.xy) / preview_rect.zw;
+        float3 yuv = float3(previewY.SampleLevel(_texHud_sampler, uv, 0).x,
+                            previewU.SampleLevel(_texHud_sampler, uv, 0).x,
+                            previewV.SampleLevel(_texHud_sampler, uv, 0).x) * (65535.0f / 1023.0f);
+        return float4(decodeVideo(yuv.x, yuv.y, yuv.z, true), _401_hud_opacity);
+    }
     float4 hud = texHud.Sample(_texHud_sampler, hudUV);
+    if (hdrOut)
+    {
+        hud.xyz = pow(max(hud.xyz, 0.0f.xxx), 2.2f.xxx) * max(_401_sdr_white_level, 1.0f);
+    }
     hud.w *= _401_hud_opacity;
     return hud;
 }
@@ -502,7 +528,33 @@ void frag_main()
     // Which eye this pixel belongs to, for stereoscopic subtitle depth:
     // +1 = left eye, -1 = right eye, 0 = mono/2D (no disparity applied).
     float eyeSign = 0.0f;
-    if (_401_stereo_mode == 0)
+    if (_401_stereo_mode == 4)
+    {
+        // Shutter glasses: one eye over the whole surface, as in 2D, but with its own
+        // side of the subtitles' and of the controls' depth. Drawn once for each eye.
+        float2 uv_sh = float2(v_texCoord.x, y_flipped);
+        float2 eye_sh = uv_sh;
+        bool shown_sh = true;
+        if (_401_slot_fit != 0)
+        {
+            shown_sh = slotToEye(uv_sh, eye_sh);
+        }
+        if (shown_sh)
+        {
+            float2 param_sh = eye_sh;
+            if (_401_eye == 0)
+            {
+                rgb = sampleYUV(texY_L, _texY_L_sampler, texU_L, _texU_L_sampler, texV_L, _texV_L_sampler, param_sh);
+            }
+            else
+            {
+                rgb = sampleYUV(texY_R, _texY_R_sampler, texU_R, _texU_R_sampler, texV_R, _texV_R_sampler, param_sh);
+            }
+            videoUV = eye_sh;
+            eyeSign = _401_eye == 0 ? 1.0f : -1.0f;
+        }
+    }
+    else if (_401_stereo_mode == 0)
     {
         float2 uv = float2(v_texCoord.x, y_flipped);
         if (_401_slot_fit != 0)
@@ -691,11 +743,7 @@ void frag_main()
     rgb = blendSubtitle(param_8, param_9);
     // Controls deliberately sit above subtitles so the timeline remains
     // readable when a cue overlaps the lower safe area.
-    float4 hud = sampleHud(videoUV, eyeSign * _401_hud_disparity * 0.5f);
-    if (hdrOut)
-    {
-        hud.xyz = pow(max(hud.xyz, 0.0f.xxx), 2.2f.xxx) * max(_401_sdr_white_level, 1.0f);
-    }
+    float4 hud = sampleHud(videoUV, eyeSign * _401_hud_disparity * 0.5f, hdrOut);
     rgb = lerp(rgb, hud.xyz, hud.w.xxx);
     // Legacy output encode. transfer_sel == 0 (all existing content) runs it UNCHANGED:
     //   Optional EOTF: linearize the gamma-domain RGB before scaling into the (linear)

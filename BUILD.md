@@ -48,6 +48,10 @@ are present (closure check passed).
   screen by the screen's own shader, with its Python mirror), `hevc_layers.py`
   (the second view's profile). `version.py` holds the version number; the
   packaging files must agree with it (`tests/test_titles_and_version.py`).
+- `src/sylc/shutter_policy.py`, `shutter_output.py`, `shutter_mixin.py` — the
+  "Shutter glasses" output (2026-12-19): relief on an ordinary screen of 240 Hz or more,
+  both eyes shown in turn, Sony infrared glasses beaten by a Leap Motion Controller. See
+  "Shutter glasses" below.
 - `src/sylc/native_renderer/` — Python facade for the **native D3D11 renderer (Tokyo #3)**: `native_framepack_widget.py` (opt-in drop-in 3D widget), `native_tap.py` (A/B diagnostic) and the HLSL sources in `shaders/`
 - `src/sylc/monitoring_overlay.py`, `premium_controls_overlay.py` — UI
 - `src/sylc/subtitle_manager.py`, `subtitle_extractor.py`, `pgs_subtitle_parser.py`, `fast_mkv_subtitle_extractor.py` — PGS subtitles
@@ -66,10 +70,11 @@ are present (closure check passed).
 | `ffprobe.exe` | PGS subtitle track detection | `avcodec-62`, `avdevice-62`, `avfilter-11`, `avformat-62`, `avutil-60`, `swresample-6`, `swscale-9` |
 
 > `mpv-2.dll`, `avcodec-62.dll`, `avfilter-11.dll` are large (~100 MB each) runtime
-> binaries: they are **git-ignored** (not committed) but must be present in this
-> folder to run. `python-mpv` finds `mpv-2.dll` via `%PATH%`; the app adds its own
-> directory to the DLL search path at startup. `ffprobe.exe` + the 7 `av*/sw*` DLLs
-> are ONLY used for PGS subtitle track detection.
+> binaries excluded from Git. Copy those three files from the matching
+> [Windows portable release](https://github.com/5ymph0en1x/SyLC/releases)
+> into `runtime/` before launching from a clone or building the standalone
+> player. The startup code adds `runtime/` to the DLL search path. The native
+> video paths also use the FFmpeg libraries for demuxing and decoding.
 
 ## Python dependencies
 Install reproducibly with `uv sync --frozen` from the committed `uv.lock`.
@@ -122,13 +127,68 @@ Output: `build_py314/python/Release/mvc_demuxer_cpp.cp314-win_amd64.pyd` → cop
   required so pybind11 builds against the intended 3.14 interpreter rather than the
   vcpkg-bundled Python.
 - `BUILD_NATIVE_RENDERER=ON` (default on Windows) compiles `src/native_renderer.cpp`,
-  defines `SYLC_NATIVE_RENDERER`, and links `d3d11 dxgi dxguid d3dcompiler`. The HLSL
-  shader is compiled at runtime via `d3dcompiler` (no offline `fxc` step). With it
-  OFF, the module builds exactly as before and `NATIVE_RENDERER_AVAILABLE` is `False`.
+  defines `SYLC_NATIVE_RENDERER` and links the Direct3D libraries. Install the
+  Windows SDK with `fxc.exe`. CMake compiles the synthesis shaders and embeds
+  their bytecode in the extension. Set `SYLC_FXC_EXECUTABLE` to the full path
+  of the SDK compiler if CMake cannot find it. With the renderer disabled,
+  `NATIVE_RENDERER_AVAILABLE` is `False`.
 
 The shipped x64 module requires AVX2. Ryzen Zen 2, including the Ryzen Z2 A, supports
 the required instruction set. Worker count is selected adaptively; override it for
 qualification with `SYLC_EDGE264_THREADS=2`, `3`, or `4`.
+
+### Shutter glasses on a fast screen (`mvc_realtime_demuxer/shutter/`)
+
+The output is hidden: its row shows when the list of 3D outputs is opened with Ctrl held
+(`OutputCombo` in `premium_controls_overlay.py`), or while it is in use.
+`NativeRenderer.initialize_shutter()` gives the window to a presenter with a thread and a
+D3D11 device of its own. `present()` then draws the two eyes (`stereo_mode` 4) into its queue
+and never waits. The pieces:
+
+- `sequential.h` — the arithmetic: which eye, and how much light, each row of the screen is
+  given at each refresh; a beat of the glasses as a fraction of refreshes (6/1 is 60 beats a
+  second at 360 Hz, 15/2 is 48);
+- `film_beat.h` — on which beat each picture of the film begins: two beats each at 24
+  pictures a second, whatever the moment it arrives at;
+- `pair_queue.h` — the pairs that wait for their beat;
+- `sequential_output.*` — the presenter's thread; `shutter_screen.*` — what the renderer sees;
+- `leap_glasses.*`, `two_clocks.h`, `vblank_clock.*` — the beat, from the screen to the Leap.
+
+Most of it comes from the author's games project and says so at the top of each file. Its
+arithmetic has tests of its own, run by `tests/test_shutter_native.py` when they are built:
+```
+cmake --build build_py314 --config Release --target shutter_tests
+build_py314\Release\shutter_tests.exe
+```
+`tools_dev/shutter_probe.py` plays a made-up film through the output and tells how many
+pictures were on time (it covers the fast screen; Escape leaves).
+
+An HDR film on an HDR desktop is given to the screen as FP16 scRGB, where a number is a quantity
+of light: each row's share of light is then applied as it is, instead of through the 1/2.2 of
+the SDR code (`EyeLight`). Refused by the screen, or with `SYLC_SHUTTER_HDR=0`, the film is
+converted to SDR in the same output. The pairs then take twice the memory of the card (413 MB at
+2560x1440 and 24 pictures a second). `shutter_probe.py --hdr` plays the made-up film in HDR10;
+`--light` shows patches of 120 to 1000 cd/m2.
+
+An SDR film takes the same chain when the viewer keeps "Brighter through the glasses" on: a lens
+leaves 2 refreshes of 7.5, and the film's light is multiplied by 3.75, or by what brings white to
+the peak the screen declares if that is less (`shutter_policy.light_given_back`).
+
+**G-Sync must be off for the player.** While it drives the screen, refreshes no longer come
+at a fixed rate; the output then has Windows compose its pictures, which keeps the rate but
+shows about one in twenty a refresh late. Measured on 2026-12-19, RTX 4090, 2560x1440 at
+360 Hz, Windows HDR on: 95 % of the pictures on time with G-Sync, 99.97 % without (NVIDIA
+Control Panel, Manage 3D settings, Program settings, Monitor Technology: Fixed Refresh).
+
+**The Leap Motion's program is never shipped.** Preparing a Leap still takes an image linked
+with its USB chip's maker's libraries. The player looks for the program at `shutter_leap_program` in `~/.sylc3d_player.json`, else at
+`~/.sylc3d_leap_emitter.img`, and only ever loads it into the Leap's memory. The release tool
+and the packaging script refuse a folder that holds it (`make_github_release.py --check`).
+
+Settings, in the same file: `shutter_offset_ms`, `shutter_swap_eyes` (both set by "Glasses
+calibration" in the picture format menu), `shutter_lit`, `shutter_scan`, and `shutter_beats`,
+the beats per second the glasses follow (`[48, 60]`). `SYLC_SHUTTER=0` takes the entry out of
+the menu; without this output no thread, device or USB access is made.
 
 ### The two-view NVENC encoder (`tools/nvenc/`)
 
@@ -278,11 +338,17 @@ Apache-2.0 chain may live in `models/`; everything else goes there or is not
 downloaded at all. The one thing the player still recognises in it is a
 developer's own MatAnyone 2 environment, after the on-demand install below.
 
-### Human matte (MatAnyone 2): installed on demand, never shipped
+### Human matte (MatAnyone 2) installed on demand
 
-The matte runs in a PyTorch process of its own
-(`src/sylc/synth3d_matting_service.py` talks to
-`synth3d_matanyone2_worker.py` over stdio). That process needs an interpreter,
+The portable ZIP carries SyLC's `synth3d_matanyone2_worker.py` alongside the
+executable. Keep it with the native module and executable from the same
+build. The service in `src/sylc/synth3d_matting_service.py` uses standard
+streams for messages and can pass YUV planes through shared memory. The
+worker can replay CUDA graphs for stable parts of the network. The
+[5.6.0 measurements](docs/validation/SyLC_5.6.0_RTX4090.md) cover both
+ordinary playback and Live diagnostics.
+
+The worker runs in a separate process. That process needs an interpreter,
 PyTorch with its CUDA libraries, MatAnyone 2 and five checkpoint files: 3.09
 GiB to download, 4.84 GiB on disk, and MatAnyone 2 is under the S-Lab License
 1.0 (non-commercial). For both reasons it is not part of the portable build,
@@ -337,13 +403,17 @@ manifest. `SYLC_MATANYONE2_PYTHON`, `SYLC_MATANYONE2_MODELS` and
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
-**191 passing** at v5.3.1. Runs in ~3 s, needs no media and no GPU: the native
-pieces it covers are reached through the promoted `.pyd` in `runtime/`, so run
-it *after* copying a fresh build there, or it will silently qualify the previous
-binary. Native behaviour is pinned through pybind11 rather than described in
-comments -- `tests/test_cut_gate.py` covers the shot-cut gate, and
-`tests/test_hevc_pump_census.py` the presentation-token accounting whose absence
-hid a freeze for two evenings.
+Run from the checkout root so pytest loads the shared Qt and Direct3D
+fixtures. Install the three media DLLs described above. The native tests
+can load the extension from `build_py314/python/Release` ahead of `runtime/`,
+so check which build you are testing. Some tests need Direct3D, optional
+depth packs or a verified local TensorRT installation.
+
+The [5.6.0 validation report](docs/validation/SyLC_5.6.0_RTX4090.md)
+describes the separate playback experiments. Use
+`tools_dev/probe_synth3d_cuts.py --help` for the required inputs. Match
+the portable build to the Python checkout. Run `--check-eyes` separately
+because reading back the two eyes stalls the GPU and distorts timings.
 
 ### Decode benchmark and bit-exactness gate
 
@@ -850,17 +920,14 @@ A/B comparison, which is the main thing this feature exists for. An eviction
 policy (idle timeout, or capping the registry at two entries) is future work,
 tracked as a known limitation below.
 
-**TensorRT is gated PER PRESET, so re-run the probe after adding a model.**
-`ort_tensorrt\.trt_verified` names every graph its engine probe actually built,
-and `_synth3d_ort_dir(model_path)` prefers TensorRT only for a graph the marker
-NAMES — an unattested model gets DirectML instead of a multi-minute engine
-compile in the middle of playback. Consequence: **dropping a new `.onnx` into
-`models\` (or adding a preset) silently leaves that graph on DirectML until you
-re-run `setup_tensorrt.py --engine-probe`**, which walks every candidate of
-every preset present on disk and rewrites the marker. The status line is the
-tell — `provider=DirectML` on one preset and `provider=TensorRT` on another,
-same machine, is this gate doing its job, not a bug. See "TensorRT opt-in"
-below for the probe, its cost, and the freshness rule.
+**Verify TensorRT again after adding a model pack.** In 5.6.0 the two
+packs contain 20 graphs. Verification covers each installed graph,
+including the rectangular grids. Close the video and use **Verify** or
+**Re-verify** in **Depth models…**. The player runs each probe in its own
+process, checks the depth result and requires that session to report
+TensorRT. The marker in `ort_tensorrt\.trt_verified` records the graphs
+that passed. A new grid can still use DirectML until verified. During
+conversion check **Depth in use** for the selected grid and provider.
 
 At runtime, renderers using the same (model, runtime, grid) triple attach to one
 process-wide inference service. Only a renewable leader surface performs the
@@ -930,6 +997,13 @@ three are cheap to live with, and none of them can bite silently:
   JSON store is loaded; worth unifying if a second Qt-side setting ever appears.
 
 ### TensorRT opt-in (local, never redistributed)
+
+For 5.6.0 use the [installation and upgrade procedure](docs/releases/v5.6.0.md)
+and the [per-graph results](docs/validation/SyLC_5.6.0_engines.csv).
+The following development log records the early experiments with a smaller
+set of models. Its timings and graph counts refer to those experiments.
+
+#### Earlier TensorRT experiments
 
 An optional, NVIDIA-only execution provider for the same DA3 ONNX models
 above. **Measured on moving content with the default Quality preset (RTX 4090,
@@ -1297,20 +1371,32 @@ whitelist to include it is a decision for a future gate, not automatic.
 ## Standalone build (no-console exe)
 Built with **Nuitka --standalone** via `scripts/build/build_exe_v530.bat` (bundles edge264 /
 mpv-2 / ffprobe + av*/sw* as data files; ebml, matroska and the
-`.pyd` are auto-bundled by Nuitka's dependency scan). The `build_nuitka/` output is
-git-ignored — rebuild via `scripts\build\build_exe_v530.bat`.
+`.pyd` are auto-bundled by Nuitka's dependency scan). The standalone folder is
+`build_release_v530/SyLC_3D_Player.dist/`. The script also copies the external
+encoding and muxing tools after Nuitka finishes.
+
+**Native module in 5.6.0.** Rebuild the extension and install it in
+`runtime/` before invoking Nuitka. The offline exporter requires
+`synth3d_export_mode` and `synth3d_wait`. On Windows the optional NVIDIA
+optical flow backend needs CUDA headers at build time. It resolves the
+versioned driver functions from System32 when requested. A DirectML-only
+installation can import the same module without loading the CUDA driver.
+The two local ONNX face models in `models/face/` ship with `LICENSE.txt`
+and `NOTICE.txt`. The DA3 packs, TensorRT engines and optional MatAnyone 2
+runtime are separate downloads. See the [release notes](docs/releases/v5.7.0.md)
+for the portable archive name and checksum.
 
 **The `v530` in the script name is historical.** It is the current release
-script and stamps `--file-version=5.5.2 --product-version=5.5.2`; the version
+script and stamps `--file-version=5.7.0 --product-version=5.7.0`; the version
 of a build comes from those flags, not from the filename. The same applies to
 its `--output-dir=build_release_v530` and to `tools_dev/make_github_release.py`'s
 `--dest GitHub_v530` default. Renaming them would touch `.gitignore`, this file,
 `README.md`, `docs/PROJECT_LAYOUT.md` and `wiki/Building-from-Source.md`, so the
 names are kept and documented instead of quietly drifting.
 
-**`scripts/build/build_exe_onefile.bat` is not part of the v5.5.2 release.** It still carries
+**`scripts/build/build_exe_onefile.bat` is not part of the v5.7.0 release.** It still carries
 v5.0.0 version stamps throughout and predates the 2D→3D packaging whitelist, so
 it bundles neither `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` nor
 `model_fetcher` / `model_download_dialog`: a binary built from it plays video but
 answers `models/MANIFEST.json is missing from this install` to every AI action.
-v5.5.2 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.
+v5.7.0 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.

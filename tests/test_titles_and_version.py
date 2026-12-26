@@ -23,9 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 # ---- the version ----------------------------------------------------------------
-def test_the_version_is_5_5_2():
+def test_the_version_is_5_7_0():
     from sylc.version import VERSION
-    assert VERSION == '5.5.2'
+    assert VERSION == '5.7.0'
 
 
 def test_the_packaging_files_carry_the_same_version():

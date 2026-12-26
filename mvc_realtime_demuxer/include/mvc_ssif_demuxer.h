@@ -155,10 +155,12 @@ public:
     // ---- PGS subtitle streaming (dual-file/M2TS) ----
     // PIDs of PGS (Presentation Graphics) subtitle streams found in the base PMT.
     std::vector<uint16_t> getSubtitlePids() const;
-    // Select a subtitle PID to stream (0 disables).
+    // Select a subtitle PID to stream (0 disables). Callable from any thread, also while
+    // open() or a read is running: the choice is only noted here, and taken by the thread
+    // that reads (applySubtitleChoice), the one owner of the reassembly state below.
     void setSubtitlePid(int pid);
     // True if a reassembled subtitle block is queued.
-    bool hasSubtitleData() const { return !subtitleQueue_.empty(); }
+    bool hasSubtitleData() { applySubtitleChoice(); return !subtitleQueue_.empty(); }
     // Pop one subtitle block (PTS in ms + raw PGS bytes). Returns false if none.
     bool readSubtitleBlock(int64_t& timestampMs, std::vector<uint8_t>& data);
 
@@ -318,6 +320,8 @@ private:
     long orphanBaseDrops_ = 0;
 
     // PGS subtitle streaming state
+    std::atomic<int> requestedSubtitlePid_{-1};         // noted by setSubtitlePid; -1 = none
+    void applySubtitleChoice();                         // reading thread only
     int selectedSubtitlePid_ = 0;                       // 0 = disabled
     std::map<uint16_t, PESState> subtitlePesStates_;    // PID -> reassembly
     struct SubtitleBlock { int64_t timestampMs; std::vector<uint8_t> data; };

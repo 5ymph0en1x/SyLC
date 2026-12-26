@@ -5,7 +5,7 @@ from sylc.stereo_hud import StereoHudController
 
 def test_main_window_thumbnail_remains_native_with_external_framepack():
     # Active stereo HUD + external FramePack means hide_native=False: keep the
-    # ordinary main-window tooltip and optionally paint the HUD copy too.
+    # ordinary tooltip for direct main-window input. Routed input is HUD-only.
     assert StereoHudController._thumbnail_uses_hud(True, False) is False
 
 

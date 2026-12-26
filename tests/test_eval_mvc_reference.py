@@ -166,3 +166,20 @@ def test_only_an_image_this_tool_mounted_is_dismounted(monkeypatch):
     source.close()
     source.close()
     assert calls == ["film.iso"]
+
+
+def test_tied_depth_values_do_not_correlate_by_raster_order():
+    i = np.arange(10000).reshape(100, 100)
+    mask = np.ones_like(i, bool)
+    a, b = i % 2, i // 2 % 2
+    assert ref.compare(a, mask, b, mask)["spearman"] == 0
+    assert ref.compare(i, mask, np.zeros_like(i), mask)["spearman"] is None
+    assert ref._spearman(i, i * 0, mask) is None
+    assert ref._spearman(a, a, mask) == 1
+
+
+def test_low_grid_weights_partial_boxes_and_clamps_borders():
+    grid = np.zeros((17, 18), np.float32)
+    grid[-1, 16:] = 1.
+    np.testing.assert_allclose(ref._low_depth(grid),
+                               [[1/16, 3/16], [3/16, 9/16]], atol=1/65535)

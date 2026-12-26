@@ -9,7 +9,13 @@ be attached. With this fixture the real back ends stay readable and become
 unable to act, whatever a test does.
 """
 
+import os
+
 import pytest
+
+# The tests read the English texts, whatever Windows and the viewer speak. Set
+# before any module of the player is imported: that is when it chooses.
+os.environ['SYLC_LANGUAGE'] = 'en'
 
 
 @pytest.fixture

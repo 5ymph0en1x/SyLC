@@ -59,6 +59,10 @@ public:
     bool infer(const float* chw, float* out, std::string& err,
                float* confidence = nullptr);
     int input_views() const;
+    // Borrowed by optional CPU heads, valid until shutdown().
+    const struct OrtApi* ort_api() const;
+    struct OrtEnv* ort_env() const;
+    struct OrtMemoryInfo* ort_memory() const;
 
     const char* provider() const;       // "TensorRT" | "DirectML" | "CPU" | "none"
 

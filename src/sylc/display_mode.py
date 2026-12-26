@@ -27,8 +27,9 @@ long as it is fullscreen, and hand the desktop back afterwards:
   answers "not yet" at once and `on_mode_ready` tells the owner when to ask
   again. The player's window thread is never held for more than the mode
   switch itself, about a second;
-* every failure is silent for the picture: the window goes fullscreen exactly
-  as it always did, and one log line says why the mode was not changed.
+* once Windows accepts a temporary mode, the frame-packed window checks
+  the target timing and asks the viewer to confirm a new signal. A timeout
+  returns the desktop even if the Qt event loop is still busy.
 
 `Win32Display` is the only part that talks to Windows. `FramePackDisplaySwitch`
 holds the policy and takes any object with the same six methods, which is how
@@ -44,6 +45,7 @@ import ctypes
 import logging
 import sys
 import threading
+import time
 from collections import namedtuple
 from ctypes import wintypes
 
@@ -410,6 +412,13 @@ class Win32Display:
             return parts[1], edid
         return '', None
 
+    def active_signals(self, device):
+        from sylc.display_signal import active_signals
+        return active_signals(device)
+
+    def monitor_edid(self, device):
+        return self._monitor(device)[1]
+
     def declares_3d(self, device):
         """Does the display on `device` advertise HDMI 3D in its EDID?"""
         return edid_declares_3d(self._monitor(device)[1])
@@ -536,6 +545,14 @@ class FramePackDisplaySwitch:
         self._device = None        # display currently borrowed, or None
         self._last_device = None   # last display touched, for display_rect()
         self._reported = set()     # devices whose "left alone" reason is logged
+        # Optional UI, installed only on the frame-packed output. The timer
+        # and restore are independent of Qt (a driver may stall presentation).
+        self.trial = None
+        self._lock = threading.Lock()
+        self._timer = None
+        self._expired = False
+        self._restoring = False
+        self.last_change_ts = 0.0
 
     @property
     def engaged(self):
@@ -562,12 +579,13 @@ class FramePackDisplaySwitch:
 
     def engage(self, hwnd, fps=None):
         """Switch the display under `hwnd` to frame packing, if it offers it."""
-        if self._device is not None:
+        if self._device is not None or self._restoring:
             return False
         try:
             return self._engage(hwnd, fps)
         except Exception:
             logger.exception("[DISPLAY] frame-packing mode switch failed")
+            self.release()
             return False
 
     def prepare(self, device, fps=None):
@@ -582,7 +600,7 @@ class FramePackDisplaySwitch:
         driver tries a timing on it is held for the whole trial (measured:
         nine seconds of frozen picture and a decoder backlog behind it).
         """
-        if self._device is not None:
+        if self._device is not None or self._restoring:
             return False
         try:
             if self._creating:
@@ -634,12 +652,19 @@ class FramePackDisplaySwitch:
             self._note_once(device, "the driver refused %dx%d@%d (code %d)"
                             % (width, height, mode.refresh, verdict))
             return False
+        if self.trial is not None:
+            from sylc.display_signal import log_desktop
+            log_desktop(display, device, 'before')
         # From here on the display may have changed even if a call reports
         # failure, so arm every restore path before asking for the change.
         self._device = self._last_device = device
         _borrowed[device] = display
         _arm_exit_restore()
+        self.last_change_ts = time.monotonic()
         result = display.apply_temporary(device, mode)
+        self.last_change_ts = time.monotonic()
+        if result == DISP_CHANGE_SUCCESSFUL and self.trial is not None:
+            self._arm_trial(display, device, wanted, mode.refresh)
         after = display.current_mode(device) if result == DISP_CHANGE_SUCCESSFUL else None
         if after is None or (after.width, after.height) != self._size:
             logger.warning("[DISPLAY] %s did not enter %dx%d@%d (code %s): "
@@ -647,7 +672,7 @@ class FramePackDisplaySwitch:
                            device, width, height, mode.refresh, result)
             self.release()
             return False
-        logger.info("[DISPLAY] %s: frame packing %dx%d@%d engaged (desktop was "
+        logger.info("[DISPLAY] %s: Windows desktop now %dx%d@%d (desktop was "
                     "%dx%d@%d)", device, width, height, after.refresh,
                     current.width, current.height, current.refresh)
         return True
@@ -679,6 +704,7 @@ class FramePackDisplaySwitch:
             return False
         _creation_tried.add((device, millihz))
         self._creating = True
+        self.last_change_ts = time.monotonic()
         self._last_device = device
         # The trial is a real mode change: every exit path must undo it.
         _borrowed[device] = display
@@ -694,6 +720,7 @@ class FramePackDisplaySwitch:
                 if self._device != device:
                     _borrowed.pop(device, None)
                 self._creating = False
+                self.last_change_ts = time.monotonic()
                 ready = self.on_mode_ready
                 if ready is not None:
                     try:
@@ -730,22 +757,82 @@ class FramePackDisplaySwitch:
                         device)
         return made
 
+    def _arm_trial(self, display, device, wanted, selected):
+        token = object()
+        seconds = self.trial.seconds
+        self._deadline = time.monotonic() + seconds
+        self._token = token
+        self._timer = threading.Timer(seconds, self._expire, args=(token,))
+        self._timer.daemon = True
+        self._timer.start()
+        self.trial.begin(token, self._deadline, display, device, wanted, selected)
+
+    def confirm(self, token):
+        """Only this trial, while it is still live. The display stays borrowed."""
+        with self._lock:
+            if (self._timer is None or token is not self._token
+                    or time.monotonic() >= self._deadline):
+                return False
+            self._timer.cancel()
+            self._timer = None
+            return True
+
+    def _expire(self, token):
+        # Do not call Qt or hold a lock across the driver call. Leave the
+        # device claimed until the UI processes the corresponding exit so
+        # a queued resize/show cannot immediately re-engage frame packing.
+        with self._lock:
+            if self._timer is None or token is not self._token:
+                return
+            self._timer = None
+            self._expired = self._restoring = True
+            device = self._device
+        logger.warning("[DISPLAY] %s: frame packing unconfirmed, timed restore", device)
+        try:
+            self._restore(device)
+        finally:
+            self._restoring = False
+            try:
+                self.trial.timedOut.emit(token)
+            except RuntimeError:  # output already destroyed
+                pass
+
     def release(self):
-        """Give the borrowed display its desktop mode back."""
-        device, self._device = self._device, None
-        if device is None:
-            return False
-        _borrowed.pop(device, None)
+        """Give the borrowed display its desktop mode back, exactly once."""
+        with self._lock:
+            device, self._device = self._device, None
+            if device is None:
+                return False
+            expired, self._expired = self._expired, False
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+        try:
+            if self.trial is not None:
+                self.trial.dismiss()
+        finally:
+            # A failed timed restore leaves the loan outstanding. Retry on
+            # the GUI thread once the driver has returned, never concurrently.
+            if not expired or (not self._restoring and _borrowed.get(device) is self._backend):
+                self._restore(device)
+        return True
+
+    def _restore(self, device):
+        # Leave a failed restore on the exit safety net.
         try:
             result = self._display().restore(device)
+            self.last_change_ts = time.monotonic()
             if result == DISP_CHANGE_SUCCESSFUL:
+                _borrowed.pop(device, None)
                 logger.info("[DISPLAY] %s: desktop mode restored", device)
+                if self.trial is not None:
+                    from sylc.display_signal import log_desktop
+                    log_desktop(self._display(), device, 'restored')
             else:
                 logger.warning("[DISPLAY] %s: restoring the desktop mode "
                                "returned code %s", device, result)
         except Exception:
             logger.exception("[DISPLAY] could not restore the desktop mode")
-        return True
 
     def display_rect(self):
         """(x, y, w, h) of the last display touched, as it is NOW, or None."""

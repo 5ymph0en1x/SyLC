@@ -14,9 +14,9 @@ def test_synth3d_diagnostics_wrap_without_widening_menu():
     overlay = PremiumControlsOverlay()
     status = (
         "TensorRT · Quality 756x322px · 23.7 depth fps · 68832 ms · "
-        "2 surfaces · Lab 0.0% / p95 actif 0% / bord protégé 0.6% / "
-        "champ source 192x81 · matte 12.2/24.0 fps · 59 ms @640p · "
-        "contour 51%/16.4 ms / sparse 3.8% / rejet local 21.9%"
+        "2 surfaces · Lab 0.0% / p95 active 0% / protected edge 0.6% / "
+        "source field 192x81 · matte 12.2/24.0 fps · 59 ms @640p · "
+        "contour 51%/16.4 ms / sparse 3.8% / local reject 21.9%"
     )
 
     overlay.set_synth3d_status(status)

@@ -24,21 +24,22 @@ import threading
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 
 from sylc.export_range_marks import RangeMarks, progress_label
+from sylc.i18n import tr
 
 logger = logging.getLogger(__name__)
 
-_WHY_HDR_CHECK = 'Checking whether this source is HDR…'
-_WHY_HDR_UNREAD = 'Could not tell whether this source is HDR'
+_WHY_HDR_CHECK = tr('Checking whether this source is HDR…')
+_WHY_HDR_UNREAD = tr('Could not tell whether this source is HDR')
 # HDR export (lot 1): an HDR source is exported in HDR or in SDR
-_WHY_COPY_HDR = 'A copy keeps the picture as it is (HDR)'
-_WHY_NVENC = 'Keeping HDR when re-encoding needs an NVIDIA GPU that encodes two-view HEVC in 10 bits'
-_WHY_NVENC_CHECK = 'Checking whether this GPU can re-encode in HDR…'
-_WHY_SDR_OFF = 'The conversion to SDR is turned off (SYLC_EXPORT_SDR_GPU=0)'
-_WHY_HDR_OFF = 'Re-encoding in HDR is turned off (SYLC_EXPORT_HDR=0)'
-_WHY_SWAP = 'The eye order must be swapped: only a re-encode can do that'
-_WHY_POINTS = 'The cut points of this file cannot be read'
-_WHY_LOADING = 'Reading the cut points of this file…'
-_WHY_ARMED = 'Export starts as soon as the picture of the mark is shown'
+_WHY_COPY_HDR = tr('A copy keeps the picture as it is (HDR)')
+_WHY_NVENC = tr('Keeping HDR when re-encoding needs an NVIDIA GPU that encodes two-view HEVC in 10 bits')
+_WHY_NVENC_CHECK = tr('Checking whether this GPU can re-encode in HDR…')
+_WHY_SDR_OFF = tr('The conversion to SDR is turned off (SYLC_EXPORT_SDR_GPU=0)')
+_WHY_HDR_OFF = tr('Re-encoding in HDR is turned off (SYLC_EXPORT_HDR=0)')
+_WHY_SWAP = tr('The eye order must be swapped: only a re-encode can do that')
+_WHY_POINTS = tr('The cut points of this file cannot be read')
+_WHY_LOADING = tr('Reading the cut points of this file…')
+_WHY_ARMED = tr('Export starts as soon as the picture of the mark is shown')
 _POLL_MS = 60
 _POLL_LIMIT = 200           # 12 s: a backward seek on a disc can take seconds
 _GIVE_UP_POLLS = 17         # ~1 s: the player is done and shows no picture at all
@@ -233,7 +234,7 @@ class RangeBarMixin:
             if nv.allowed():
                 res = nv.available()
             else:
-                res = (False, f're-encoding in HDR is turned off ({nv.ENV}=0)')
+                res = (False, tr('re-encoding in HDR is turned off ({setting}=0)', setting=nv.ENV))
             try:
                 QTimer.singleShot(0, owner, lambda: done(res))
             except RuntimeError:
@@ -546,8 +547,10 @@ class RangeBarMixin:
         self._range_update_export()
         notify = getattr(self, 'show_3d_notification', None)
         if notify:
-            notify('Could not show the requested picture. Previous marks restored'
-                   + ('; nothing was exported.' if armed else '.'), success=False)
+            notify(tr('Could not show the requested picture. Previous marks restored; '
+                      'nothing was exported.') if armed else
+                   tr('Could not show the requested picture. Previous marks restored.'),
+                   success=False)
 
     def _range_poll(self):
         p = self._range_pending

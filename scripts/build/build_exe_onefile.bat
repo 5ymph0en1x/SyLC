@@ -17,6 +17,7 @@ python -m nuitka SyLC_3D_Player.py ^
   --include-module=sylc.bluray_disc ^
   --include-module=sylc.lavf_h264_demuxer ^
   --include-module=sylc.thumbnail_service ^
+  --include-module=sylc.thumbnail_preview ^
   --include-package=sylc.native_renderer ^
   --include-data-files=runtime/edge264.dll=runtime/edge264.dll ^
   --include-data-files=runtime/mpv-2.dll=runtime/mpv-2.dll ^

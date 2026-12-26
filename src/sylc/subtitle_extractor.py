@@ -13,6 +13,8 @@ import tempfile
 import logging
 from typing import List, Optional, Tuple
 from dataclasses import dataclass
+from sylc.i18n import tr
+from sylc.track_metadata import _humanize_lang
 
 logger = logging.getLogger(__name__)
 
@@ -42,17 +44,11 @@ class SubtitleTrackInfo:
         if self.title:
             parts.append(self.title)
         if self.language:
-            lang_names = {
-                'eng': 'English', 'fre': 'French', 'fra': 'French',
-                'ger': 'German', 'deu': 'German', 'spa': 'Spanish',
-                'ita': 'Italian', 'jpn': 'Japanese', 'chi': 'Chinese',
-                'kor': 'Korean', 'por': 'Portuguese', 'rus': 'Russian'
-            }
-            lang_display = lang_names.get(self.language, self.language.upper())
+            lang_display = _humanize_lang(self.language)
             if lang_display not in parts:
                 parts.append(lang_display)
         if not parts:
-            parts.append(f"Track {self.track_id}")
+            parts.append(tr("Track {track_id}", track_id=self.track_id))
         return " - ".join(parts)
 
 

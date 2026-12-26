@@ -15,10 +15,11 @@ import time
 import numpy as np
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QImage, QLinearGradient,
-                           QMouseEvent, QPainter, QPainterPath, QPen, QWheelEvent)
+from PySide6.QtGui import (QAction, QColor, QFont, QFontMetrics, QImage, QLinearGradient,
+                           QEnterEvent, QMouseEvent, QPainter, QPainterPath, QPen, QWheelEvent)
 from PySide6.QtWidgets import (QApplication, QAbstractButton, QComboBox, QLabel,
                                QSlider, QWidget)
+from sylc.i18n import tr
 
 
 logger = logging.getLogger("SyLC.StereoHUD")
@@ -37,7 +38,7 @@ class StereoHudController(QObject):
     Manages the 3D HUD (Heads-Up Display) overlay logic.
     Captures the off-screen PremiumControlsOverlay and generates a texture.
     """
-    ACTIVE_MODES = {"mvc", "sbs", "tab", "glasses", "dual"}
+    ACTIVE_MODES = {"mvc", "sbs", "tab", "glasses", "dual", "shutter"}
     DEFAULT_DISPARITY = 0.003
     MAX_POPUP_ROWS = 8
     POPUP_ROW_H = 34
@@ -64,6 +65,9 @@ class StereoHudController(QObject):
         self._pressed_widget = None
         self._pressed_output = None
         self._hover_widget = None
+        self._hover_output = None
+        self.host.installEventFilter(self)
+        self.overlay.time_slider.hud_thumbnail_changed.connect(self._thumbnail_changed)
 
         # Popup is a dict with owner/kind/entries/rect/scroll/hover/pressed.
         # QComboBox entries store original item indices; menu entries store QAction.
@@ -76,9 +80,15 @@ class StereoHudController(QObject):
         self._timer.start()
 
     # ------------------------------------------------------------------ state
+    def _thumbnail_changed(self):
+        # Include the new or cleared preview on the next HUD tick, also paused.
+        self._last_capture = 0.0
+
     def set_desired_visible(self, visible):
         self.desired_visible = bool(visible)
         if not self.desired_visible:
+            self._update_hover(None)
+            self.overlay.time_slider.cancel_preview()
             self._close_popup()
         self.sync(force=True)
 
@@ -101,7 +111,12 @@ class StereoHudController(QObject):
         mode = str(getattr(self.host, "current_stereo_mode", "")).lower()
         enabled = bool(getattr(self.host, "has_media", False)
                        and getattr(self.host, "is_3d_enabled", False)
-                       and mode in self.ACTIVE_MODES)
+                       and mode in self.ACTIVE_MODES
+                       # the calibration card has the picture to itself
+                       and getattr(self.host, '_shutter_calibrating', None) is None
+                       # before its first picture, or stepped aside: the ordinary bar
+                       and (mode != "shutter"
+                            or bool(getattr(self.host, '_shutter_in_sight', lambda: False)())))
 
         has_external = False
         fp = getattr(self.host, 'framepacking_window', None)
@@ -109,6 +124,8 @@ class StereoHudController(QObject):
             has_external = True
         eyes = getattr(self.host, 'eye_windows', None)
         if eyes and any(e and getattr(e, 'isVisible', lambda: False)() for e in eyes):
+            has_external = True
+        if getattr(self.host, '_shutter_external', lambda: False)():
             has_external = True
 
         hide_native = not has_external
@@ -120,7 +137,8 @@ class StereoHudController(QObject):
             except Exception:
                 candidates = []
             for widget in candidates:
-                if not hide_native and widget is getattr(self.host, 'mvc_embedded_widget', None):
+                if ((not hide_native or getattr(self.host, '_shutter_covers', False))
+                        and widget is getattr(self.host, 'mvc_embedded_widget', None)):
                     continue
                 if not hasattr(widget, "set_hud") or not hasattr(widget, "clear_hud"):
                     continue
@@ -133,9 +151,12 @@ class StereoHudController(QObject):
                     continue
                 targets.append(widget)
 
-        signature = (enabled, mode, tuple(id(w) for w in targets))
+        signature = (enabled, mode, hide_native, tuple(id(w) for w in targets))
         if not force and signature == self._last_active_signature:
             return
+        if self._last_active_signature != signature:
+            self._update_hover(None)
+            self.overlay.time_slider.cancel_preview()
         self._last_active_signature = signature
 
         old_targets = list(self._targets)
@@ -154,15 +175,11 @@ class StereoHudController(QObject):
 
         time_slider = getattr(self.overlay, 'time_slider', None)
         if time_slider:
-            # Suppress the native tooltip only when the stereo HUD replaces
-            # the main-window overlay. In FramePack/external-eye layouts the
-            # native bar remains in the main window, so its thumbnail belongs
-            # there and can be shown alongside the stereo HUD copy.
-            thumbnail_hud = self._thumbnail_uses_hud(
-                self.active, hide_native)
-            time_slider.setProperty('hud_mode', thumbnail_hud)
-            if thumbnail_hud and hasattr(time_slider, '_preview_widget'):
-                time_slider._preview_widget.hide()
+            # This is the default for direct Qt input only. Pointer events
+            # from a stereo surface always belong to the HUD, even with an
+            # external FramePack window and a separate native control bar.
+            time_slider.setProperty('hud_mode', self._thumbnail_uses_hud(
+                self.active, hide_native))
 
         was_dont_show = self.overlay.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
 
@@ -233,6 +250,8 @@ class StereoHudController(QObject):
         eyes = getattr(self.host, 'eye_windows', None)
         if eyes and any(e and getattr(e, 'isVisible', lambda: False)() for e in eyes):
             has_external = True
+        if getattr(self.host, '_shutter_external', lambda: False)():
+            has_external = True
 
         hide_native = not has_external
 
@@ -255,32 +274,13 @@ class StereoHudController(QObject):
             self.overlay.ensurePolished()
             self._first_push_done = True
 
-        # Timeline hover vignette, against the REAL PremiumTimelineSlider API:
-        # hover is `_hover_pos` (pixel x, -1 = none — NOT the old TimeSlider's
-        # `_is_hovering`), the cache holds (pixmap, exact, idr_s) TUPLES keyed
-        # by round(seconds), and `_nearest_cached` supplies the same approx
-        # fallback the native tooltip shows while the exact thumb decodes.
-        # The reserved band takes the ACTUAL pixmap height (a fixed 85 px band
-        # clipped the XL tooltip entirely off-canvas).
-        active_slider = getattr(self.overlay, 'time_slider', None)
-        vignette_pix = None
-        vignette_h = 0
-        hover_px = getattr(active_slider, '_hover_pos', -1) if active_slider else -1
-        if hover_px is not None and hover_px >= 0:
-            hover_key = round(getattr(active_slider, '_hover_time', -1.0))
-            cache = getattr(active_slider, '_preview_cache', None) or {}
-            entry = cache.get(hover_key)
-            candidate = entry[0] if isinstance(entry, tuple) else entry
-            if candidate is None:
-                nearest = getattr(active_slider, '_nearest_cached', None)
-                if callable(nearest):
-                    try:
-                        candidate = nearest(hover_key)
-                    except Exception:
-                        candidate = None
-            if candidate is not None and not candidate.isNull():
-                vignette_pix = candidate
-                vignette_h = candidate.height() + 34   # image + timestamp chip
+        # Only the slider can publish a settled HUD hover. Reading the raw
+        # cache here would bypass its dwell and mirror the native tooltip.
+        active_slider = self.overlay.time_slider
+        vignette_pix = active_slider.hud_thumbnail
+        preview = None
+        vignette_h = vignette_pix.height() + 34 if vignette_pix is not None else 0
+        hover_px = active_slider._hover_pos
 
         popup_h = max(self._popup_height(), vignette_h)
         self._bar_offset = popup_h
@@ -320,6 +320,9 @@ class StereoHudController(QObject):
                 painter.drawRoundedRect(
                     QRectF(draw_x, draw_y, pw, ph), 6, 6)
                 painter.drawPixmap(draw_x, draw_y, vignette_pix)
+                hdr = getattr(vignette_pix, 'hdr_preview', None)
+                if hdr is not None:
+                    preview = (draw_x, draw_y, hdr)
 
                 # Timestamp chip under the image — the same information the
                 # native floating tooltip carries.
@@ -360,7 +363,8 @@ class StereoHudController(QObject):
             try:
                 rect = self._hud_rect(target, width, canvas_h)
                 self._target_rects[id(target)] = rect
-                target.set_hud(rgba, *rect, disparity=self.DEFAULT_DISPARITY, opacity=1.0)
+                target.set_hud(rgba, *rect, disparity=self.DEFAULT_DISPARITY, opacity=1.0,
+                               preview=preview)
                 if force_refresh and hasattr(target, "refresh_hud"):
                     target.refresh_hud()
             except RuntimeError:
@@ -370,6 +374,9 @@ class StereoHudController(QObject):
 
     def shutdown(self):
         self._timer.stop()
+        self.host.removeEventFilter(self)
+        self._update_hover(None)
+        self.overlay.time_slider.cancel_preview()
         self._clear_targets(refresh=False)
         for widget in list(self._targets):
             self._detach_target(widget, clear=False)
@@ -490,9 +497,17 @@ class StereoHudController(QObject):
         self._target_rects.pop(id(widget), None)
 
     def eventFilter(self, watched, event):
+        et = event.type()
+        if watched is self.host:
+            if et == QEvent.Type.Hide or (et == QEvent.Type.WindowStateChange
+                                         and self.host.isMinimized()):
+                self.overlay.time_slider.cancel_preview('native')
+            return False
         if watched not in self._targets or not self.active:
             return super().eventFilter(watched, event)
-        et = event.type()
+        if et in (QEvent.Type.Leave, QEvent.Type.Hide) and watched is self._hover_output:
+            self._update_hover(None)
+            return False
         if et not in _MOUSE_TYPES and et != QEvent.Type.Wheel:
             return super().eventFilter(watched, event)
         self.last_interaction = time.monotonic()
@@ -548,6 +563,9 @@ class StereoHudController(QObject):
         point = self._texture_point(output, event.position())
         et = event.type()
 
+        # Qt replaces the second press of a quick pair with a double-click.
+        # Sending it to a QPushButton with a menu opens a native QMenu.
+        is_press = et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
         popup_entry = self._popup_entry_at(point) if point is not None else None
         if self._popup is not None and et == QEvent.Type.MouseMove:
             hover = popup_entry[0] if popup_entry is not None else -1
@@ -555,13 +573,18 @@ class StereoHudController(QObject):
                 self._popup["hover"] = hover
                 self._last_capture = 0.0
             return point is not None
-        if self._popup is not None and et == QEvent.Type.MouseButtonPress:
+        if self._popup is not None and is_press:
             if popup_entry is not None:
                 self._popup["pressed"] = popup_entry[0]
                 self.interacting = True
                 return True
+            if point is not None and self._widget_at_texture_point(point)[0] is self._popup["owner"]:
+                # Toggle the whole menu (including any submenu) on release.
+                # Keep this gesture in the HUD even if the main window is visible.
+                self._popup["pressed"] = -1
+                self.interacting = True
+                return True
             self._close_popup()
-            self._last_capture = 0.0
         elif self._popup is not None and et == QEvent.Type.MouseButtonRelease:
             if popup_entry is not None:
                 row, entry = popup_entry
@@ -570,11 +593,13 @@ class StereoHudController(QObject):
                 self.interacting = False
                 return True
             self._close_popup()
+            return True
 
         if point is None:
             # Preserve a slider drag that leaves the HUD by clamping its local
             # position; otherwise release the press cleanly.
             if self._pressed_widget is None:
+                self._update_hover(None)
                 return False
             point = QPointF(
                 min(max(event.position().x(), 0.0), float(self.overlay.width() - 1)),
@@ -586,20 +611,19 @@ class StereoHudController(QObject):
             overlay_point = QPoint(int(round(point.x())),
                                    int(round(point.y() - self._bar_offset)))
             local = QPointF(child.mapFrom(self.overlay, overlay_point))
+        if et == QEvent.Type.MouseMove:
+            self._update_hover(child, output)
         if child is None:
             return False
 
-        if et == QEvent.Type.MouseMove:
-            self._update_hover(child)
-        if et == QEvent.Type.MouseButtonPress:
-            self._pressed_widget = child
-            self._pressed_output = output
-            self.interacting = True
-            # QComboBox and menu buttons normally create a native top-level
-            # popup on press. Consume that press: release opens our per-eye
-            # texture popup instead.
-            if isinstance(child, QComboBox) or self._button_menu(child) is not None:
-                return True
+        if is_press:
+            menu_control = isinstance(child, QComboBox) or self._button_menu(child) is not None
+            if menu_control or et == QEvent.Type.MouseButtonPress:
+                self._pressed_widget = child
+                self._pressed_output = output
+                self.interacting = True
+            if menu_control:
+                return True  # only the release opens the per-eye popup
         if et == QEvent.Type.MouseButtonRelease and self._pressed_widget is not None:
             child = self._pressed_widget
             overlay_point = QPoint(int(round(point.x())),
@@ -611,7 +635,7 @@ class StereoHudController(QObject):
         open_popup = (et == QEvent.Type.MouseButtonRelease
                       and child is self._pressed_widget)
         if open_popup and isinstance(child, QComboBox):
-            self._open_combo_popup(child)
+            self._open_combo_popup(child, event.modifiers())
             self._pressed_widget = None
             self._pressed_output = None
             self.interacting = False
@@ -627,7 +651,10 @@ class StereoHudController(QObject):
         global_pos = QPointF(child.mapToGlobal(QPoint(int(local.x()), int(local.y()))))
         clone = QMouseEvent(et, local, global_pos, event.button(), event.buttons(),
                             event.modifiers(), event.pointingDevice())
-        QApplication.sendEvent(child, clone)
+        if et == QEvent.Type.MouseMove and child is self.overlay.time_slider:
+            child.move_on_timeline(clone, hud_position=event.position())
+        else:
+            QApplication.sendEvent(child, clone)
         if et == QEvent.Type.MouseButtonRelease:
             self._pressed_widget = None
             self._pressed_output = None
@@ -666,13 +693,19 @@ class StereoHudController(QObject):
         self._last_capture = 0.0
         return True
 
-    def _update_hover(self, child):
-        if child is self._hover_widget:
+    def _update_hover(self, child, output=None):
+        if child is self._hover_widget and output is self._hover_output:
             return
-        if self._hover_widget is not None:
-            QApplication.sendEvent(self._hover_widget, QEvent(QEvent.Type.Leave))
+        previous = self._hover_widget
         self._hover_widget = child
-        QApplication.sendEvent(child, QEvent(QEvent.Type.Enter))
+        self._hover_output = output if child is not None else None
+        if previous is not None:
+            # A delayed leave from the projector must not dismiss a new
+            # native hover on the same (shared) timeline widget.
+            if previous is not self.overlay.time_slider or previous._preview_target != 'native':
+                QApplication.sendEvent(previous, QEvent(QEvent.Type.Leave))
+        if child is not None:
+            QApplication.sendEvent(child, QEnterEvent(QPointF(), QPointF(), QPointF()))
 
     # ----------------------------------------------------------------- popups
     def _button_menu(self, child):
@@ -686,10 +719,16 @@ class StereoHudController(QObject):
         except Exception:
             return None
 
-    def _open_combo_popup(self, combo):
+    def _open_combo_popup(self, combo, modifiers=Qt.KeyboardModifier.NoModifier):
+        # The native list is never opened here: its hidden row is settled now.
+        offered = getattr(combo, "is_offered", None)
+        if offered is not None:
+            combo.reveal(modifiers & Qt.KeyboardModifier.ControlModifier)
         entries = []
         model = combo.model()
         for index in range(combo.count()):
+            if offered is not None and not offered(index):
+                continue
             enabled = True
             try:
                 enabled = bool(model.flags(model.index(index, combo.modelColumn()))
@@ -713,7 +752,7 @@ class StereoHudController(QObject):
             pass
         entries = []
         if include_back:
-            entries.append({"label": "‹ Back", "value": "__back__", "enabled": True,
+            entries.append({"label": tr("‹ Back"), "value": "__back__", "enabled": True,
                             "checked": False, "submenu": None})
         for action in menu.actions():
             if not action.isVisible():
@@ -732,7 +771,7 @@ class StereoHudController(QObject):
                 slider = holder.findChild(QSlider) if holder is not None else None
                 label_widget = holder.findChild(QLabel) if holder is not None else None
                 if slider is not None:
-                    entries.append({"label": label_widget.text() if label_widget else "Value",
+                    entries.append({"label": label_widget.text() if label_widget else tr("Value"),
                                     "value": slider, "enabled": slider.isEnabled(),
                                     "checked": False, "submenu": None,
                                     "slider": slider})
@@ -804,6 +843,14 @@ class StereoHudController(QObject):
         fm = QFontMetrics(self._popup_font())
         visible = self._popup["entries"][
             self._popup["scroll"]:self._popup["scroll"] + self.MAX_POPUP_ROWS]
+        # A slider can change the geometry title or checkmarks while the
+        # popup stays open. Read live actions without replaying aboutToShow
+        # (which would reload settings and disturb the ongoing adjustment).
+        for entry in visible:
+            action = entry.get("value")
+            if isinstance(action, QAction):
+                entry["label"] = action.text().replace("&", "").split("\t", 1)[0].strip()
+                entry["checked"] = action.isCheckable() and action.isChecked()
         text_w = max((max(fm.horizontalAdvance(e.get("label", "")),
                           fm.horizontalAdvance(e.get("sublabel", "")))
                       for e in visible), default=160)
@@ -886,7 +933,7 @@ class StereoHudController(QObject):
             if slider is not None:
                 painter.drawText(row.adjusted(10.0, 0.0, -150.0, 0.0),
                                  Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                                 entry.get("label", "Value"))
+                                 entry.get("label", tr("Value")))
                 track_left = row.left() + max(120.0, row.width() * 0.48)
                 track_right = row.right() - 32.0
                 track_y = row.center().y()
@@ -959,7 +1006,11 @@ class StereoHudController(QObject):
             self._last_capture = 0.0
             return
         if popup["kind"] == "combo":
-            popup["owner"].setCurrentIndex(int(value))
+            combo = popup["owner"]
+            # Same gesture as a click in the native list: the rows that act
+            # instead of selecting (passthrough, subtitle file) wait for it.
+            combo.view().pressed.emit(combo.model().index(int(value), combo.modelColumn()))
+            combo.setCurrentIndex(int(value))
         elif value is not None:
             value.trigger()
         self._close_popup()

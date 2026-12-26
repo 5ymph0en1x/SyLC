@@ -106,6 +106,7 @@ import zlib
 from dataclasses import dataclass
 
 from sylc import trt_runtime
+from sylc.i18n import tr
 
 # 1 MiB, as in model_fetcher: large enough that the per-chunk progress callback
 # and cancel check are free relative to the socket read, small enough that
@@ -929,7 +930,8 @@ def _acquire_runtime(target_dir, sm, plan, progress, cancel, opener, force):
     free = _free_bytes(stage)
     if free < needed:
         raise NotEnoughSpace(
-            f"{needed / 1e9:.2f} GB needed in {stage}, {free / 1e9:.2f} GB free")
+            tr("{needed:.2f} GB needed in {folder}, {free:.2f} GB free",
+               needed=needed / 1e9, folder=stage, free=free / 1e9))
 
     total = sum(m.download_size for m in pending.values())
     state = {"done": 0}

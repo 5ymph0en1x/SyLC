@@ -16,8 +16,9 @@ the bar sets it from shown_picture_time(). The rules (design 5.1):
 
 import bisect
 import os
+from sylc.i18n import tr
 
-MODES = {'copy': 'Direct copy', 'quality': 'Quality', 'fast': 'Fast'}
+MODES = {'copy': tr('Direct copy'), 'quality': tr('Quality'), 'fast': tr('Fast')}
 MIN_SPAN_S = 1.0
 
 
@@ -134,10 +135,10 @@ def duration_text(span_s):
     s = int(round(max(0.0, float(span_s))))
     h, m, sec = s // 3600, s % 3600 // 60, s % 60
     if h:
-        return f'{h} h {m:02d} min {sec:02d} s'
+        return tr('{h} h {m:02d} min {s:02d} s', h=h, m=m, s=sec)
     if m:
-        return f'{m} min {sec} s'
-    return f'{sec} s'
+        return tr('{m} min {s} s', m=m, s=sec)
+    return tr('{s} s', s=sec)
 
 
 def range_suffix(start_s, end_s):

@@ -11,6 +11,7 @@ clear_subtitle() widget overlay path (built for PGS) renders it.
 """
 
 import logging
+import math
 import re
 
 import numpy as np
@@ -46,6 +47,29 @@ def _dedup_stereo_lines(lines):
     return lines
 
 
+def _wrap(lines, width_of, limit):
+    """Break the lines wider than `limit`, at a space, or anywhere in a script
+    written without spaces (Chinese, Japanese). Rows of about the same length."""
+    out = []
+    for line in lines:
+        width = width_of(line)
+        if width <= limit:
+            out.append(line)
+            continue
+        goal = width / math.ceil(width / limit)
+        row = ''
+        for piece in re.findall(r'\s*(?:[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]|'
+                                r'[^\s\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]+)', line):
+            full = row and (width_of(row) >= goal or width_of(row + piece) > limit)
+            # A row never starts with the punctuation that closes the one before.
+            if full and piece not in '，。！？、：；）》」』…':
+                out.append(row.strip())
+                row = ''
+            row += piece
+        out.append(row.strip())
+    return out
+
+
 class TextSubtitleRenderer(QObject):
     """Renders subtitle text to an RGBA overlay image (Qt main thread only)."""
 
@@ -60,6 +84,7 @@ class TextSubtitleRenderer(QObject):
     FONT_PIXEL_SIZE = 58          # on the 1080-tall reference canvas
     OUTLINE_WIDTH = 6             # stroke diameter around glyphs
     BOTTOM_MARGIN = 52            # distance from canvas bottom to text block
+    SIDE_MARGIN = 100             # a longer line goes on two rows
     PADDING = 10                  # image padding so the outline is not clipped
 
     def __init__(self, parent=None):
@@ -68,9 +93,17 @@ class TextSubtitleRenderer(QObject):
         self._disparity = 0.0
         self._last_emit = None   # (img, x, y, w, h) — re-emit when depth arrives late
 
-        self._font = QFont(self.FONT_FAMILY)
-        self._font.setPixelSize(self.FONT_PIXEL_SIZE)
-        self._font.setWeight(QFont.Weight.DemiBold)
+    def _font_for(self, text):
+        """Segoe UI, then a font that has ALL the characters of the script: left
+        to itself Windows takes a Japanese font first, and draws the simplified
+        Chinese characters it lacks with another, thinner one."""
+        japanese = re.search(r'[\u3040-\u30ff]', text)
+        font = QFont([self.FONT_FAMILY, *(('Yu Gothic UI', 'Meiryo UI') if japanese else
+                                          ('Microsoft YaHei UI', 'Microsoft JhengHei UI',
+                                           'Malgun Gothic'))])
+        font.setPixelSize(self.FONT_PIXEL_SIZE)
+        font.setWeight(QFont.Weight.DemiBold)
+        return font
 
     def set_disparity(self, disparity):
         """Set the stereoscopic depth (normalized eye-width, >0 = pop-out).
@@ -122,7 +155,9 @@ class TextSubtitleRenderer(QObject):
         lines = [ln for ln in lines if ln] or ['']
         lines = _dedup_stereo_lines(lines)
 
-        fm = QFontMetrics(self._font)
+        font = self._font_for(text)
+        fm = QFontMetrics(font)
+        lines = _wrap(lines, fm.horizontalAdvance, REF_W - 2 * self.SIDE_MARGIN)
         line_h = fm.lineSpacing()
         widths = [max(1, fm.horizontalAdvance(ln)) for ln in lines]
         text_w = min(max(widths), REF_W - 2 * self.PADDING)
@@ -140,7 +175,7 @@ class TextSubtitleRenderer(QObject):
                 lw = min(widths[i], text_w)
                 lx = self.PADDING + (text_w - lw) / 2.0
                 baseline = self.PADDING + i * line_h + fm.ascent()
-                path.addText(lx, baseline, self._font, ln)
+                path.addText(lx, baseline, font, ln)
             pen = QPen(QColor(0, 0, 0, 235), self.OUTLINE_WIDTH,
                        Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                        Qt.PenJoinStyle.RoundJoin)

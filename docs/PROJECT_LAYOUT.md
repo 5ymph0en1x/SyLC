@@ -15,11 +15,13 @@ SyLC_Final/
 ├── tools/                  distributable diagnostic tools
 ├── tools_dev/              developer-only maintenance and benchmark tools
 ├── tests/                  characterization and policy tests
-├── models/                 download manifests (depth models, human matte)
-│                           and optional downloaded graphs
+├── models/                 depth and human matte manifests, optional DA3 graphs
+│   └── face/               bundled detector, face mesh and notices
 ├── matanyone2/             human matte runtime, present only once installed
 │                           on demand (never tracked, never shipped)
-├── docs/ and wiki/         engineering and user documentation
+├── docs/                   engineering and user documentation
+│   ├── releases/           public release notes and portable ZIP checksums
+│   └── validation/         anonymised measurement tables
 └── native source trees     edge264/, mvc_realtime_demuxer/, quest_app_native/
 ```
 

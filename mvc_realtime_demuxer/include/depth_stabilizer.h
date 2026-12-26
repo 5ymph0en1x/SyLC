@@ -80,7 +80,8 @@ public:
               const float* motion = nullptr, float scene_change = 0.0f,
               const float* confidence = nullptr,
               const float* surface_boundary = nullptr,
-              const float* fine_structure = nullptr);
+              const float* fine_structure = nullptr,
+              bool continuing_source = false);
 
     float alpha = 0.2f;            // EMA blend
     float alpha_static = 0.12f;    // adaptive EMA floor (motion == 0)
@@ -303,6 +304,7 @@ private:
     float last_confidence_ = 1.0f;
     bool last_cut_ = false;
     bool last_depth_cut_ = false;
+    bool pending_inversion_ = false;
     bool last_scene_cut_ = false;
     float last_depth_residual_ = 0.0f;
     float residual_baseline_ = 0.0f;       // ambient level between cuts
