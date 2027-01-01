@@ -1,5 +1,5 @@
 @echo off
-REM === SyLC 3D Player v5.7.0 - standalone no-console build (Nuitka, one-folder) ===
+REM === SyLC 3D Player v5.7.1 - standalone no-console build (Nuitka, one-folder) ===
 REM Prereqs: Python 3.14 venv with requirements.txt + nuitka (run from the activated venv)
 REM          + MSVC 2022 build tools. The script may be run from any directory.
 REM The short-range face detector and 468-point mesh ship with their notices.
@@ -60,9 +60,12 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-module=sylc.display_mode ^
   --include-module=sylc.display_signal ^
   --include-module=sylc.framepack_trial ^
+  --include-module=sylc.framepack_owner ^
   --include-module=sylc.nvidia_display ^
+  --include-module=sylc.hdmi_stereo ^
   --include-module=sylc.picture_format ^
   --include-module=sylc.picture_format_mixin ^
+  --include-module=sylc.leap_preparation ^
   --include-module=sylc.shutter_policy ^
   --include-module=sylc.shutter_output ^
   --include-module=sylc.shutter_mixin ^
@@ -78,7 +81,16 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-package=sylc.cast_sender ^
   --include-data-files=runtime/edge264.dll=runtime/edge264.dll ^
   --include-data-files=runtime/mpv-2.dll=runtime/mpv-2.dll ^
+  --include-data-files=runtime/ffmpeg.exe=runtime/ffmpeg.exe ^
+  --include-data-files=runtime/FFmpeg-LICENSE.txt=runtime/FFmpeg-LICENSE.txt ^
   --include-data-files=runtime/ffprobe.exe=runtime/ffprobe.exe ^
+  --include-data-files=runtime/sylc_leap.exe=runtime/sylc_leap.exe ^
+  --include-data-files=runtime/leap/emitter.img=runtime/leap/emitter.img ^
+  --include-data-files=mvc_realtime_demuxer/shutter/leap/firmware/tiers/fx3lafw/LICENSE.md=runtime/leap/LICENSE.md ^
+  --include-data-files=docs/SHUTTER.md=SHUTTER.md ^
+  --include-data-files=runtime/sylc_hdmi.exe=runtime/sylc_hdmi.exe ^
+  --include-data-files=scripts/hdmi/SyLC-HDMI-Test.cmd=SyLC-HDMI-Test.cmd ^
+  --include-data-files=scripts/hdmi/SyLC-HDMI-Diagnostic.cmd=SyLC-HDMI-Diagnostic.cmd ^
   --include-data-files=runtime/avcodec-62.dll=runtime/avcodec-62.dll ^
   --include-data-files=runtime/avdevice-62.dll=runtime/avdevice-62.dll ^
   --include-data-files=runtime/avfilter-11.dll=runtime/avfilter-11.dll ^
@@ -97,13 +109,12 @@ uv run python -m nuitka SyLC_3D_Player.py ^
   --include-data-files=models/face/LICENSE.txt=models/face/LICENSE.txt ^
   --include-data-files=models/face/NOTICE.txt=models/face/NOTICE.txt ^
   --include-data-files=src/sylc/synth3d_matanyone2_worker.py=synth3d_matanyone2_worker.py ^
-  --include-data-dir=tools=tools ^
   --windows-icon-from-ico=assets/icon.ico ^
   --include-data-files=assets/icon.png=assets/icon.png ^
   --include-data-files=assets/splash.png=assets/splash.png ^
   --output-dir=build_release_v530 ^
   --output-filename=SyLC_3D_Player.exe ^
-  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.7.0 --product-version=5.7.0
+  --company-name=SyLC --product-name="SyLC 3D Player" --file-version=5.7.1 --product-version=5.7.1
 
 if errorlevel 1 (
   echo.
@@ -111,16 +122,25 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM Nuitka strips .exe/.dll files out of --include-data-dir trees. Copy the
-REM external encoding/muxing tools after a successful build.
-xcopy /E /I /Y tools build_release_v530\SyLC_3D_Player.dist\tools >nul
+REM Copy only the three tool directories, including their binaries and notices.
+REM Including all of tools as data also ships development probes at its root.
+for %%G in (gpac nvenc x265) do (
+  xcopy /E /I /Y "tools\%%G" "build_release_v530\SyLC_3D_Player.dist\tools\%%G" >nul
+  if errorlevel 1 exit /b 1
+)
+copy /Y "LICENSE" "build_release_v530\SyLC_3D_Player.dist\LICENSE" >nul || exit /b 1
+copy /Y "scripts\hdmi\HDMI-3D.md" "build_release_v530\SyLC_3D_Player.dist\HDMI-3D.md" >nul || exit /b 1
 
-REM The Leap Motion's program (shutter glasses) may not be given away.
+REM Only the hash-checked libre Leap images may be redistributed.
 uv run python tools_dev\make_github_release.py --check build_release_v530\SyLC_3D_Player.dist
 if errorlevel 1 (
   echo BUILD REFUSED - the folder holds a file that must not be distributed.
   exit /b 1
 )
+
+REM Run the frozen exporter without access to any system-wide FFmpeg install.
+uv run python tools_dev\verify_portable_export.py build_release_v530\SyLC_3D_Player.dist
+if errorlevel 1 exit /b 1
 
 echo.
 echo Build done. Result in build_release_v530\SyLC_3D_Player.dist

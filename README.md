@@ -6,13 +6,13 @@
 
 **A free, open-source Windows player for everyone who kept their 3D Blu-rays.**
 
-[![Version](https://img.shields.io/badge/version-5.7.0-1f6feb?style=for-the-badge)](docs/releases/v5.7.0.md)
+[![Version](https://img.shields.io/badge/version-5.7.1-1f6feb?style=for-the-badge)](docs/releases/v5.7.1.md)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge)
 ![Stereo MVC](https://img.shields.io/badge/3D-MVC-e10098?style=for-the-badge)
 ![HDR](https://img.shields.io/badge/HDR-Direct3D%2011-5c2d91?style=for-the-badge)
 [![License](https://img.shields.io/badge/license-GPL%20v3-2ea44f?style=for-the-badge)](LICENSE)
 
-[**Download for Windows**](https://github.com/5ymph0en1x/SyLC/releases) · [**What's new in 5.7.0**](docs/releases/v5.7.0.md) · [Get started](#get-started) · [Wiki](https://github.com/5ymph0en1x/SyLC/wiki) · [Build from source](#build-from-source)
+[**Download for Windows**](https://github.com/5ymph0en1x/SyLC/releases) · [**What's new in 5.7.1**](docs/releases/v5.7.1.md) · [Get started](#get-started) · [Wiki](https://github.com/5ymph0en1x/SyLC/wiki) · [Build from source](#build-from-source)
 
 <img src="assets/GUI.jpg" alt="SyLC playback window with the timeline and controls" width="1000" />
 
@@ -32,9 +32,45 @@ I built SyLC to get **both eyes** back on screen. It plays MVC discs and files,
 drives a 3D projector, converts ordinary films to stereo in real time and exports
 two-view video. It's free, with no account, activation or paid features.
 
-## What's new in 5.7.0
+## What's new in 5.7.1
 
-This release is about films that should have worked, and didn't.
+Windows told me the picture was 2,205 lines high. The projector was getting
+1,080. That explained the narrow desktop, the black bars and the glasses
+that never woke up.
+
+- **Frame packing at the film's own pace.** If the 23.976 Hz mode is missing,
+  SyLC can ask NVIDIA for it just for the film. The player checks the active
+  signal twice and follows the projector if Windows moves it. No custom
+  resolution is saved. Your existing 24 Hz mode stays where it was.
+- **Tested through the glasses.** A Sony 3D projector connected to an RTX 4090
+  showed the correct image to each eye. A minute of Blu-ray 3D MVC followed
+  with smooth motion and synchronized sound. Other projectors still need testing.
+- **A smaller fix for a very big screen.** The mouse pointer now disappears
+  with the controls in the frame-packed and Dual Projector windows.
+- **Take the exporter with you.** The ZIP now includes `ffmpeg.exe` alongside
+  `ffprobe.exe`, x265 and MP4Box. You can [export a scene](#export-a-film-or-a-scene)
+  on a PC that has never had FFmpeg installed.
+
+**And on my desk, a different pair of glasses.** After a reboot I sat down
+to watch a film and had to leave the player to prepare the Leap Motion.
+That seemed a silly reason to leave a film. SyLC now pauses it, prepares
+the Leap and picks up where you left off.
+
+On a screen running at **240 Hz or more**, hold **Ctrl** as you open the
+3D output list and choose **Shutter glasses**. With a 2013 Leap Motion
+Controller on factory firmware 1.7.0, you can prepare it once or ask SyLC
+to repeat the job when that same Leap needs it. Automatic preparation is
+off by default. HDMI projectors need none of this.
+
+**Read the [Leap guide](docs/SHUTTER.md) before you agree.** Preparation
+permanently erases the previous contents of the spare firmware slot. Keep
+the PC on and the Leap plugged in until it finishes.
+
+Read the [5.7.1 release notes](docs/releases/v5.7.1.md) for the measurements,
+upgrade instructions and ZIP checksum. If your projector stays in 2D, there's
+a [short HDMI diagnostic](scripts/hdmi/HDMI-3D.md) you can run without a film.
+
+## And in 5.7.0
 
 - **Side-by-side and top-bottom H.264 films.** Most carry no 3D tag, and SyLC
   took them for 2D. It now reads the layout from the file name and checks it
@@ -43,15 +79,12 @@ This release is about films that should have worked, and didn't.
   open it from the subtitle menu. It appears on every output, in both eyes.
 - **简体中文.** The interface speaks Simplified Chinese when Windows does.
 - **Shutter glasses on a fast screen.** On a display of 240 Hz or more, SyLC can
-  show each eye in turn to Sony infrared glasses. It needs a Leap Motion
-  prepared beforehand, which is a workshop project rather than an accessory:
-  the output stays hidden until you open the list with **Ctrl** held.
+  show each eye in turn. A Leap Motion keeps Sony infrared glasses in sync.
 - **A way back from "Out of Range".** If a display refuses frame packing, the
   desktop returns by itself after 25 seconds.
 - **Slow discs no longer freeze the window**, and the sound keeps its exact pace.
 
-Read the [release notes](docs/releases/v5.7.0.md) for upgrade instructions
-and the archive checksum.
+The [5.7.0 release notes](docs/releases/v5.7.0.md) cover these changes in detail.
 
 ## And in 5.6.0
 
@@ -90,7 +123,7 @@ You need **Windows 10 or 11 x64**, an **AVX2** CPU and a **Direct3D 11** GPU.
 For stereoscopic projection, connect a compatible 3D display. For HDR, enable
 HDR in Windows on the screen you intend to use.
 
-1. Download `SyLC_3D_Player_v5.7.0-portable_win-x64.zip` from
+1. Download `SyLC_3D_Player_v5.7.1-portable_win-x64.zip` from
    [Releases](https://github.com/5ymph0en1x/SyLC/releases). Choose the portable
    ZIP under **Assets**. The source archives are for development.
 2. Extract the entire folder somewhere writable. Run `SyLC_3D_Player.exe`
@@ -159,8 +192,10 @@ map arrives. SyLC keeps the film playing and discards the old shot's geometry.
   dual-projector and glasses modes.
 - **Automatic frame packing.** When the display advertises 3D support, SyLC
   can select 1920 × 2205 at 23.976 or 24 Hz and restore the desktop mode
-  afterwards. On supported NVIDIA setups, the first use may pause for a few
-  seconds while the driver creates the mode.
+  afterwards. On supported NVIDIA setups, SyLC can borrow a missing timing
+  for the fullscreen session without saving a custom resolution. The film
+  may pause for a few seconds while the projector switches. Confirm the
+  picture on first use, or press Esc to return to the desktop.
 - **HDR and SDR.** The native Direct3D 11 renderer uses a floating-point scRGB
   surface. PQ and HLG sources follow the output display. The **HDR brightness**
   menu offers **As mastered**, **Brighter** and **Like the desktop**.
@@ -186,6 +221,10 @@ map arrives. SyLC keeps the film playing and discards the old shot's geometry.
 **Export to MV-HEVC (.mov)** creates a two-view file for Apple Vision Pro
 and compatible players. Sources include MVC, packed stereo, MV-HEVC and live
 2D → 3D conversion. Use **Export a range…** to mark the scene you want.
+
+**Extract the whole ZIP.** Keep `runtime` and `tools` next to the player.
+SyLC uses its own copies of FFmpeg, ffprobe, x265 and MP4Box, even if you
+already have FFmpeg installed. You can leave your Windows `PATH` alone.
 
 <p align="center"><img src="assets/range_bar.png" alt="Range bar with IN and OUT handles, duration and encoding options" width="900" /></p>
 
@@ -353,8 +392,9 @@ uv sync --frozen
 After native changes, rebuild the extension and copy the Release `.pyd`
 to `runtime` before packaging. The standalone build uses
 [`scripts/build/build_exe_v530.bat`](scripts/build/build_exe_v530.bat).
-The filename is historical. It stamps **5.7.0** and produces the portable
-folder with the face models and their notices.
+The filename is historical. It stamps **5.7.1** and produces the portable
+folder with the face models and their notices. The build finishes by
+exporting a short test clip and checking both views and the audio track.
 
 ## Licence and credits
 

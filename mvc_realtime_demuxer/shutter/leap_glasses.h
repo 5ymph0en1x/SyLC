@@ -1,6 +1,6 @@
 // Carried over from an earlier project of the author (src/apps/leap_glasses.h), 2026-12-19, and changed for films: see
 // docs/superpowers/specs/2026-12-19-sortie-lunettes-actives-design.md, 5.2.
-// The glasses beaten by a Leap Motion instead of a projector (docs/LEAP.md).
+// The glasses beaten by a Leap Motion instead of a projector (docs/SHUTTER.md).
 //
 // Our program in the Leap sends the code of Sony's 3D glasses with its infrared LEDs. It
 // keeps the beat by itself; from here it is only told, a few times a second, when a beat
@@ -22,7 +22,7 @@
 namespace sj3d {
 
 #pragma pack(push, 1)
-// As the emitter's own (spikes/leap/micrologiciel/emetteur.c).
+// As the emitter's own (leap/firmware/emetteur.c).
 struct LeapState {
     uint64_t now;                        // its clock, in ticks
     uint32_t ticks_per_s, sent, skipped, worst_late, on, sensor_errors, version, spare;
@@ -37,9 +37,10 @@ struct LeapBeat {
 enum class LeapLack {
     None,
     Absent,         // none is plugged in
-    MakersOwn,      // it runs its maker's firmware: to be prepared (docs/LEAP.md of the games project)
+    MakersOwn,      // stock firmware, offer preparation in the Shutter glasses output
     NoProgram,      // the emitter's image is not where it was said to be, or is damaged
     Taken,          // another program holds it
+    Preparing,      // the preparation tool still owns the loader
     Broken          // it refuses its program, or no longer answers
 };
 

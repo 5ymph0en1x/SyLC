@@ -41,7 +41,7 @@ def test_portable_inside_checkout_keeps_its_own_runtime(tmp_path, monkeypatch):
 def test_required_runtime_markers_are_grouped_outside_repository_root():
     runtime = Path(runtime_paths.RUNTIME_DIR)
     required = {
-        'mpv-2.dll', 'edge264.dll', 'ffprobe.exe',
+        'mpv-2.dll', 'edge264.dll', 'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt',
         'mvc_demuxer_cpp.cp314-win_amd64.pyd',
     }
 
@@ -58,3 +58,34 @@ def test_runtime_environment_configuration_is_idempotent():
     assert first == second == runtime_paths.RUNTIME_DIR
     assert runtime_paths.RUNTIME_DIR in sys.path
     assert os.environ['SYLC_RUNTIME_DIR'] == runtime_paths.RUNTIME_DIR
+
+
+def test_export_prefers_packaged_tools_even_when_path_changes(monkeypatch, tmp_path):
+    from sylc import mvhevc_exporter as me
+    from sylc.archive_export_mixin import ArchiveExportMixin
+
+    bundled = tmp_path / 'portable player' / 'runtime'
+    bundled.mkdir(parents=True)
+    monkeypatch.setattr(runtime_paths, 'RUNTIME_DIR', str(bundled))
+    monkeypatch.setattr(me, 'X265', str(tmp_path / 'x265.exe'))
+    monkeypatch.setattr(me, 'MP4BOX', str(tmp_path / 'mp4box.exe'))
+    Path(me.X265).touch()
+    Path(me.MP4BOX).touch()
+    for name in ('ffmpeg.exe', 'ffprobe.exe'):
+        (bundled / name).touch()
+    monkeypatch.setattr(runtime_paths.shutil, 'which', lambda name: str(tmp_path / (name + '.exe')))
+    assert me._ffmpeg_path() == str(bundled / 'ffmpeg.exe')
+    assert me._ffprobe_path() == str(bundled / 'ffprobe.exe')
+    monkeypatch.setattr(runtime_paths.shutil, 'which', lambda name: None)
+    assert me.tools_available()
+    assert ArchiveExportMixin._export_tools_missing(None) == []
+    (bundled / 'ffmpeg.exe').unlink()
+    assert not me.tools_available()
+    assert ArchiveExportMixin._export_tools_missing(None) == ['ffmpeg.exe']
+
+
+def test_source_checkout_can_still_use_external_ffmpeg(monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime_paths, 'RUNTIME_DIR', str(tmp_path))
+    external = str(tmp_path / 'external' / 'ffmpeg.exe')
+    monkeypatch.setattr(runtime_paths.shutil, 'which', lambda name: external)
+    assert runtime_paths.ffmpeg_tool('ffmpeg') == external

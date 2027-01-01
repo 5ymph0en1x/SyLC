@@ -126,6 +126,10 @@ class _BorderlessOutputWindow(QMainWindow):
             fullscreen = self._is_fake_fullscreen and on_screen
             if fullscreen and self._display_mode_wanted():
                 changed = switch.engage(int(self.winId()), self._display_mode_fps())
+            elif (on_screen and getattr(switch, 'preparing_temporary', False)
+                  and self._display_mode_wanted()):
+                # The player's next mode-ready slot moves this window.
+                return
             else:
                 changed = switch.release()
             if changed and fullscreen:
@@ -152,6 +156,18 @@ class _BorderlessOutputWindow(QMainWindow):
     key_hook = None     # the player's range-bar keys (lot 6), set by the player
 
     def keyPressEvent(self, event: QKeyEvent):
+        native = getattr(self, 'native_hdmi', None)
+        if native is not None:
+            if native.running and event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F):
+                native.stop()
+                event.accept()
+                return
+            if (event.key() == Qt.Key.Key_F and event.modifiers() ==
+                    (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
+                if not event.isAutoRepeat():
+                    native.start()
+                event.accept()
+                return
         hook = type(self).key_hook
         if hook is not None and hook(event):
             event.accept()
@@ -172,6 +188,10 @@ class _BorderlessOutputWindow(QMainWindow):
 
     def toggle_fullscreen(self):
         """Toggle fullscreen mode."""
+        native = getattr(self, 'native_hdmi', None)
+        if native is not None and native.running:
+            native.stop()
+            return
         if self._is_fake_fullscreen:
             self.exit_fake_fullscreen()
         else:
@@ -333,6 +353,9 @@ class _BorderlessOutputWindow(QMainWindow):
         self._sync_display_mode_later()
 
     def closeEvent(self, event):
+        native = getattr(self, 'native_hdmi', None)
+        if native is not None:
+            native.stop()
         # Exit fullscreen before closing
         if self._is_fake_fullscreen:
             self.exit_fake_fullscreen()
@@ -408,6 +431,8 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
 
         self.setCentralWidget(self.display_widget)
         self.use_yuv_shader = use_yuv_shader
+        from sylc.hdmi_stereo import NativeHDMI
+        self.native_hdmi = NativeHDMI(self)
         # The title says the output really drawn (it said "D3D11 HDR" for an
         # SDR film too): HDR only for an HDR film on a display in HDR.
         self._show_output_in_title(getattr(self.display_widget, '_hdr', None))
@@ -415,6 +440,13 @@ class Framepacking3DWindow(_BorderlessOutputWindow):
         if changed is not None:
             changed.connect(self._show_output_in_title)
         logger.info("[D3D11-WINDOW] Framepacking3DWindow created (D3D11)")
+
+    def contextMenuEvent(self, event):
+        if self._last_geometry_mode != 'glasses':
+            self.native_hdmi.menu(event.globalPos())
+            event.accept()
+        else:
+            super().contextMenuEvent(event)
 
     def _show_output_in_title(self, hdr):
         title = tr("3D Frame-Packed Output")

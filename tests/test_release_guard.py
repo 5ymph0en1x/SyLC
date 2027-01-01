@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""What must never leave this machine: the Leap Motion's program holds its chip maker's
-libraries, and may be neither published nor packaged."""
+"""Private Leap images must stay local. Only the two reviewed libre images ship."""
 
 import importlib.util
 from pathlib import Path
@@ -52,3 +51,15 @@ def test_the_trees_to_publish_do_not_hold_it(tool):
             dirs[:] = [d for d in dirs if not d.startswith('build')]
             for name in files:
                 assert not tool._is_leap_program(os.path.join(folder, name)), name
+
+
+def test_portable_and_source_packages_include_the_shared_ffmpeg_tools(tool):
+    root = Path(tool.ROOT)
+    build = (root / 'scripts/build/build_exe_v530.bat').read_text(encoding='utf-8')
+    for name in ('ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt'):
+        path = 'runtime/' + name
+        assert path in tool.RUNTIME_FILES
+        assert (root / path).is_file()
+        assert f'--include-data-files={path}={path}' in build
+    assert 'tools_dev/verify_portable_export.py' in tool.EXTRA_FILES
+    assert 'verify_portable_export.py' in build

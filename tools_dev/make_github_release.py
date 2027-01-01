@@ -11,6 +11,7 @@ hand. This is re-runnable and reviewable.
 import argparse
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -39,8 +40,11 @@ ROOT_FILES_OPTIONAL = set()
 
 RUNTIME_FILES = [
     "runtime/mvc_demuxer_cpp.cp314-win_amd64.pyd",
+    "runtime/sylc_hdmi.exe",
+    "runtime/sylc_leap.exe", "runtime/leap/emitter.img",
     "runtime/edge264.dll", "runtime/libwinpthread-1.dll",
-    "runtime/matroska.dll", "runtime/ebml.dll", "runtime/ffprobe.exe",
+    "runtime/matroska.dll", "runtime/ebml.dll",
+    "runtime/ffmpeg.exe", "runtime/ffprobe.exe", "runtime/FFmpeg-LICENSE.txt",
     "runtime/avdevice-62.dll", "runtime/avformat-62.dll",
     "runtime/avutil-60.dll", "runtime/swresample-6.dll",
     "runtime/swscale-9.dll", "runtime/onnxruntime.dll",
@@ -82,9 +86,11 @@ EXTRA_FILES = ["models/MANIFEST.json", "models/MATTE_MANIFEST.json",
                "tools_dev/gen_matte_manifest.py",
                "docs/Z2A_VALIDATION.md",
                "docs/PROJECT_LAYOUT.md",
+               "docs/SHUTTER.md",
                "docs/SYNTH3D_DELIVERY.md",
                "docs/releases/v5.6.0.md",
                "docs/releases/v5.7.0.md",
+               "docs/releases/v5.7.1.md",
                "docs/validation/Synth3D_cuts_5.6.0.csv",
                "docs/validation/SyLC_5.6.0_RTX4090.md",
                "docs/validation/SyLC_5.6.0_cuts.csv",
@@ -97,6 +103,7 @@ EXTRA_FILES = ["models/MANIFEST.json", "models/MATTE_MANIFEST.json",
                "tools_dev/eval_mvc_reference.py",
                "tools_dev/shutter_probe.py",
                "tools_dev/make_github_release.py",
+               "tools_dev/verify_portable_export.py",
                "tools_dev/analyze.py", "tools_dev/build_add_icon.py",
                # setup_tensorrt.py launches this helper in a separate process.
                "tests/synth3d/_trt_engine_probe.py",
@@ -134,6 +141,7 @@ EXCLUDE = [
     "edge264/edge264_mtwait.dll", "edge264/edge264_new.dll",
     "edge264/edge264_candidate.dll", "edge264/edge264_prefix_backup_*.dll",
     "mvc_realtime_demuxer/build*/*",
+    "mvc_realtime_demuxer/shutter/leap/firmware/build/*",
     "*.bak_*", "*.old_*", "*.oldlocked", "*.part",
     "*/CMakeFiles/*", "*.log",
 ]
@@ -180,15 +188,19 @@ def _holds_signing_secret(src):
     return any(secret in data for secret in secrets)
 
 
-def _is_leap_program(src):
-    """True for a program of the Leap Motion's USB chip (shutter glasses output).
+_LIBRE_LEAP = {
+    "emitter.img": "1e1c7224746fbb6b52ac81df7fcf4736b5b199d6333952dc2264c9ef0939c906",
+    "leap_slot0-libre.img": "dd49f30aa34a68f1c3915fbd9148f62fd5d6581ba412984438561fd62e8c1cf8",
+}
 
-    Some of its images are linked with the chip maker's libraries, not ours to pass on:
-    the player looks for it in the viewer's own folder and never carries it. Known by its
-    name, or by the way such an image begins ("CY", a control byte, then 0xB0).
-    """
+
+def _is_leap_program(src):
+    """Block USB images except the two reviewed, source-built SyPlay3D images."""
     name = os.path.basename(src).lower()
-    if name == "emitter.img" or "leap_emitter" in name or name == "leap_slot0.img":
+    if name in _LIBRE_LEAP:
+        with open(src, "rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest() != _LIBRE_LEAP[name]
+    if "leap_emitter" in name or name == "leap_slot0.img":
         return True
     with open(src, "rb") as handle:
         head = handle.read(4)
@@ -348,7 +360,7 @@ def main():
         for name in missing:
             print(f"  {name}")
     if secret:
-        print("HOLDS A SIGNING PASSWORD OR THE LEAP MOTION'S PROGRAM -- NOT COPIED, "
+        print("HOLDS A SIGNING PASSWORD OR AN UNAPPROVED LEAP IMAGE -- NOT COPIED, "
               "and it must not be published under any name:")
         for name in secret:
             print(f"  {name}")

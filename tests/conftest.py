@@ -43,7 +43,26 @@ def qt_app():
 
 
 @pytest.fixture(autouse=True)
+def _no_leap_hardware(monkeypatch):
+    try:
+        from sylc import leap_preparation
+    except ImportError:
+        return
+    monkeypatch.setattr(leap_preparation, 'start_tool',
+                        lambda *args: pytest.fail('A test tried to start the real Leap helper'))
+
+
+@pytest.fixture(autouse=True)
 def _real_displays_are_read_only(monkeypatch):
+    def no_native_fullscreen(*args):
+        pytest.fail('A test tried to start an exclusive HDMI mode')
+
+    try:
+        from sylc.hdmi_stereo import NativeHDMI
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(NativeHDMI, '_launch', no_native_fullscreen)
     try:
         from sylc import display_mode, nvidia_display
     except Exception:

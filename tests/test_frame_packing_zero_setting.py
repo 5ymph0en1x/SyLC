@@ -250,6 +250,252 @@ def _inline(job):
     job()
 
 
+class Loan:
+    def __init__(self, display, device, rate, accept):
+        self.display, self.device, self.rate = display, device, rate
+        self.accept = accept
+        self.closed = False
+        self.returns = 0
+
+    def start(self):
+        if self.closed or not self.accept:
+            return False
+        self.display.current = FP23._replace(x=3100, y=75)
+        return True
+
+    def cancel(self):
+        self.closed = True
+
+    def restore(self, device):
+        assert device == self.device
+        self.cancel()
+        self.returns += 1
+        self.display.current = DESKTOP
+        return 0
+
+
+class Lender(Creator):
+    def temporary(self, device, rate):
+        loan = Loan(self.display, device, rate, self.works)
+        self.asked.append(loan)
+        return loan
+
+    def create(self, *args):
+        pytest.fail('automatic playback must never persist an NVIDIA mode')
+
+
+def test_temporary_mode_follows_relocated_display_and_can_be_borrowed_again():
+    display = Display3D((DESKTOP, FP24))
+    lender = Lender(display)
+    switch = _switch(display, lender)
+    for session in (1, 2):
+        assert switch.prepare(DEVICE, 23.976)
+        assert not switch.prepare(DEVICE, 23.976)
+        assert switch.preparing_temporary and len(lender.asked) == session
+        assert switch.engage(1, 23.976)
+        assert switch.display_rect() == (3100, 75, 1920, 2205)
+        assert not switch.engage(1, 23.976)
+        assert switch.release() and not switch.release()
+        assert lender.asked[-1].returns == 1
+        assert display.current == DESKTOP and not dm._borrowed
+    assert switch.engage(1, 24)
+    assert len(lender.asked) == 2 and ('apply', 24) in display.calls
+    assert switch.release()
+
+
+def test_temporary_rejection_can_still_use_registered_24():
+    display = Display3D((DESKTOP, FP24))
+    lender = Lender(display, works=False)
+    switch = _switch(display, lender)
+    assert not switch.engage(1, 23.976)
+    assert switch.engage(1, 23.976)
+    assert len(lender.asked) == 1 and ('apply', 24) in display.calls
+    assert switch.release()
+
+
+def test_cancellation_before_temporary_mode_is_ready():
+    queue = []
+    display = Display3D()
+    lender = Lender(display)
+    switch = _switch(display, lender, queue.append)
+    assert switch.prepare(DEVICE, 23.976)
+    switch.release()
+    assert lender.asked[0].closed
+    queue.pop()()
+    assert not switch.engaged and not switch.creating and not dm._borrowed
+    assert lender.asked[0].returns == 1 and display.current == DESKTOP
+
+
+def test_reentering_fullscreen_waits_for_the_previous_loan_to_finish():
+    queue, ready = [], []
+    display = Display3D()
+    lender = Lender(display)
+    switch = _switch(display, lender, queue.append)
+    switch.on_mode_ready = lambda: ready.append(display.current)
+    assert switch.prepare(DEVICE, 23.976)
+    queue.pop()()
+    assert switch.engage(1, 23.976)
+    assert switch.release()
+    assert switch.prepare(DEVICE, 23.976)
+    assert not switch.engage(1, 23.976)
+    assert len(queue) == 1 and len(lender.asked) == 1
+    queue.pop()()
+    assert len(ready) == 2 and ready[-1] == DESKTOP
+    assert switch.prepare(DEVICE, 23.976)
+    queue.pop()()
+    assert switch.release()
+    queue.pop()()
+    assert not dm._borrowed
+
+
+def test_exit_on_unclaimed_loan_and_expiry_of_the_next_trial():
+    display = Display3D()
+    lender = Lender(display)
+    switch = _switch(display, lender)
+    assert switch.prepare(DEVICE, 23.976)
+    pending = switch._pending_timer
+    pending.cancel()
+    pending.function()
+    assert not switch.preparing_temporary and not dm._borrowed
+    assert lender.asked[0].returns == 1
+    dm._creation_tried.clear()
+    tokens = []
+    switch.trial = SimpleNamespace(seconds=25, begin=lambda *args: tokens.append(args[0]),
+                                   timedOut=SimpleNamespace(emit=tokens.append), dismiss=lambda: None)
+    assert switch.prepare(DEVICE, 23.976)
+    assert switch.engage(1, 23.976)
+    switch._timer.cancel()
+    switch._expire(tokens[0])
+    assert tokens[0] is tokens[1]
+    assert switch.release() and not dm._borrowed
+    assert lender.asked[-1].returns == 1 and display.current == DESKTOP
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_nvapi_holds_trial_without_saving_even_if_owner_disconnects(fail):
+    lib = FakeNvapi()
+    def callback():
+        assert lib.log[-1] == 'TryCustomDisplay'
+        if fail:
+            raise BrokenPipeError()
+    driver = nv.NvidiaFramePacking(lib)
+    if fail:
+        with pytest.raises(BrokenPipeError):
+            driver.run_trial(DEVICE, 23976, callback)
+    else:
+        assert driver.run_trial(DEVICE, 23976, callback)
+    assert lib.log == ['Initialize', 'GetDisplayIdByDisplayName', 'TryCustomDisplay',
+                       'RevertCustomDisplayTrial', 'Unload']
+    assert lib.tried[2].timing.pclk == 14835
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Win32 pipe protocol')
+def test_standalone_owner_reverts_on_pipe_eof_without_a_real_monitor(monkeypatch, tmp_path):
+    """Run both ends of the actual pipe with a synthetic display and driver."""
+    from pathlib import Path
+    import subprocess
+    from sylc import framepack_owner
+
+    marker = tmp_path / 'reverted'
+    helper = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from sylc import display_mode, framepack_owner
+from sylc.display_signal import Signal
+class Fake:
+    active = False
+    def declares_3d(self, device):
+        return device.endswith('9999')
+    def current_mode(self, device):
+        return (1920, 2205 if self.active else 1080, 32, None)
+    def active_signals(self, device):
+        size = self.current_mode(device)[:2]
+        return [Signal(123, 5, size, size, (2750, 2250), 148350000, 23.976, 1, 23.976, 1)]
+    def run_trial(self, device, rate, callback):
+        assert rate == 23976
+        self.active = True
+        try:
+            callback()
+        finally:
+            self.active = False
+            Path(sys.argv[2]).write_text('returned')
+        return True
+fake = Fake()
+display_mode.Win32Display = framepack_owner.NvidiaFramePacking = lambda: fake
+raise SystemExit(framepack_owner.main())
+"""
+    launch = subprocess.Popen
+    def fake_child(command, **kwargs):
+        assert command[-1] == '--sylc-framepack-owner'
+        return launch([sys.executable, '-I', '-B', '-c', helper,
+                       str(Path(dm.__file__).resolve().parents[1]), str(marker)], **kwargs)
+    monkeypatch.setattr(subprocess, 'Popen', fake_child)
+    monkeypatch.setattr(dm, 'Win32Display', lambda: SimpleNamespace(active_signals=lambda device: []))
+    owner = framepack_owner.DisplayOwner(r'\\.\DISPLAY9999', 23976)
+    try:
+        assert owner.start()
+        assert not marker.exists()
+        owner._process.stdin.close()  # as on loss of player, no explicit stop command
+        assert owner._process.wait(timeout=5) == 0
+        assert marker.read_text() == 'returned'
+    finally:
+        owner.restore(owner.device)
+
+
+@pytest.mark.parametrize('target, height, restored', [(12, 2205, True), (13, 2205, False),
+                                                      (12, 1080, False)])
+def test_dead_owner_fallback_only_changes_its_own_timing(monkeypatch, target, height, restored):
+    from sylc.display_signal import Signal
+    from sylc.framepack_owner import DisplayOwner
+    original = Signal(12, 5, (1920, 1080), (1920, 1080), (2640, 1125),
+                      148500000, 50., 1, 50., 1)
+    active = Signal(target, 5, (1920, 2205), (1920, height), (2750, 2250),
+                    148350000, 23.976, 1, 23.976, 1)
+    display = Display3D()
+    display.active_signals = lambda device: [original if display.calls else active]
+    monkeypatch.setattr(dm, 'Win32Display', lambda: display)
+    owner = DisplayOwner(DEVICE, 23976)
+    owner._original = original
+    owner._process = SimpleNamespace(wait=lambda timeout: 2, stdin=SimpleNamespace(closed=True),
+                                     stdout=SimpleNamespace(close=lambda: None))
+    assert owner.restore(DEVICE) == (0 if restored else 2)
+    assert display.calls == (['restore'] if restored else [])
+
+
+@pytest.mark.parametrize('bad', [None, 'scaled', 'target', 'rate', 'clone'])
+def test_owner_only_releases_window_after_matching_signal_twice(monkeypatch, bad):
+    from sylc import framepack_owner
+    from sylc.display_signal import Signal
+    monkeypatch.setattr(framepack_owner.time, 'sleep', lambda seconds: None)
+    before = Signal(12, 5, (1920, 1080), (1920, 1080), (2750, 1125),
+                    74250000, 24., 1, 24., 1)
+    active = Signal(12, 5, (1920, 2205), (1920, 2205), (2750, 2250),
+                    148350000, 23.976, 1, 23.976, 1)
+    if bad == 'scaled':
+        active = active._replace(active=before.active)
+    if bad == 'target':
+        active = active._replace(target=13)
+    if bad == 'rate':
+        active = active._replace(hz=24.)
+    display = Display3D()
+    events = []
+    def read(device):
+        if display.current == DESKTOP:
+            return [before]
+        events.append('read')
+        return [active, active] if bad == 'clone' else [active]
+    def run(device, rate, callback):
+        display.current = FP23
+        callback()
+        display.current = DESKTOP
+        return True
+    display.active_signals = read
+    assert framepack_owner.serve(display, SimpleNamespace(run_trial=run), DEVICE, 23976,
+                                 lambda: events.append('ready'), lambda: events.append('wait')) == 0
+    assert events == (['read'] * 10 if bad else ['read', 'read', 'ready', 'wait'])
+
+
 def _switch(display, creator, spawn=_inline):
     return FramePackDisplaySwitch(backend=display, creator=creator, spawn=spawn)
 
@@ -870,7 +1116,7 @@ def test_the_output_waits_off_the_display_while_its_mode_is_created(desk_and_pro
     # Asked for the film's rate on the projector; not moved there yet.
     assert output.prepared == [(PROJECTOR.device, 23.976)]
     assert output.sent == []
-    assert player.notes == ["Setting up SONY PJ for 3D (first time)"]
+    assert player.notes == ["Setting up SONY PJ for 3D"]
 
     # The mode is ready: the move that was waiting happens, once.
     player._send_framepacking_output_to_3d_display = lambda fp: _send(player, fp)

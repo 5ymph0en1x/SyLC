@@ -5,15 +5,18 @@ __pycache__/
 
 # Build outputs
 /build/
+/mvc_realtime_demuxer/shutter/leap/firmware/build/
 build_py314/
 build_nuitka/
 build_onefile/
 build_release_v530/
 _build_release_v530/
 /build_release_v560*/
+/build_release_v57*/
 /.diagnostics/
 /.audit_backup_*/
 /release_v560*/
+/release_v57*/
 /SyLC_5.6.0_RTX4090/
 dist/
 *.manifest

@@ -101,6 +101,8 @@ struct NativeRenderer::Impl {
     ComPtr<ID3D11Device>           device;
     ComPtr<ID3D11DeviceContext>    context;
     ComPtr<IDXGISwapChain1>        swapchain;
+    ComPtr<ID3D11RenderTargetView> hdmi_target;
+    ComPtr<IDXGIKeyedMutex>        hdmi_key;
     ComPtr<ID3D11RenderTargetView> rtv;
 
     // Pipeline (S2)
@@ -1162,6 +1164,52 @@ void NativeRenderer::draw_picture_locked(void* target, uint32_t ow, uint32_t oh,
     }
 }
 
+uint64_t NativeRenderer::begin_hdmi() {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    if (!impl_->swapchain || !impl_->device || hdr_enabled_ || impl_->shutter ||
+        impl_->hdmi_key || stereo_mode_ != 1 || !has_frame_ || !pipeline_ready_) return 0;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 1920;
+    desc.Height = 2205;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<IDXGIResource> resource;
+    ComPtr<IDXGIKeyedMutex> key;
+    ComPtr<ID3D11RenderTargetView> target;
+    HANDLE handle = nullptr;
+    if (FAILED(impl_->device->CreateTexture2D(&desc, nullptr, &texture)) ||
+        FAILED(impl_->device->CreateRenderTargetView(texture.Get(), nullptr, &target)) ||
+        FAILED(texture.As(&resource)) || FAILED(texture.As(&key)) ||
+        FAILED(resource->GetSharedHandle(&handle)) || !handle) return 0;
+    impl_->hdmi_target = target;
+    impl_->hdmi_key = key;
+    // The movie may be paused. Reuse the latest warp without advancing its history.
+    publish_hdmi_locked(impl_->synth3d && impl_->synth3d_params.enabled &&
+                        impl_->synth3d->outputs_valid());
+    return reinterpret_cast<uintptr_t>(handle);  // DXGI resource owns this legacy handle
+}
+
+void NativeRenderer::end_hdmi() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->hdmi_key.Reset();
+    impl_->hdmi_target.Reset();
+}
+
+void NativeRenderer::publish_hdmi_locked(bool synth_ok) {
+    // A slow (or dead) consumer must never block the player's presenter.
+    if (!has_frame_ || !pipeline_ready_ || hdr_enabled_ || stereo_mode_ != 1 ||
+        impl_->hdmi_key->AcquireSync(0, 0) != S_OK) return;
+    draw_picture_locked(impl_->hdmi_target.Get(), 1920, 2205, synth_ok);
+    impl_->context->OMSetRenderTargets(0, nullptr, nullptr);
+    impl_->context->Flush();
+    impl_->hdmi_key->ReleaseSync(1);
+}
+
 // Both eyes of the picture into the presenter's queue. Nothing here waits for the screen.
 bool NativeRenderer::present_shutter() {
     std::lock_guard<std::mutex> lk(impl_->mtx);
@@ -1217,6 +1265,7 @@ bool NativeRenderer::present(uint32_t sync_interval) {
     const bool synth_ok = run_synth_locked();
     const auto t_synth = timing_clock::now();
 
+    if (impl_->hdmi_key) publish_hdmi_locked(synth_ok);
     draw_picture_locked(impl_->rtv.Get(), width_, height_, synth_ok);
 
     // DXGI accepts 0..4. The player uses 1 for the framepack timing authority
@@ -1933,6 +1982,8 @@ void NativeRenderer::shutdown() {
     std::lock_guard<std::mutex> lk(impl_->mtx);
     // Its thread reads pictures that live on this device: gone before it is.
     impl_->shutter.reset();
+    impl_->hdmi_key.Reset();
+    impl_->hdmi_target.Reset();
     // Detach from the process-wide service before releasing device-local resources.
     // stop() is non-blocking: the cached service owns the ORT worker.
     if (impl_->synth3d) impl_->synth3d->stop();

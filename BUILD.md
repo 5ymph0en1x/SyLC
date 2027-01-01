@@ -67,7 +67,7 @@ are present (closure check passed).
 | `edge264.dll` | native `mvc_demuxer_cpp.MVCDecoder` (dynamic loading); Python/ctypes safety fallback | self-contained (system DLLs only) |
 | `mvc_demuxer_cpp….pyd` | native MVC demux/decode + renderer | `ebml.dll`, `matroska.dll` |
 | `mpv-2.dll` (libmpv) | `python-mpv` | self-contained (system DLLs only) |
-| `ffprobe.exe` | PGS subtitle track detection | `avcodec-62`, `avdevice-62`, `avfilter-11`, `avformat-62`, `avutil-60`, `swresample-6`, `swscale-9` |
+| `ffmpeg.exe`, `ffprobe.exe` | MV-HEVC export, media analysis and subtitle track detection | `avcodec-62`, `avdevice-62`, `avfilter-11`, `avformat-62`, `avutil-60`, `swresample-6`, `swscale-9` |
 
 > `mpv-2.dll`, `avcodec-62.dll`, `avfilter-11.dll` are large (~100 MB each) runtime
 > binaries excluded from Git. Copy those three files from the matching
@@ -75,6 +75,11 @@ are present (closure check passed).
 > into `runtime/` before launching from a clone or building the standalone
 > player. The startup code adds `runtime/` to the DLL search path. The native
 > video paths also use the FFmpeg libraries for demuxing and decoding.
+
+Both executables and the seven DLLs come from the same
+[FFmpeg 8.0.1 shared build](NOTICE-THIRD-PARTY.md#ffmpeg). Keep them together.
+The SHA-256 of `runtime/ffmpeg.exe` in this release is
+`ed8c1ee14133f0e403116d789558411730a64ffae800249237aa612982d43e94`.
 
 ## Python dependencies
 Install reproducibly with `uv sync --frozen` from the committed `uv.lock`.
@@ -120,8 +125,13 @@ cmake -S mvc_realtime_demuxer -B build_py314 -G "Visual Studio 17 2022" -A x64 ^
   -DBUILD_NATIVE_RENDERER=ON
 cmake --build build_py314 --config Release
 ```
-Output: `build_py314/python/Release/mvc_demuxer_cpp.cp314-win_amd64.pyd` → copy to
-`runtime/`.
+Copy `build_py314/python/Release/mvc_demuxer_cpp.cp314-win_amd64.pyd`,
+`build_py314/Release/sylc_leap.exe` and `build_py314/Release/sylc_hdmi.exe`
+to `runtime/`. The latter runs
+exclusive stereo in its own process. It uses the Windows SDK and loads NVAPI
+from the system when available. Run `runtime\sylc_hdmi.exe --probe` and
+`runtime\sylc_hdmi.exe --selftest` to verify the build without changing
+display modes. See [the HDMI test guide](scripts/hdmi/HDMI-3D.md).
 
 - `PYBIND11_FINDPYTHON=ON` + explicit `Python_EXECUTABLE`/`Python_ROOT_DIR` are
   required so pybind11 builds against the intended 3.14 interpreter rather than the
@@ -180,10 +190,15 @@ shows about one in twenty a refresh late. Measured on 2026-12-19, RTX 4090, 2560
 360 Hz, Windows HDR on: 95 % of the pictures on time with G-Sync, 99.97 % without (NVIDIA
 Control Panel, Manage 3D settings, Program settings, Monitor Technology: Fixed Refresh).
 
-**The Leap Motion's program is never shipped.** Preparing a Leap still takes an image linked
-with its USB chip's maker's libraries. The player looks for the program at `shutter_leap_program` in `~/.sylc3d_player.json`, else at
-`~/.sylc3d_leap_emitter.img`, and only ever loads it into the Leap's memory. The release tool
-and the packaging script refuse a folder that holds it (`make_github_release.py --check`).
+**Leap Motion.** See [preparation and risks](docs/SHUTTER.md). The helper embeds the
+verified libre loader. Copy `mvc_realtime_demuxer/shutter/leap/emitter.img` to
+`runtime/leap/emitter.img`. The RAM emitter can still be overridden by
+`shutter_leap_program` in `~/.sylc3d_player.json`, then `~/.sylc3d_leap_emitter.img`.
+Preparation requires a known emitter. The release tool accepts only the two reviewed
+images. Sources and reproduction instructions are in [firmware](mvc_realtime_demuxer/shutter/leap/firmware/README.md).
+Run `runtime\sylc_leap.exe verify` for the embedded image check. Build the `leap_tests`
+target and run `build_py314\Release\leap_tests.exe` for the simulated USB tests.
+Neither command accesses a physical controller.
 
 Settings, in the same file: `shutter_offset_ms`, `shutter_swap_eyes` (both set by "Glasses
 calibration" in the picture format menu), `shutter_lit`, `shutter_scan`, and `shutter_beats`,
@@ -1369,11 +1384,21 @@ session), so Nuitka's scanner has no path into it either. Extending the
 whitelist to include it is a decision for a future gate, not automatic.
 
 ## Standalone build (no-console exe)
-Built with **Nuitka --standalone** via `scripts/build/build_exe_v530.bat` (bundles edge264 /
-mpv-2 / ffprobe + av*/sw* as data files; ebml, matroska and the
-`.pyd` are auto-bundled by Nuitka's dependency scan). The standalone folder is
+Built with **Nuitka --standalone** via `scripts/build/build_exe_v530.bat`.
+The script bundles edge264, mpv-2, ffmpeg, ffprobe and the shared FFmpeg DLLs.
+Nuitka finds ebml, matroska and the native extension. The standalone folder is
 `build_release_v530/SyLC_3D_Player.dist/`. The script also copies the external
 encoding and muxing tools after Nuitka finishes.
+
+The final check runs the compiled player with only Windows directories on the
+inherited `PATH`. It generates a two-second Full-SBS clip, exports it to
+MV-HEVC and decodes each view separately. It checks all 48 stereo pairs,
+their eye order, an audio track and the paths of all four tools. To repeat
+the check after unpacking a ZIP, run the following from the source checkout.
+
+```powershell
+uv run python tools_dev/verify_portable_export.py "C:\path to\extracted player"
+```
 
 **Native module in 5.6.0.** Rebuild the extension and install it in
 `runtime/` before invoking Nuitka. The offline exporter requires
@@ -1383,20 +1408,20 @@ versioned driver functions from System32 when requested. A DirectML-only
 installation can import the same module without loading the CUDA driver.
 The two local ONNX face models in `models/face/` ship with `LICENSE.txt`
 and `NOTICE.txt`. The DA3 packs, TensorRT engines and optional MatAnyone 2
-runtime are separate downloads. See the [release notes](docs/releases/v5.7.0.md)
+runtime are separate downloads. See the [release notes](docs/releases/v5.7.1.md)
 for the portable archive name and checksum.
 
 **The `v530` in the script name is historical.** It is the current release
-script and stamps `--file-version=5.7.0 --product-version=5.7.0`; the version
+script and stamps `--file-version=5.7.1 --product-version=5.7.1`; the version
 of a build comes from those flags, not from the filename. The same applies to
 its `--output-dir=build_release_v530` and to `tools_dev/make_github_release.py`'s
 `--dest GitHub_v530` default. Renaming them would touch `.gitignore`, this file,
 `README.md`, `docs/PROJECT_LAYOUT.md` and `wiki/Building-from-Source.md`, so the
 names are kept and documented instead of quietly drifting.
 
-**`scripts/build/build_exe_onefile.bat` is not part of the v5.7.0 release.** It still carries
+**`scripts/build/build_exe_onefile.bat` is not part of the v5.7.1 release.** It still carries
 v5.0.0 version stamps throughout and predates the 2D→3D packaging whitelist, so
 it bundles neither `onnxruntime.dll`, `DirectML.dll`, `models/MANIFEST.json` nor
 `model_fetcher` / `model_download_dialog`: a binary built from it plays video but
 answers `models/MANIFEST.json is missing from this install` to every AI action.
-v5.7.0 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.
+v5.7.1 ships a single asset, the portable folder from `scripts/build/build_exe_v530.bat`.

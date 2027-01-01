@@ -9,7 +9,7 @@ SyLC_Final/
 ├── src/sylc/               Python application package
 │   ├── cast_sender/        Quest streaming package
 │   └── native_renderer/    Python facade for the native renderer
-├── runtime/                shipped DLLs, ffprobe and mvc_demuxer_cpp.pyd
+├── runtime/                shipped DLLs, ffmpeg, ffprobe and mvc_demuxer_cpp.pyd
 ├── assets/                 icons, splash screen and documentation images
 ├── scripts/build/          Nuitka build entry points
 ├── tools/                  distributable diagnostic tools

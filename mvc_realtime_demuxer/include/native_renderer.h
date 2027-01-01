@@ -59,6 +59,9 @@ public:
     // into the presenter's queue: it waits for nothing, whatever interval is asked for.
     // Everything else (uploads, overlays, colour, picture scale, synth3d) is unchanged.
     bool initialize_shutter(const ShutterPlan& plan);
+    // Optional SDR FramePack mirror, consumed by the isolated HDMI process.
+    uint64_t begin_hdmi();
+    void end_hdmi();
     // For the next present() only: the picture's place in the film, and in how many
     // milliseconds its sound is heard. Without it the pair is shown at once.
     void set_shutter_due(double pts_ms, double in_ms);
@@ -470,6 +473,7 @@ private:
     bool create_device();
     // present(), in its parts: the 2D->3D passes, and the picture drawn into one target.
     bool run_synth_locked();
+    void publish_hdmi_locked(bool synth_ok);
     void draw_picture_locked(void* rtv, uint32_t ow, uint32_t oh, bool synth_ok);
     bool present_shutter();
     bool create_rtv_for_backbuffer();

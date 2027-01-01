@@ -1,0 +1,2 @@
+firmware/compile.sh text eol=lf
+*.img binary

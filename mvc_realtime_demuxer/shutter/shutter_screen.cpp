@@ -152,6 +152,7 @@ ShutterTold ShutterScreen::tell() {
             case LeapLack::None: t.leap = "starting"; break;
             case LeapLack::Absent: t.leap = "absent"; break;
             case LeapLack::MakersOwn: t.leap = "unprepared"; break;
+            case LeapLack::Preparing: t.leap = "preparing"; break;
             case LeapLack::NoProgram: t.leap = "no_program"; break;
             case LeapLack::Taken: t.leap = "busy"; break;
             case LeapLack::Broken: t.leap = "broken"; break;

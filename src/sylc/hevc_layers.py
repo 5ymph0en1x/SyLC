@@ -10,9 +10,10 @@ idc and lifts the 8-bit constraint flag. stereo_profile_ok() checks exactly
 that, on the VPS the file carries."""
 
 import os
-import shutil
 import subprocess
 import sys
+
+from sylc.runtime_paths import ffmpeg_tool
 
 _NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
 MULTIVIEW_MAIN = 6
@@ -183,7 +184,7 @@ def _first_vps(path):
         with open(path, 'rb') as f:
             data = f.read(4 << 20)
     else:
-        ffmpeg = shutil.which('ffmpeg') or 'ffmpeg'
+        ffmpeg = ffmpeg_tool('ffmpeg') or 'ffmpeg'
         data = subprocess.run(
             [ffmpeg, '-v', 'error', '-i', str(path), '-map', '0:v:0', '-c', 'copy',
              '-bsf:v', 'hevc_mp4toannexb', '-frames:v', '1', '-f', 'hevc', '-'],
@@ -314,7 +315,7 @@ def reference_display_views(path):
         with open(path, 'rb') as f:
             data = f.read(4 << 20)
     else:
-        ffmpeg = shutil.which('ffmpeg') or 'ffmpeg'
+        ffmpeg = ffmpeg_tool('ffmpeg') or 'ffmpeg'
         data = subprocess.run(
             [ffmpeg, '-v', 'error', '-i', str(path), '-map', '0:v:0', '-c', 'copy',
              '-bsf:v', 'hevc_mp4toannexb', '-frames:v', '1', '-f', 'hevc', '-'],

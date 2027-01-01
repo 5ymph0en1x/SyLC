@@ -16,7 +16,6 @@ Features:
 import os
 import subprocess
 import tempfile
-import shutil
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +24,7 @@ import time
 from sylc import picture_format, shutter_policy
 from sylc.i18n import LANGUAGES, tr, tr_later
 from sylc.range_bar import IN_COLOR, OUT_COLOR
-from sylc.runtime_paths import RUNTIME_DIR
+from sylc.runtime_paths import ffmpeg_tool as _resolve_external_tool
 
 logger = logging.getLogger(__name__)
 from PySide6.QtWidgets import (
@@ -54,27 +53,6 @@ SYNTH3D_DEPTH_PRESET_LABELS = (tr_later("Quality"), tr_later("Balanced"),
 # =============================================================================
 # HELPERS & THUMBNAIL EXTRACTION
 # =============================================================================
-
-def _resolve_external_tool(executable_name):
-    """Return an absolute path to an external tool (ffmpeg/ffprobe) if available."""
-    base_dir = RUNTIME_DIR
-
-    candidates = []
-    if os.name == 'nt' and not executable_name.lower().endswith('.exe'):
-        candidates.append(f"{executable_name}.exe")
-    candidates.append(executable_name)
-
-    for candidate in candidates:
-        resolved = shutil.which(candidate)
-        if resolved:
-            return resolved
-
-        local_candidate = os.path.join(base_dir, candidate)
-        if os.path.exists(local_candidate):
-            return local_candidate
-
-    return None
-
 
 _thumbnail_executor = ThreadPoolExecutor(max_workers=2)
 
@@ -1868,6 +1846,8 @@ class PremiumControlsOverlay(QWidget):
     picture_scale_preview = Signal(float, float)
     picture_scale_changed = Signal(float, float)
     glasses_calibration_requested = Signal()
+    leap_preparation_requested = Signal()
+    leap_automatic_disabled = Signal()
     glasses_bright_requested = Signal(bool)
     glasses_calm_requested = Signal(bool)
 
@@ -2131,7 +2111,8 @@ class PremiumControlsOverlay(QWidget):
         button = getattr(self, 'picture_format_button', None)
         show_button = False
         if button is not None:
-            show_button = roomy or getattr(self, '_picture_format_active', False)
+            show_button = (roomy or getattr(self, '_picture_format_active', False)
+                           or getattr(self, '_shutter_active', False))
             if button.isHidden() == show_button:
                 button.setVisible(show_button)
         meter = getattr(self, 'vu_meter', None)
@@ -3241,6 +3222,12 @@ class PremiumControlsOverlay(QWidget):
         self.hdr_brightness_actions = hdr_actions
 
         # Shutter glasses: only while that output is in use (set_shutter_active).
+        self.leap_prepare_action = menu.addAction(tr("Prepare Leap Motion…"))
+        self.leap_prepare_action.setVisible(False)
+        self.leap_prepare_action.triggered.connect(lambda: self.leap_preparation_requested.emit())
+        self.leap_disable_action = menu.addAction(tr("Turn off automatic Leap Motion preparation"))
+        self.leap_disable_action.setVisible(False)
+        self.leap_disable_action.triggered.connect(lambda: self.leap_automatic_disabled.emit())
         calibration = QAction(tr("Glasses calibration"), menu)
         calibration.setIcon(self._export_menu_icon('lens'))
         calibration.setToolTip(tr("White for the left eye, black for the right: set when the lenses open"))
@@ -3324,7 +3311,13 @@ class PremiumControlsOverlay(QWidget):
     def set_shutter_active(self, active, bright=None, calm=None):
         """The "Shutter glasses" output is in use, or no longer. `bright`, `calm`: the viewer's
         choices, as they are kept."""
+        if bool(active) != getattr(self, '_shutter_active', False):
+            self._shutter_active = bool(active)
+            self._apply_responsive_layout(self.width())
         self.glasses_calibration_action.setVisible(bool(active))
+        self.leap_prepare_action.setVisible(bool(active))
+        if not active:
+            self.leap_disable_action.setVisible(False)
         self.glasses_bright_action.setVisible(bool(active))
         self.glasses_calm_action.setVisible(bool(active))
         if bright is not None:

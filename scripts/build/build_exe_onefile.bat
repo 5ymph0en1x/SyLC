@@ -21,6 +21,8 @@ python -m nuitka SyLC_3D_Player.py ^
   --include-package=sylc.native_renderer ^
   --include-data-files=runtime/edge264.dll=runtime/edge264.dll ^
   --include-data-files=runtime/mpv-2.dll=runtime/mpv-2.dll ^
+  --include-data-files=runtime/ffmpeg.exe=runtime/ffmpeg.exe ^
+  --include-data-files=runtime/FFmpeg-LICENSE.txt=runtime/FFmpeg-LICENSE.txt ^
   --include-data-files=runtime/ffprobe.exe=runtime/ffprobe.exe ^
   --include-data-files=runtime/avcodec-62.dll=runtime/avcodec-62.dll ^
   --include-data-files=runtime/avdevice-62.dll=runtime/avdevice-62.dll ^

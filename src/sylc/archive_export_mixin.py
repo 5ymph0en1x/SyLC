@@ -3,7 +3,6 @@
 
 import logging
 import os
-import shutil
 import traceback
 
 from PySide6.QtCore import QThread
@@ -424,16 +423,7 @@ class ArchiveExportMixin:
             from sylc import mvhevc_exporter as me
         except Exception as e:
             return [f'mvhevc_exporter ({e})']
-        missing = []
-        if not os.path.isfile(me.X265):
-            missing.append('x265.exe')
-        if not os.path.isfile(me.MP4BOX):
-            missing.append('mp4box.exe')
-        if not shutil.which('ffmpeg'):
-            missing.append('ffmpeg')
-        if not shutil.which('ffprobe'):
-            missing.append('ffprobe')
-        return missing
+        return me.missing_tools()
 
     def _update_export_menu_state(self):
         """Refresh the « Sauvegarde / Export » menu entries just before it opens
@@ -470,8 +460,8 @@ class ArchiveExportMixin:
                            "a 2D video to export an AI conversion."))
             elif missing:
                 enabled = False
-                tip = tr("Missing export tool: {tools} (tools\\x265 + tools\\gpac; "
-                         "ffmpeg/ffprobe on PATH).", tools=", ".join(missing))
+                tip = tr("Missing export tools ({tools}). Extract the entire portable ZIP, "
+                         "including the runtime and tools folders.", tools=", ".join(missing))
             elif busy:
                 enabled = False
                 tip = tr("An MV-HEVC export is already running.")

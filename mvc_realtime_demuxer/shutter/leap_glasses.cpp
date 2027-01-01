@@ -167,7 +167,13 @@ public:
             close();
             return LeapLack::Broken;
         }
-        if (open(kLoader)) {
+        // Both applications leave the loader to the tool until the start
+        // mark and the guard have been checked. The mutex is shared with SyPlay3D.
+        const HANDLE tool = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\SyPlay3D-LeapTool");
+        const bool preparing = tool != nullptr || GetLastError() == ERROR_ACCESS_DENIED;
+        if (tool) CloseHandle(tool);
+        if (preparing && plugged_in(L"VID_F182&PID_0B00")) return LeapLack::Preparing;
+        if (!preparing && open(kLoader)) {
             const LeapLack loaded = load(stop);
             close();
             if (loaded != LeapLack::None) return loaded;

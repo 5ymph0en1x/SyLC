@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -109,6 +110,15 @@ def runtime_file(name):
     return os.path.join(RUNTIME_DIR, name)
 
 
+def ffmpeg_tool(name):
+    """Prefer the shared FFmpeg build paired with our runtime DLLs."""
+    local = runtime_file(name + '.exe')
+    if os.path.isfile(local):
+        return local
+    # Keep source checkouts with external tools working.
+    return shutil.which(name)
+
+
 def asset_file(name):
     path = os.path.join(ASSETS_DIR, name)
     return path if os.path.exists(path) else None
@@ -116,5 +126,5 @@ def asset_file(name):
 
 __all__ = [
     'PROJECT_ROOT', 'RUNTIME_DIR', 'ASSETS_DIR',
-    'configure_runtime_environment', 'runtime_file', 'asset_file',
+    'configure_runtime_environment', 'runtime_file', 'asset_file', 'ffmpeg_tool',
 ]

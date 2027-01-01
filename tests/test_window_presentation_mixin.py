@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from PySide6.QtCore import QPoint, Qt
 
 from sylc import window_presentation_mixin as presentation_module
@@ -245,6 +246,65 @@ def test_drop_event_accepts_and_opens_first_local_path():
 
     assert event.accepted is True
     assert player.played_paths == [r'I:\\films\\feature.mkv']
+
+
+class _Timer:
+    def stop(self):
+        pass
+
+    def start(self):
+        pass
+
+    def isActive(self):
+        return False
+
+
+class _CursorWindow:
+    """A window that remembers its cursor, as QWidget.setCursor does."""
+
+    def __init__(self):
+        self.shape = Qt.CursorShape.ArrowCursor
+
+    def isVisible(self):
+        return True
+
+    def setCursor(self, shape):
+        self.shape = shape
+
+
+class _CursorPlayer(_CursorWindow, _Harness):
+    def __init__(self, **windows):
+        _Harness.__init__(self)
+        _CursorWindow.__init__(self)
+        self.controls_overlay = _Overlay()
+        for name in ('show', 'raise_', 'setWindowOpacity'):
+            setattr(self.controls_overlay, name, lambda *_: None)
+        self._mouse_inactivity_timer = _Timer()
+        self.controls_hide_timer = _Timer()
+        self._render_heartbeat_timer = _Timer()
+        self._ensure_controls_timer_initialized = lambda: None
+        for name, window in windows.items():
+            setattr(self, name, window)
+
+
+@pytest.mark.parametrize('output', ['framepacking_window', 'eye_windows', 'shutter_window'])
+def test_the_mouse_cursor_leaves_every_output_with_the_controls(output):
+    # A viewer with two projectors kept the arrow on the picture: only the main
+    # window and the glasses' one were told.
+    windows = [_CursorWindow() for _ in range(2 if output == 'eye_windows' else 1)]
+    player = _CursorPlayer(**{output: tuple(windows) if output == 'eye_windows' else windows[0]})
+
+    player.hide_controls()
+    assert [w.shape for w in (player, *windows)] == [Qt.CursorShape.BlankCursor] * (len(windows) + 1)
+
+    player.show_controls()
+    assert [w.shape for w in (player, *windows)] == [Qt.CursorShape.ArrowCursor] * (len(windows) + 1)
+
+
+def test_the_mouse_cursor_hides_without_any_output_window():
+    player = _CursorPlayer(framepacking_window=None, eye_windows=None, shutter_window=None)
+    player.hide_controls()
+    assert player.shape == Qt.CursorShape.BlankCursor
 
 
 def test_windowed_settings_schedule_hdr_refresh():

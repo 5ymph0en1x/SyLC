@@ -9,6 +9,29 @@ attribution obligation is unchanged by that: SyLC is still the redistributor.
 This notice is provided to satisfy those attribution requirements; it does not
 modify SyLC's own license.
 
+## FFmpeg
+
+The portable ZIP contains the unmodified Windows x64 shared build of FFmpeg
+8.0.1 by Gyan Doshi. SyLC uses `ffmpeg.exe`, `ffprobe.exe`, libavcodec,
+libavdevice, libavfilter, libavformat, libavutil, libswresample and libswscale.
+Copyright (c) the FFmpeg developers. The [GPL v3 licence](runtime/FFmpeg-LICENSE.txt)
+ships with the player. Run `runtime\ffmpeg.exe -buildconf` to see the build options.
+
+- [FFmpeg source at revision 894da5ca7d](https://github.com/FFmpeg/FFmpeg/tree/894da5ca7d)
+- [Gyan's 8.0.1 release](https://github.com/GyanD/codexffmpeg/releases/tag/8.0.1)
+  · `ffmpeg-8.0.1-full_build-shared.zip`
+- SHA-256 of that upstream archive
+  `e4a40b46e3a3f3e5f2ed28352bd1fd6c733ae3808a8743682ef7f0d4e20c7d51`
+
+## Shutter glasses and Leap Motion
+
+The preparation helper, loader and RAM emitter are adapted from SyPlay3D
+(5ymph0en1x, revision 7bd15a2b876c63aaede67ea9776d04d7c8283507, GPLv3).
+Sources are under `mvc_realtime_demuxer/shutter/leap/`. The register definitions
+from [fx3lafw](https://github.com/zeldin/fx3lafw) are copyright (c) 2018 Marcus Comstedt.
+The MIT license is included in `firmware/tiers/fx3lafw/LICENSE.md` there and
+in `runtime/leap/LICENSE.md` in the portable player.
+
 ## MediaPipe face geometry
 
 The portable player includes the short-range BlazeFace detector and the

@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Creating the HDMI frame-packing mode through the NVIDIA driver.
+"""HDMI frame-packing modes through the NVIDIA driver.
+
+Automatic playback borrows a missing timing for the fullscreen session.
+The explicit create() API below retains the original persistent workflow.
 
 A display that accepts 3D does not list 1920x2205 among its ordinary modes,
 and the driver component that used to produce it (3D Vision / 3DTV Play) is
@@ -18,8 +21,8 @@ player dies. Nothing here runs unless the display declares HDMI 3D and lacks
 the mode (that policy lives in `FramePackDisplaySwitch`).
 
 Measured on an RTX 4090 and a Sony projector, driver of late 2026: no
-administrator rights needed; Try takes about 2.5 s, Revert about 5 s -- a
-one-time cost per display and rate.
+administrator rights needed. Try takes about 2.5 s and Revert about 5 s
+per temporary session on this system.
 
 The timing is not invented: it is the CTA-861 1080p24 timing (VIC 32) with
 the vertical active and total doubled plus the 45-line gap, as HDMI 1.4a
@@ -148,7 +151,7 @@ def _custom_display(millihz):
 
 
 class NvidiaFramePacking:
-    """create(device, millihz): add the frame-packing mode to one display."""
+    """Borrow a timing for playback or explicitly create a saved mode."""
 
     def __init__(self, library=None):
         self._library = library              # injected by the tests
@@ -202,6 +205,37 @@ class NvidiaFramePacking:
                     and abs(int(custom.timing.etc.rrx1k) - millihz) <= 5):
                 return True
         return False
+
+    def temporary(self, device, millihz):
+        """Return an unstarted owner. No driver mode is saved by playback."""
+        if not self._load():
+            return None
+        from sylc.framepack_owner import DisplayOwner
+        return DisplayOwner(device, millihz)
+
+    def run_trial(self, device, millihz, while_active):
+        """Keep Try and Revert in one initialized process for the whole loan."""
+        custom = _custom_display(millihz)
+        if not self._load() or self._call('Initialize', ()) != NVAPI_OK:
+            return False
+        try:
+            ids = (_U32 * 1)()
+            id_ptr = ctypes.POINTER(_U32)
+            if (self._call('GetDisplayIdByDisplayName', (ctypes.c_char_p, id_ptr),
+                           str(device).encode('ascii'), ids) != NVAPI_OK or not ids[0]
+                    or not self._query(_IDS['RevertCustomDisplayTrial'])):
+                return False
+            rc = self._call('TryCustomDisplay', (id_ptr, _U32, ctypes.POINTER(_CustomDisplay)),
+                            ids, 1, ctypes.byref(custom))
+            if rc != NVAPI_OK:
+                return False
+            try:
+                while_active()
+            finally:
+                status = self._call('RevertCustomDisplayTrial', (id_ptr, _U32), ids, 1)
+            return status == NVAPI_OK
+        finally:
+            self._call('Unload', ())
 
     def create(self, device, millihz):
         """Try, save and leave the frame-packing timing on `device`.

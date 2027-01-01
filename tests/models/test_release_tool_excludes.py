@@ -38,6 +38,14 @@ def test_local_and_secret_files_are_left_out(relative):
     assert _tool()._excluded(relative)
 
 
+def test_leap_build_products_stay_local():
+    tool = _tool()
+    root = "mvc_realtime_demuxer/shutter/leap/firmware/"
+    assert tool._excluded(root + "build/emetteur.elf")
+    assert not tool._excluded(root + "compile.sh")
+    assert not tool._excluded(root + "emetteur.c")
+
+
 @pytest.mark.parametrize("relative", [
     "quest_app_native/app/build.gradle.kts",
     "quest_app_native/gradle.properties",
@@ -46,6 +54,19 @@ def test_local_and_secret_files_are_left_out(relative):
 ])
 def test_the_gradle_project_itself_is_still_published(relative):
     assert not _tool()._excluded(relative)
+
+
+@pytest.mark.parametrize("name", ["emitter.img", "leap_slot0-libre.img"])
+def test_only_reviewed_leap_images_are_published(tmp_path, name):
+    tool = _tool()
+    original = os.path.join(ROOT, "mvc_realtime_demuxer", "shutter", "leap", name)
+    assert not tool._is_leap_program(original)
+    with open(original, "rb") as f:
+        image = f.read()
+    for token, data in [(name, image[:-1]), (name, b"wrong"), ("personal.bin", image)]:
+        copy = tmp_path / token
+        copy.write_bytes(data)
+        assert tool._is_leap_program(copy)
 
 
 def test_the_idea_folder_is_not_even_walked():

@@ -98,7 +98,11 @@ def test_the_beats_the_glasses_follow_come_from_the_settings(given, want):
     assert policy.allowed_beats({} if given is None else {'shutter_beats': given}) == want
 
 
-def test_where_the_emitter_is_looked_for():
+def test_where_the_emitter_is_looked_for(monkeypatch, tmp_path):
+    personal = tmp_path / '.sylc3d_leap_emitter.img'
+    monkeypatch.setattr(policy.os.path, 'expanduser', lambda _: str(tmp_path))
+    assert policy.leap_program({}).endswith(policy.os.path.join('leap', 'emitter.img'))
+    personal.touch()
     assert policy.leap_program({'shutter_leap_program': r'D:\leap\emitter.img'}) == r'D:\leap\emitter.img'
     assert policy.leap_program({}).endswith('.sylc3d_leap_emitter.img')
     assert policy.leap_program({'shutter_leap_program': '  '}).endswith('.sylc3d_leap_emitter.img')

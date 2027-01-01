@@ -140,6 +140,7 @@ from sylc.export_range import (SEEK_GUARDS_S, ExportRange, RangeGate, TimedFrame
                                seek_allowed, seek_enabled, tolerance_s,
                                TimeJump, missing_slots, seek_start_allowed)
 from sylc.i18n import tr
+from sylc.runtime_paths import ffmpeg_tool
 from sylc.stereo_eye_order import UNKNOWN, effective_view_swap, normalise_eye_order
 
 logger = logging.getLogger(__name__)
@@ -191,17 +192,29 @@ REORDER_DEPTH = 4          # matches MVCDecoderThread — buffers the base/dep P
 # tool discovery
 # ---------------------------------------------------------------------------
 def _ffmpeg_path():
-    return shutil.which('ffmpeg') or 'ffmpeg'
+    return ffmpeg_tool('ffmpeg') or 'ffmpeg'
 
 
 def _ffprobe_path():
-    return shutil.which('ffprobe') or 'ffprobe'
+    return ffmpeg_tool('ffprobe') or 'ffprobe'
+
+
+def missing_tools():
+    """Use the same tool discovery in the menu and the export worker."""
+    missing = []
+    if not os.path.isfile(X265):
+        missing.append('x265.exe')
+    if not os.path.isfile(MP4BOX):
+        missing.append('mp4box.exe')
+    for name in ('ffmpeg', 'ffprobe'):
+        if not ffmpeg_tool(name):
+            missing.append(name + '.exe')
+    return missing
 
 
 def tools_available():
     """True iff every external tool the pipeline needs is present."""
-    return bool(os.path.isfile(X265) and os.path.isfile(MP4BOX)
-                and shutil.which('ffmpeg') and shutil.which('ffprobe'))
+    return not missing_tools()
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +604,7 @@ _ffmpeg_filters_cache = {}
 
 
 def _ffmpeg_has_filters(names):
-    """True iff the ffmpeg on PATH exposes every filter in `names`. Cached:
+    """True iff the selected FFmpeg exposes every filter in `names`. Cached:
     `ffmpeg -filters` costs ~100ms and the answer cannot change mid-session."""
     key = tuple(names)
     cached = _ffmpeg_filters_cache.get(key)

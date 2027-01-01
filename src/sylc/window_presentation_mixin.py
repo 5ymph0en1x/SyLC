@@ -32,6 +32,11 @@ class WindowPresentationMixin:
 
     def _controls_busy(self):
         """True if the user is interacting with the bar (hovering it or an open dropdown) — never auto-hide then."""
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None and (setup.dialog is not None or setup.finishing):
+            # Keep the offscreen Qt tool window mapped while the modal
+            # dialog owns focus. Re-showing it on resume can crash QtGui.
+            return True
         if getattr(self, '_is_scrubbing', False):
             return True
         if getattr(self, '_range', None) is not None:
@@ -210,6 +215,15 @@ class WindowPresentationMixin:
         except Exception:
             pass
 
+    def _set_picture_cursor(self, shape):
+        """The mouse cursor over the film, in the main window and in every
+        window that shows the picture: it comes and goes with the controls."""
+        for window in (self, getattr(self, 'framepacking_window', None),
+                       *(getattr(self, 'eye_windows', None) or ()),
+                       getattr(self, 'shutter_window', None)):
+            if window is not None:
+                window.setCursor(shape)
+
     def show_controls(self):
         # Showing the bar is an activity edge even when it comes from pause,
         # fullscreen, media load, or a delayed 3D transition rather than a
@@ -244,9 +258,7 @@ class WindowPresentationMixin:
                 hud.sync(force=True)
             self.controls_overlay.setWindowOpacity(1.0)
             
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        if getattr(self, 'shutter_window', None) is not None:
-            self.shutter_window.setCursor(Qt.CursorShape.ArrowCursor)
+        self._set_picture_cursor(Qt.CursorShape.ArrowCursor)
 
         # V14b RENDER HEARTBEAT: Stop heartbeat when controls are visible (UI activity is sufficient)
         if self._render_heartbeat_timer.isActive():
@@ -296,10 +308,7 @@ class WindowPresentationMixin:
             # FIX : On applique la disparition à la barre native APRÈS 5 SECONDES, même en mode pilote !
             self.controls_overlay.setWindowOpacity(0.0)
 
-        # La souris disparaît de l'écran principal
-        self.setCursor(Qt.CursorShape.BlankCursor)
-        if getattr(self, 'shutter_window', None) is not None:
-            self.shutter_window.setCursor(Qt.CursorShape.BlankCursor)
+        self._set_picture_cursor(Qt.CursorShape.BlankCursor)
 
         if (self._nav_is_fullscreen() and not self._render_heartbeat_timer.isActive()
                 and not self.mvc_mode_active and not getattr(self, '_hevc_mode_active', False)):

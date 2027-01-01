@@ -654,6 +654,17 @@ if(BUILD_NATIVE_RENDERER)
         src/shader_resources.cpp
         "${_sylc_shader_rc}")
     add_dependencies(mvc_demuxer_cpp sylc_shader_bytecode)
+    # NVAPI Direct must be selected before creating a device. Isolate that
+    # driver state and exclusive fullscreen from the player's Qt/D3D process.
+    add_executable(sylc_hdmi hdmi/hdmi_output.cpp)
+    if(MSVC)
+        # Also shipped as a standalone diagnostic without the player DLLs.
+        set_property(TARGET sylc_hdmi PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    target_compile_features(sylc_hdmi PRIVATE cxx_std_17)
+    target_compile_definitions(sylc_hdmi PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(sylc_hdmi PRIVATE d3d9 d3d11 dxgi dxguid user32 gdi32 d3dcompiler)
+    add_dependencies(mvc_demuxer_cpp sylc_hdmi)
     # SyLC Cast: NVENC HEVC encoder wrapper (NV12 D3D11 texture -> HEVC NAL bytes).
     # Windows-only body; nvEncodeAPI64.dll is dynamic-loaded at runtime (no NVENC .lib linked).
     target_sources(mvc_demuxer_cpp PRIVATE src/nvenc_encoder.cpp)
@@ -695,6 +706,7 @@ if(BUILD_NATIVE_RENDERER)
         shutter/tests/test_pair_queue.cpp shutter/tests/test_leap_glasses.cpp
         shutter/vblank_clock.cpp shutter/leap_glasses.cpp)
     target_link_libraries(shutter_tests PRIVATE winusb cfgmgr32 dxgi user32)
+    add_subdirectory(shutter/leap)
     target_include_directories(mvc_demuxer_cpp PRIVATE third_party/onnxruntime/include)
     target_compile_definitions(mvc_demuxer_cpp PRIVATE SYLC_NATIVE_RENDERER)
     # Runtime needs only D3D11/DXGI; shader compilation is a build dependency.

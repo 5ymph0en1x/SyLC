@@ -127,6 +127,16 @@ class ShutterMixin:
         if self._shutter_timer is None:
             self._shutter_timer = QTimer(self)
             self._shutter_timer.timeout.connect(self._shutter_tend)
+        if not hasattr(self, '_shutter_focus_timer'):
+            # Keep each receiver alive with the player. A temporary bound
+            # method passed to singleShot(ms, context, callback) became
+            # invalid after the first native dialog in the frozen player.
+            self._shutter_focus_timer = QTimer(self, singleShot=True, interval=150)
+            self._shutter_focus_timer.timeout.connect(self._shutter_step_aside)
+            self._shutter_dialog_timer = QTimer(self, singleShot=True, interval=300)
+            self._shutter_dialog_timer.timeout.connect(self._shutter_after_dialog)
+            self._shutter_failure_timer = QTimer(self, singleShot=True, interval=0)
+            self._shutter_failure_timer.timeout.connect(self._shutter_failed)
         self._shutter_timer.start(self.TEND_MS)
         logger.info("[SHUTTER] output made for %s, %d Hz, %d refreshes for %d beats%s", screen.device, screen.hz,
                     *widget.beat, ", five openings to a picture" if widget.by_opening else "")
@@ -152,7 +162,7 @@ class ShutterMixin:
             return
         if taken is False:
             if getattr(window.display_widget, 'broken', None):
-                QTimer.singleShot(0, self, self._shutter_failed)
+                self._shutter_failure_timer.start()
             return
         if not self._shutter_shown:
             self._shutter_shown = True
@@ -190,11 +200,18 @@ class ShutterMixin:
                          else policy.calm(settings))
 
     def _close_shutter(self):
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None:
+            setup.leave()
         window, self.shutter_window = self.shutter_window, None
         if window is None:
             return
         if self._shutter_timer is not None:
             self._shutter_timer.stop()
+        if hasattr(self, '_shutter_focus_timer'):
+            self._shutter_focus_timer.stop()
+            self._shutter_dialog_timer.stop()
+            self._shutter_failure_timer.stop()
         self._shutter_calibrating = None
         self._shutter_shown = False
         self._shutter_covers = self._shutter_away = self._shutter_for_dialog = False
@@ -224,6 +241,9 @@ class ShutterMixin:
             overlay.set_shutter_active(self.shutter_window is not None,
                                        bright=policy.brighter(getattr(self, '_app_settings', None)),
                                        calm=policy.calm(getattr(self, '_app_settings', None)))
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None:
+            setup.sync_actions()
         hud = getattr(self, 'stereo_hud', None)
         if hud is not None:
             hud.sync(force=True)
@@ -352,10 +372,16 @@ class ShutterMixin:
             self._shutter_poor_said = True
             self._shutter_say(policy.G_SYNC_SAYS, success=False)
         leap = now.get('leap')
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None and self._shutter_calibrating is None:
+            setup.observe(leap)
         if leap != self._shutter_leap:
             self._shutter_leap = leap
             logger.info("[SHUTTER] Leap Motion: %s", leap)
             message = policy.leap_message(leap)
+            if setup is not None and (setup.writing or leap == 'unprepared'):
+                message = None
+                self._shutter_leap_lacked = True
             # That all is well is only news after trouble.
             if message and (leap != 'beating' or self._shutter_leap_lacked):
                 self._shutter_say(message, success=leap == 'beating')
@@ -391,9 +417,16 @@ class ShutterMixin:
     # ------------------------------------------------- in front, or out of the way
     def _on_shutter_covered(self):
         # Windows names the new front window a moment after this one has lost it.
-        QTimer.singleShot(150, self, self._shutter_step_aside)
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None and (setup.dialog is not None or getattr(setup, 'finishing', False)):
+            return
+        if self.shutter_window is not None and hasattr(self, '_shutter_focus_timer'):
+            self._shutter_focus_timer.start()
 
     def _shutter_step_aside(self):
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None and (setup.dialog is not None or getattr(setup, 'finishing', False)):
+            return  # the player's own modal warning is above this output
         window = self.shutter_window
         if not self._shutter_in_sight():
             return
@@ -422,7 +455,7 @@ class ShutterMixin:
         logger.info("[SHUTTER] %s is in front: the output steps aside, paused",
                     "a dialog of the player" if self._shutter_for_dialog else "another window")
         if self._shutter_for_dialog:
-            QTimer.singleShot(300, self, self._shutter_after_dialog)
+            self._shutter_dialog_timer.start()
 
     def _shutter_after_dialog(self):
         window = self.shutter_window
@@ -433,7 +466,7 @@ class ShutterMixin:
             self._shutter_come_back()
             window.activateWindow()
         elif front is None or front.ours:
-            QTimer.singleShot(300, self, self._shutter_after_dialog)
+            self._shutter_dialog_timer.start()
         else:
             self._shutter_for_dialog = False    # gone elsewhere: back when asked for
 

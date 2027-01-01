@@ -326,13 +326,15 @@ def foreground():
 
 # ------------------------------------------------------------------ the Leap Motion
 def leap_program(settings):
-    """Where the emitter's program is. Never shipped with SyLC: the image that prepares a Leap
-    Motion for it still holds its chip maker's libraries (the emitter itself no longer does).
-    The viewer who has prepared one puts it there."""
+    """Keep earlier personal installations. Otherwise use the verified libre emitter."""
     given = settings.get('shutter_leap_program') if isinstance(settings, dict) else None
     if isinstance(given, str) and given.strip():
         return given.strip()
-    return os.path.join(os.path.expanduser('~'), '.sylc3d_leap_emitter.img')
+    personal = os.path.join(os.path.expanduser('~'), '.sylc3d_leap_emitter.img')
+    if os.path.isfile(personal):
+        return personal
+    from sylc.runtime_paths import locate_runtime_dir
+    return os.path.join(locate_runtime_dir(), 'leap', 'emitter.img')
 
 
 _LEAP_SAYS = {

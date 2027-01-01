@@ -24,6 +24,12 @@ _PYTHON_SOURCE_ROOT = os.path.join(_PROJECT_ROOT, 'src')
 if _PYTHON_SOURCE_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_SOURCE_ROOT)
 
+# The isolated display owner must also work in the packaged executable.
+# Run it before importing Qt, setting up logging or constructing any player.
+if __name__ == "__main__" and sys.argv[1:] == ["--sylc-framepack-owner"]:
+    from sylc.framepack_owner import main as _framepack_owner
+    raise SystemExit(_framepack_owner())
+
 from sylc.runtime_paths import (
     ASSETS_DIR, RUNTIME_DIR, asset_file, configure_runtime_environment,
 )
@@ -1400,6 +1406,10 @@ class PlayerWindow(
         self.controls_overlay.mode_3d_toggled.connect(self.toggle_3d_mode)
         self.controls_overlay.stereo_mode_changed.connect(self.change_stereo_mode)
         self.controls_overlay.glasses_calibration_requested.connect(self.start_glasses_calibration)
+        from sylc.leap_preparation import LeapPreparation
+        self._leap_setup = LeapPreparation(self)
+        self.controls_overlay.leap_preparation_requested.connect(self._leap_setup.request)
+        self.controls_overlay.leap_automatic_disabled.connect(self._leap_setup.disable)
         self.controls_overlay.glasses_bright_requested.connect(self.set_glasses_bright)
         self.controls_overlay.glasses_calm_requested.connect(self.set_glasses_calm)
         self.controls_overlay.audio_track_changed.connect(self.change_audio_track)
@@ -2176,6 +2186,11 @@ class PlayerWindow(
         thread.start()
 
     def closeEvent(self, event):
+        setup = getattr(self, '_leap_setup', None)
+        if setup is not None and setup.writing:
+            event.ignore()
+            setup.raise_progress()
+            return
         # From here on, every state change is teardown, not user intent —
         # toggle_synth3d consults this flag so the framepacking-hide echo
         # can no longer overwrite the remembered per-title 2D->3D choice.
@@ -2327,7 +2342,8 @@ if __name__ == "__main__":
     # tool paths in the CURRENT deployment (standalone dist / onefile launcher dir)
     # and dump the verdict as JSON, then exit before any GUI/Qt init. Lets the
     # release build prove tools\x265 + tools\gpac discovery in both layouts with
-    # no window and no full export. No-op for normal launches.
+    # no window. The release checker can also request one real export from a
+    # generated fixture in its own temporary directory. No-op for normal launches.
     _selftest_out = os.environ.get('SYLC_EXPORT_SELFTEST')
     if _selftest_out:
         _st = {}
@@ -2335,9 +2351,25 @@ if __name__ == "__main__":
             from sylc import mvhevc_exporter as _me
             _st['x265'] = _me.X265
             _st['mp4box'] = _me.MP4BOX
+            _st['ffmpeg'] = _me._ffmpeg_path()
+            _st['ffprobe'] = _me._ffprobe_path()
             _st['x265_isfile'] = os.path.isfile(_me.X265)
             _st['mp4box_isfile'] = os.path.isfile(_me.MP4BOX)
             _st['tools_available'] = bool(_me.tools_available())
+            if sys.argv[1:] == ['--selftest-export-sbs'] and _st['tools_available']:
+                from sylc.stereo_eye_order import LEFT_FIRST
+                _here = os.path.dirname(os.path.abspath(_selftest_out))
+                _sample = os.path.join(_here, 'fixture.sbs.mkv')
+                _result = os.path.join(_here, 'result.mov')
+                if not os.path.isfile(_sample) or os.path.lexists(_result):
+                    raise ValueError('Missing test fixture or output already exists')
+                _job = _me.MVHEVCExporter(
+                    dict(path=_sample, kind='packed', packing='sbs', eye_order=LEFT_FIRST),
+                    _result, dict(preset='ultrafast', crf=20))
+                _job.failed.connect(lambda message: _st.update(error=message))
+                _job.exportFinished.connect(lambda path: _st.update(exported=path))
+                _job.run()
+                _st['frames'] = _job.frames_done
         except Exception as _e:
             _st['error'] = repr(_e)
         _st['argv0'] = sys.argv[0] if sys.argv else None

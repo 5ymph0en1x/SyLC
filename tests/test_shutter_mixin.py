@@ -389,6 +389,29 @@ def test_the_state_of_the_leap_motion_is_said_once_for_each_change(host):
     assert host.notices[0][1] == FAST.rect          # over the picture
 
 
+def test_preparation_follows_only_a_visible_output_outside_calibration(host):
+    observed = []
+    host._leap_setup = SimpleNamespace(observe=observed.append, writing=False, dialog=None,
+                                       sync_actions=lambda: None, leave=lambda: observed.append('left'))
+    assert host._enter_shutter()
+    widget = host.shutter_window.display_widget
+    widget.told = {'leap': 'unprepared'}
+    host._shutter_tend()
+    assert not observed
+    host.deliver()
+    host._shutter_calibrating = object()
+    host._shutter_tend()
+    assert not observed
+    host._shutter_calibrating = None
+    host._shutter_tend()
+    assert observed == ['unprepared']
+    widget.told = {'leap': 'beating'}
+    host._shutter_tend()
+    assert host.notices[-1][0] == 'Glasses in sync'
+    host._close_shutter()
+    assert observed == ['unprepared', 'beating', 'left']
+
+
 def test_a_busy_card_is_said_once_after_ten_seconds(host):
     widget, good, bad = host.open().display_widget, 0, 0
     host.said.clear()
@@ -471,6 +494,32 @@ def test_windows_hdr_switched_while_aside_is_seen_on_the_way_back(host, desktop)
 
 
 # ------------------------------------------------------------------ out of the way
+def test_shutter_focus_timers_follow_the_output_and_ignore_our_leap_dialog(host, desktop):
+    from PySide6.QtTest import QTest
+    window = host.open()
+    timer = host._shutter_focus_timer
+    host._leap_setup = SimpleNamespace(dialog=object(), finishing=False,
+                                       sync_actions=lambda: None, leave=lambda: None)
+    window.covered.emit()
+    assert not timer.isActive()
+    host._leap_setup.dialog = None
+    host._leap_setup.finishing = True
+    window.covered.emit()
+    assert not timer.isActive()
+    host._leap_setup.finishing = False
+    desktop.front = policy.Front(500, FAST.device, False)
+    window.covered.emit()
+    window.covered.emit()
+    assert timer.isActive()
+    QTest.qWait(210)
+    assert window.minimised and not timer.isActive()
+    window.covered.emit()
+    host._close_shutter()
+    assert not timer.isActive() and not host._shutter_dialog_timer.isActive()
+    host.open()
+    assert host._shutter_focus_timer is timer
+
+
 def test_another_window_of_the_same_screen_sends_it_aside_paused(host, desktop):
     window = host.open()
     desktop.front = policy.Front(500, FAST.device, False)
@@ -648,7 +697,17 @@ def test_the_menu_offers_it_last_and_only_with_a_fast_screen(desktop, qt_app):
         overlay._on_stereo_mode_changed("Shutter glasses")
         assert picked == ['shutter']
         assert not overlay.glasses_calibration_action.isVisible()
+        assert not overlay.leap_prepare_action.isVisible()
+        overlay.resize(1100, 94)
+        overlay._apply_responsive_layout(1100)
+        assert overlay.picture_format_button.isHidden()
         overlay.set_shutter_active(True)
+        assert not overlay.picture_format_button.isHidden()
+        assert overlay.leap_prepare_action.isVisible()
+        requested = []
+        overlay.leap_preparation_requested.connect(lambda: requested.append(True))
+        overlay.leap_prepare_action.trigger()
+        assert requested == [True]
         assert overlay.glasses_calibration_action.isVisible()
         action, asked = overlay.glasses_bright_action, []
         overlay.glasses_bright_requested.connect(asked.append)

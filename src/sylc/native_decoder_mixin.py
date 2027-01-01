@@ -1816,6 +1816,11 @@ class NativeDecoderMixin:
         'frame_packing_display' setting names the display when several qualify.
         """
         try:
+            # A native HDMI test must start on the ordinary desktop. Skip
+            # only the automatic move in the dedicated test launcher.
+            if (os.environ.get('SYLC_HDMI_MANUAL') == '1'
+                    or getattr(getattr(fp, 'native_hdmi', None), 'running', False)):
+                return
             if os.name != 'nt':
                 return
             wanted = getattr(fp, '_display_mode_wanted', None)
@@ -1837,15 +1842,13 @@ class NativeDecoderMixin:
             prepare = getattr(getattr(fp, '_display_switch', None), 'prepare', None)
             fps = getattr(fp, '_display_mode_fps', lambda: None)()
             if prepare is not None and prepare(target.device, fps) is True:
-                # First 3D session on this display: its frame-packing mode is
-                # being created. The output stays where it is meanwhile -- a
+                # The driver is preparing a timing. Stay off that display -- a
                 # window on the display would freeze for the whole trial --
                 # and follows as soon as the mode is there.
                 self._framepack_send_pending = True
                 logger.info("[DISPLAY] 3D output waits for %s to get its mode",
                             target.name)
-                self.show_3d_notification(
-                    tr("Setting up %s for 3D (first time)") % target.name, success=True)
+                self.show_3d_notification(tr("Setting up %s for 3D") % target.name, success=True)
                 # The driver holds every window of the session while it tries
                 # the timing (measured: about nine seconds, this thread
                 # included). The film waits for it rather than play on unseen.

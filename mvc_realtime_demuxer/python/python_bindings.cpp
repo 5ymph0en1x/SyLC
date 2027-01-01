@@ -921,6 +921,8 @@ PYBIND11_MODULE(mvc_demuxer_cpp, m) {
              "Create the flip-model swapchain on an existing HWND (int). "
              "hdr=False -> 8-bit SDR (G22/gamma, no EOTF; matches Qt on an SDR display); "
              "hdr=True -> FP16 scRGB linear (needs in-shader EOTF + SDR-white scaling).")
+        .def("begin_hdmi", &sylc::NativeRenderer::begin_hdmi)
+        .def("end_hdmi", &sylc::NativeRenderer::end_hdmi)
         .def("initialize_shutter",
              [](sylc::NativeRenderer& r, uint64_t hwnd, uint32_t width, uint32_t height,
                 const std::wstring& device, double hz, int refreshes, int beats, double picture_ms,

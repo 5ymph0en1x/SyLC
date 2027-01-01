@@ -13,20 +13,18 @@ long as it is fullscreen, and hand the desktop back afterwards:
   the ordinary one: Windows hides from the ordinary list every mode the
   monitor's EDID does not name, and a custom resolution is exactly that
   (measured on a Sony projector: the hand-made 1920x2205 is raw-only);
-* when the display has no such mode at the content's rate, SyLC creates it
-  itself through the GPU driver (see sylc.nvidia_display) -- but only on a
+* when the display has no such mode at the content's rate, SyLC borrows
+  the timing through the GPU driver (see sylc.nvidia_display) only on a
   display whose EDID declares HDMI 3D, for which 1080p frame packing at
   23.976 / 24 Hz is a mandatory format. Any other display is left strictly
   alone, and so is a display that is already in the mode (the historical
   hand-managed workflow keeps working);
-* the switch is made with CDS_FULLSCREEN, Windows' "temporary" mode change:
+* an existing mode is switched with CDS_FULLSCREEN, Windows' temporary change:
   nothing is written to the registry, so the desktop's own mode stays the
   default one, restored here with the documented NULL / 0 call;
-* creating a mode takes the driver several seconds (it tries the timing on
-  the display, then leaves the trial), so it runs on a worker thread: engage()
-  answers "not yet" at once and `on_mode_ready` tells the owner when to ask
-  again. The player's window thread is never held for more than the mode
-  switch itself, about a second;
+* for a missing timing, an NVIDIA trial lasts until release, with no Save.
+  The worker waits for the owner to check the actual signal twice, then
+  `on_mode_ready` tells the window to remeasure the relocated projector;
 * once Windows accepts a temporary mode, the frame-packed window checks
   the target timing and asks the viewer to confirm a new signal. A timeout
   returns the desktop even if the Qt event loop is still busy.
@@ -473,8 +471,8 @@ class Win32Display:
 # lock while another thread is wedged.
 _borrowed = {}
 _atexit_armed = False
-# (device, millihertz) pairs whose mode creation has been attempted: creating
-# a mode blinks the display, so it is never retried within one run.
+# Prevent repeated blinks on failure. A successful temporary loan must be
+# available again the next time the user enters fullscreen.
 _creation_tried = set()
 
 
@@ -552,6 +550,9 @@ class FramePackDisplaySwitch:
         self._timer = None
         self._expired = False
         self._restoring = False
+        self._owner = None
+        self._pending_timer = None
+        self._retry_after_return = False
         self.last_change_ts = 0.0
 
     @property
@@ -562,6 +563,10 @@ class FramePackDisplaySwitch:
     def creating(self):
         """Is the driver being asked for a missing mode right now?"""
         return self._creating
+
+    @property
+    def preparing_temporary(self):
+        return self._owner is not None and not self.engaged
 
     def _display(self):
         if self._backend is None:
@@ -579,8 +584,12 @@ class FramePackDisplaySwitch:
 
     def engage(self, hwnd, fps=None):
         """Switch the display under `hwnd` to frame packing, if it offers it."""
-        if self._device is not None or self._restoring:
-            return False
+        with self._lock:
+            if self._device is not None:
+                return False
+            if self._restoring:
+                self._retry_after_return = True
+                return False
         try:
             return self._engage(hwnd, fps)
         except Exception:
@@ -600,11 +609,17 @@ class FramePackDisplaySwitch:
         driver tries a timing on it is held for the whole trial (measured:
         nine seconds of frozen picture and a decoder backlog behind it).
         """
-        if self._device is not None or self._restoring:
-            return False
+        with self._lock:
+            if self._device is not None:
+                return False
+            if self._restoring:
+                self._retry_after_return = True
+                return True
         try:
             if self._creating:
                 return True
+            if self._owner is not None:
+                return False
             display = self._display()
             if display is None or not device:
                 return False
@@ -622,8 +637,26 @@ class FramePackDisplaySwitch:
 
     def _engage(self, hwnd, fps):
         display = self._display()
-        if display is None:
+        if display is None or self._creating:
             return False
+        # TryCustomDisplay can move the monitor. Follow the actual loan,
+        # not the monitor that happens to be under the old window rectangle.
+        with self._lock:
+            owner = self._owner
+            if owner is not None:
+                if self._pending_timer is None:
+                    return False
+                self._pending_timer.cancel()
+                self._pending_timer = None
+                self._device = owner.device
+                _creation_tried.discard((owner.device, owner.rate))
+        if owner is not None:
+            if owner.rate != frame_pack_rate(fps):
+                self.release()
+                return False
+            if self.trial is not None:
+                self._arm_trial(display, owner.device, owner.rate, owner.rate // 1000)
+            return True
         device = display.device_for_window(hwnd)
         if not device:
             return False
@@ -690,8 +723,8 @@ class FramePackDisplaySwitch:
     def _begin_creation(self, display, device, millihz, desktop):
         """Have the GPU driver add the frame-packing mode this display lacks.
 
-        Once per display and rate for the whole process, and only for a
-        display that declares HDMI 3D. Returns True when the creation was
+        Once per display and rate on failure, and only for a display
+        that declares HDMI 3D. Returns True when the request was
         started; it then runs on its own and ends with on_mode_ready().
         """
         if (device, millihz) in _creation_tried:
@@ -700,8 +733,14 @@ class FramePackDisplaySwitch:
         if declares is None or not declares(device):
             return False
         creator = self._mode_creator()
-        if creator is None:
+        if creator is None or device in _borrowed:
             return False
+        temporary = getattr(creator, 'temporary', None)
+        if temporary is not None:
+            owner = temporary(device, millihz)
+            if owner is None:
+                return False
+            return self._begin_temporary(display, owner)
         _creation_tried.add((device, millihz))
         self._creating = True
         self.last_change_ts = time.monotonic()
@@ -721,12 +760,7 @@ class FramePackDisplaySwitch:
                     _borrowed.pop(device, None)
                 self._creating = False
                 self.last_change_ts = time.monotonic()
-                ready = self.on_mode_ready
-                if ready is not None:
-                    try:
-                        ready()
-                    except Exception:
-                        logger.exception("[DISPLAY] mode-ready notification failed")
+                self._notify_ready()
 
         try:
             self._spawn(job)
@@ -736,6 +770,76 @@ class FramePackDisplaySwitch:
             self._creating = False
             return False
         return True
+
+    def _begin_temporary(self, display, owner):
+        device, rate = owner.device, owner.rate
+        logger.info("[DISPLAY] %s: requesting temporary NVIDIA %dx%d at %.3f Hz",
+                    device, *self._size, rate / 1000)
+        if self.trial is not None:
+            from sylc.display_signal import log_desktop
+            log_desktop(display, device, 'before')
+        _arm_exit_restore()
+        _creation_tried.add((device, rate))
+        self._last_device = device
+        self._owner = _borrowed[device] = owner
+        self._creating = True
+        self.last_change_ts = time.monotonic()
+
+        def unclaimed():
+            with self._lock:
+                if self._owner is not owner or self._pending_timer is None:
+                    return
+                self._pending_timer = self._owner = None
+                self._restoring = True
+            self._return_owner(owner)
+
+        def job():
+            ready = False
+            try:
+                ready = owner.start()
+            except Exception:
+                logger.exception("[DISPLAY] temporary NVIDIA mode failed")
+            with self._lock:
+                if self._owner is owner and ready:
+                    self._pending_timer = threading.Timer(10, unclaimed)
+                    self._pending_timer.daemon = True
+                    self._pending_timer.start()
+                else:
+                    self._owner = None
+                    self._restoring = True
+                    ready = False
+                self._creating = False
+                self.last_change_ts = time.monotonic()
+            if not ready:
+                self._return_owner(owner, notify=True)
+            else:
+                self._notify_ready()
+
+        try:
+            self._spawn(job)
+        except Exception:
+            self._owner = None
+            self._creating = False
+            _borrowed.pop(device, None)
+            raise
+        return True
+
+    def _notify_ready(self):
+        if self.on_mode_ready is not None:
+            try:
+                self.on_mode_ready()
+            except Exception:
+                logger.exception("[DISPLAY] mode-ready notification failed")
+
+    def _return_owner(self, owner, notify=False):
+        try:
+            self._restore(owner.device, owner)
+        finally:
+            with self._lock:
+                self._restoring = False
+                retry, self._retry_after_return = self._retry_after_return, False
+            if notify or retry:
+                self._notify_ready()
 
     def _create_mode(self, display, creator, device, millihz, desktop):
         made = False
@@ -787,21 +891,36 @@ class FramePackDisplaySwitch:
             self._timer = None
             self._expired = self._restoring = True
             device = self._device
+            owner, self._owner = self._owner, None
         logger.warning("[DISPLAY] %s: frame packing unconfirmed, timed restore", device)
         try:
-            self._restore(device)
+            self._restore(device, owner)
         finally:
-            self._restoring = False
+            with self._lock:
+                self._restoring = False
+                retry, self._retry_after_return = self._retry_after_return, False
             try:
                 self.trial.timedOut.emit(token)
             except RuntimeError:  # output already destroyed
                 pass
+            if retry:
+                self._notify_ready()
 
     def release(self):
         """Give the borrowed display its desktop mode back, exactly once."""
         with self._lock:
             device, self._device = self._device, None
-            if device is None:
+            owner, self._owner = self._owner, None
+            if owner is not None:
+                if self._creating:
+                    _creation_tried.discard((owner.device, owner.rate))
+                    owner.cancel()
+                    return False  # startup worker owns the final wait
+                if self._pending_timer is not None:
+                    self._pending_timer.cancel()
+                    self._pending_timer = None
+                self._restoring = True
+            elif device is None:
                 return False
             expired, self._expired = self._expired, False
             if self._timer is not None:
@@ -813,14 +932,20 @@ class FramePackDisplaySwitch:
         finally:
             # A failed timed restore leaves the loan outstanding. Retry on
             # the GUI thread once the driver has returned, never concurrently.
-            if not expired or (not self._restoring and _borrowed.get(device) is self._backend):
+            if owner is not None:
+                owner.cancel()
+                try:
+                    self._spawn(lambda: self._return_owner(owner))
+                except Exception:
+                    self._return_owner(owner)
+            elif not expired or (not self._restoring and _borrowed.get(device) is self._backend):
                 self._restore(device)
         return True
 
-    def _restore(self, device):
+    def _restore(self, device, owner=None):
         # Leave a failed restore on the exit safety net.
         try:
-            result = self._display().restore(device)
+            result = (owner or self._display()).restore(device)
             self.last_change_ts = time.monotonic()
             if result == DISP_CHANGE_SUCCESSFUL:
                 _borrowed.pop(device, None)
